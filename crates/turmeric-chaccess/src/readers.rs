@@ -774,7 +774,10 @@ impl ReaderManifest {
                  descriptors"
             )));
         }
-        retired.insert(descriptor.user.clone(), RetiredEntry::from_descriptor(descriptor));
+        retired.insert(
+            descriptor.user.clone(),
+            RetiredEntry::from_descriptor(descriptor),
+        );
         self.check_total_bound()
     }
 
@@ -1786,19 +1789,22 @@ mod tests {
         previous.user = "turmeric_r_previous".into();
         previous.sources.events = "turmeric_r_previous.events".into();
         let current = descriptor(project_id, &effective);
-        assert_ne!(previous.user, current.user, "the revision changes the username");
+        assert_ne!(
+            previous.user, current.user,
+            "the revision changes the username"
+        );
         assert_eq!(previous.authority_id, current.authority_id);
 
         let mut manifest = ReaderManifest::empty();
-        manifest
-            .set_restricted(&previous, "old-secret")
-            .unwrap();
+        manifest.set_restricted(&previous, "old-secret").unwrap();
         manifest.retire_displaced(&previous).unwrap();
         manifest.set_restricted(&current, "new-secret").unwrap();
 
         let retired = manifest.retired_descriptors();
         assert!(
-            retired.iter().any(|descriptor| descriptor.user == "turmeric_r_previous"),
+            retired
+                .iter()
+                .any(|descriptor| descriptor.user == "turmeric_r_previous"),
             "the displaced surface stays recorded: {retired:?}"
         );
         let live = manifest.restricted_descriptors("acme-web");
