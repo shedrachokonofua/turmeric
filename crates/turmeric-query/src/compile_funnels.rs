@@ -655,7 +655,7 @@ fn named_predicate(
         FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => {
             let matchers = definition_matchers(name, definitions)?;
             StepQuery {
-                predicate: derived::matcher_predicate(name, definitions, identity, &context.leaf, parameters)?,
+                predicate: derived::matcher_predicate(name, definitions, identity, leaf, parameters)?,
                 label: name.clone(),
                 events: matchers.iter().map(|matcher| matcher.event.clone()).collect(),
                 matchers,
