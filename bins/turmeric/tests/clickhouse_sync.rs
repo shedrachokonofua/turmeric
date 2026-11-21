@@ -1371,7 +1371,6 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     cleanup.track(&document_surfaces(&manifest, &ch));
     let published = document_surfaces(&manifest, &ch);
     assert_eq!(published.len(), 1);
-    let surface = published[0].user.clone();
 
     // Stage the prior layout for the same authority, as the withdrawal test
     // does: the published descriptor carries the previous schema revision
@@ -1407,7 +1406,9 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     // already retired in memory. The mount still serves the prior credential,
     // and prune must refuse to delete what that document still publishes.
     let set_mode = |mode: u32| {
-        let mut permissions = std::fs::metadata(&dir.0).expect("manifest directory").permissions();
+        let mut permissions = std::fs::metadata(&dir.0)
+            .expect("manifest directory")
+            .permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, mode);
         std::fs::set_permissions(&dir.0, permissions).expect("set the directory mode");
     };
