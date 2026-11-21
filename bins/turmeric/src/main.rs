@@ -1029,15 +1029,20 @@ async fn sync_project(
                     // dropped fails the run naming it, rather than leaving it
                     // outside the retirement queue prune reads.
                     if let Err(error) = document.ensure_room_for_restricted(&descriptors) {
-                        if let Err(dropped) =
-                            turmeric_chaccess::deprovision_restricted(admin, project, &descriptors)
-                                .await
-                        {
-                            return Err(dropped).with_context(|| {
-                                format!(
-                                    "the manifest cannot carry surface {surface}, and dropping it failed: {error}"
-                                )
-                            });
+                        for descriptor in &descriptors {
+                            if let Err(dropped) = turmeric_chaccess::deprovision_restricted_descriptor(
+                                admin,
+                                project,
+                                descriptor,
+                            )
+                            .await
+                            {
+                                return Err(dropped).with_context(|| {
+                                    format!(
+                                        "the manifest cannot carry surface {surface}, and dropping it failed: {error}"
+                                    )
+                                });
+                            }
                         }
                         return Err(error).with_context(|| {
                             format!("the manifest cannot carry surface {surface}; it was dropped")
