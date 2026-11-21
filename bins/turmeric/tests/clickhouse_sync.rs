@@ -1094,7 +1094,10 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             .any(|descriptor| descriptor.user == prior_user),
         "the refused withdrawal published nothing"
     );
-    succeeded(&cli(
+    // The withdrawal publishes before it deletes, so an interrupted prune is
+    // where that intermediate state is observable: unpublished, retired with
+    // its identity, and natively intact.
+    let interrupted = cli_with(
         &config.0,
         &[
             "bootstrap",
@@ -1106,7 +1109,9 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             "--withdraw-stale",
             "--prune",
         ],
-    ));
+        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
+    );
+    assert!(!interrupted.status.success(), "the armed prune must fail");
     assert!(
         !document_surfaces(&manifest, ch)
             .iter()
@@ -1138,40 +1143,6 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         native_count(&admin, "system.databases", &staged_names).await,
         8,
         "the withdrawal deleted no native database"
-    );
-
-    // A prune that fails leaves the retired entry and every native object.
-    let interrupted = cli_with(
-        &config.0,
-        &[
-            "bootstrap",
-            "clickhouse-sync",
-            "--project",
-            ch,
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "--prune",
-        ],
-        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
-    );
-    assert!(!interrupted.status.success(), "the armed prune must fail");
-    assert!(
-        ReaderManifest::load(&manifest)
-            .expect("interrupted document")
-            .retired_descriptors()
-            .iter()
-            .any(|descriptor| descriptor.user == prior_user),
-        "the failed prune kept the retired entry"
-    );
-    assert_eq!(
-        native_count(&admin, "system.users", &staged_names).await,
-        8,
-        "the failed prune deleted no native user"
-    );
-    assert_eq!(
-        native_count(&admin, "system.databases", &staged_names).await,
-        8,
-        "the failed prune deleted no native database"
     );
 
     // The retry deletes the withdrawn surface and frees its slot.
@@ -1387,9 +1358,9 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     assert_eq!(published.len(), 1);
     let surface = published[0].user.clone();
 
-    // Withdraw without pruning: the surface is retired and unpublished, and
-    // its native objects are still there.
-    succeeded(&cli(
+    // Withdraw with an interrupted prune: the surface is retired and
+    // unpublished, and its native objects are still there.
+    let interrupted = cli_with(
         &config.0,
         &[
             "bootstrap",
@@ -1401,7 +1372,9 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
             "--withdraw-stale",
             "--prune",
         ],
-    ));
+        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
+    );
+    assert!(!interrupted.status.success(), "the armed prune must fail");
     assert!(
         document_surfaces(&manifest, &ch).is_empty(),
         "the withdrawal unpublished the surface"

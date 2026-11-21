@@ -1586,12 +1586,13 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     let bare = compile_resolved(&reader, &bare_input, context(&a))
         .await
         .unwrap();
-    // The long path rides a `$click` in a session the anchor never reaches.
+    // A long `$pathname` rides a `$click` in a session the anchor never
+    // reaches, and one in a session it does: neither fails the query, because
+    // a non-pageview's label is its event name and the path is not that step.
     assert!(
         compiled.execute(&reader).await.is_ok(),
         "a long pathname in a session the path never selects must not fail the query"
     );
-    // The same path on a step the path does carry fails it, cleaning or not.
     seed(
         &admin,
         &[event(
@@ -1604,15 +1605,14 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         )],
     )
     .await;
-    let error = compiled
-        .execute(&reader)
-        .await
-        .expect_err("a long pathname on a carried step fails the query");
+    let clicked = compiled.execute(&reader).await.expect("the click is a step");
     assert!(
-        error
-            .to_string()
-            .contains("a path step label exceeds the 1024-byte limit"),
-        "{error}"
+        clicked
+            .nodes
+            .iter()
+            .any(|node| node.label == "$click" && node.sessions == 1),
+        "the click whose pathname is over-long still counts as its own label: {:?}",
+        clicked.nodes
     );
     admin
         .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000006' SETTINGS mutations_sync = 1")
