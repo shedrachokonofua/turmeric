@@ -1605,7 +1605,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         )],
     )
     .await;
-    let clicked = compiled.execute(&reader).await.expect("the click is a step");
+    let clicked = paths_of(&compiled, &reader).await;
     assert!(
         clicked
             .nodes

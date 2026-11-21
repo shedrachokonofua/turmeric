@@ -569,25 +569,7 @@ async fn clickhouse_sync(
         let path = manifest.expect("--withdraw-stale requires --manifest");
         for project in &selected {
             let current = current_surface_names(control, project).await?;
-            let published = document.restricted_descriptors(&project.ch_project_id);
-            let withdrawing = published
-                .iter()
-                .filter(|descriptor| !current.contains(&descriptor.user))
-                .count();
-            // The withdrawal provisions nothing, so a surface it withdraws
-            // stays withdrawn until a later run. A run that also asked to
-            // provision would rebuild it in the same invocation, and the
-            // staged cutover would never happen.
-            if withdrawing > 0 && !mode.prune {
-                bail!(
-                    "clickhouse-sync --withdraw-stale would withdraw {withdrawing} surface(s) of \
-                     project {} and then provision their replacements; pass --prune so the \
-                     withdrawal is published and the native objects deleted before the next run \
-                     provisions them",
-                    project.ch_project_id
-                );
-            }
-            for descriptor in published {
+            for descriptor in document.restricted_descriptors(&project.ch_project_id) {
                 if current.contains(&descriptor.user) {
                     continue;
                 }

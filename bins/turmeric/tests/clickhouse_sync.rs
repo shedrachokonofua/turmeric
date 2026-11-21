@@ -1066,9 +1066,10 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         "the refusal changed project B's credential"
     );
 
-    // The withdrawal publishes the removal and retires the surface. It
-    // deletes nothing: all eight native objects survive.
-    let refused_withdrawal = cli(
+    // The withdrawal unpublishes the prior layout and retires it, deleting
+    // nothing: all eight native objects survive, so the slot stays held until
+    // the prune frees it.
+    succeeded(&cli(
         &config.0,
         &[
             "bootstrap",
@@ -1079,39 +1080,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             manifest.to_str().unwrap(),
             "--withdraw-stale",
         ],
-    );
-    assert!(
-        !refused_withdrawal.status.success(),
-        "a withdrawal without --prune would re-provision what it withdrew"
-    );
-    let refused_text = String::from_utf8_lossy(&refused_withdrawal.stderr);
-    assert!(refused_text.contains("pass --prune"), "{refused_text}");
-    assert!(
-        !ReaderManifest::load(&manifest)
-            .expect("document after the refused withdrawal")
-            .retired_descriptors()
-            .iter()
-            .any(|descriptor| descriptor.user == prior_user),
-        "the refused withdrawal published nothing"
-    );
-    // The withdrawal publishes before it deletes, so an interrupted prune is
-    // where that intermediate state is observable: unpublished, retired with
-    // its identity, and natively intact.
-    let interrupted = cli_with(
-        &config.0,
-        &[
-            "bootstrap",
-            "clickhouse-sync",
-            "--project",
-            ch,
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "--withdraw-stale",
-            "--prune",
-        ],
-        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
-    );
-    assert!(!interrupted.status.success(), "the armed prune must fail");
+    ));
     assert!(
         !document_surfaces(&manifest, ch)
             .iter()
@@ -1127,6 +1096,46 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
                 && descriptor.restriction_digest.len() == 64
         }),
         "the retired queue keeps the prior surface, keyed by its username: {retired:?}"
+    );
+    assert!(
+        !std::fs::read_to_string(&manifest)
+            .expect("manifest text")
+            .contains(&prior_password),
+        "the withdrawn document no longer carries the prior password"
+    );
+    assert_eq!(
+        native_count(&admin, "system.users", &staged_names).await,
+        8,
+        "the withdrawal deleted no native user"
+    );
+    assert_eq!(
+        native_count(&admin, "system.databases", &staged_names).await,
+        8,
+        "the withdrawal deleted no native database"
+    );
+
+    // An interrupted prune leaves that state untouched and retryable.
+    let interrupted = cli_with(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--prune",
+        ],
+        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
+    );
+    assert!(!interrupted.status.success(), "the armed prune must fail");
+    assert!(
+        ReaderManifest::load(&manifest)
+            .expect("interrupted document")
+            .retired_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.user == prior_user),
+        "the failed prune kept the retired entry"
     );
     assert!(
         !std::fs::read_to_string(&manifest)
@@ -1364,56 +1373,51 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     assert_eq!(published.len(), 1);
     let surface = published[0].user.clone();
 
-    // The surface must be one the provisioner no longer builds before the
-    // withdrawal will retire it, so the policy moves to another environment.
-    control
-        .update_access_policy(
-            project.id,
-            policy.id,
-            policy_value("env1", &[], &["events.release"]),
-            &Actor::Platform,
-        )
+    // Stage the prior layout for the same authority, as the withdrawal test
+    // does: the published descriptor carries the previous schema revision
+    // under a different username, and its native objects exist.
+    let current = published[0].clone();
+    let prior_user = format!("{}priorlayout1", &current.user[..current.user.len() - 12]);
+    let mut prior = current.clone();
+    prior.schema_revision = RESTRICTED_SCHEMA_REVISION - 1;
+    prior.user = prior_user.clone();
+    prior.sources.events = format!("{prior_user}.events");
+    deprovision_restricted_descriptor(&admin, &project, &current)
         .await
-        .expect("revise the policy");
+        .expect("drop the current-layout surface");
+    admin
+        .query(&format!("CREATE USER {prior_user}"))
+        .execute()
+        .await
+        .expect("stage the prior-layout user");
+    admin
+        .query(&format!("CREATE DATABASE {prior_user}"))
+        .execute()
+        .await
+        .expect("stage the prior-layout database");
+    cleanup.track(std::slice::from_ref(&prior));
+    let mut staged = ReaderManifest::load(&manifest).expect("published document");
+    staged
+        .set_restricted(&prior, "prior-secret")
+        .expect("publish the prior layout");
+    staged.write(&manifest).expect("write the staged document");
 
-    // Withdraw with an interrupted prune: the surface is retired and
-    // unpublished, and its native objects are still there.
-    let interrupted = cli_with(
-        &config.0,
-        &[
-            "bootstrap",
-            "clickhouse-sync",
-            "--project",
-            &ch,
-            "--manifest",
-            manifest.to_str().unwrap(),
-            "--withdraw-stale",
-            "--prune",
-        ],
-        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
-    );
-    assert!(!interrupted.status.success(), "the armed prune must fail");
-    assert!(
-        document_surfaces(&manifest, &ch).is_empty(),
-        "the withdrawal unpublished the surface"
-    );
-    assert!(user_exists(&admin, &surface).await);
-
-    // The mount a failed publication would have left behind: the withdrawn
-    // descriptor is still the live entry the readers hold, under the authority
-    // the document serves rather than the username the retired queue keys by.
-    let mut mounted = ReaderManifest::load(&manifest).expect("withdrawn document");
-    let mut retired = mounted
-        .retired_descriptors()
-        .into_iter()
-        .find(|descriptor| descriptor.user == surface)
-        .expect("the withdrawn surface is retired");
-    retired.authority_id = published[0].authority_id.clone();
-    mounted
-        .set_restricted(&retired, "still-published-secret")
-        .expect("republish the withdrawn descriptor");
-    mounted.write(&manifest).expect("write the stale mount");
-
+    // A run whose publication fails: the manifest directory is read-only, so
+    // the atomic write inside the sync fails after the displaced surface was
+    // already retired in memory. The mount still serves the prior credential,
+    // and prune must refuse to delete what that document still publishes.
+    let set_mode = |mode: u32| {
+        let mut permissions = std::fs::metadata(&dir.0).expect("manifest directory").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, mode);
+        std::fs::set_permissions(&dir.0, permissions).expect("set the directory mode");
+    };
+    set_mode(0o500);
+    // A root test process writes through the mode, so the publication would
+    // succeed and the scenario under test would never happen.
+    let blocked = ReaderManifest::load(&manifest)
+        .expect("readable mount")
+        .write(&manifest)
+        .is_err();
     let refused = cli(
         &config.0,
         &[
@@ -1426,6 +1430,11 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
             "--prune",
         ],
     );
+    set_mode(0o700);
+    if !blocked {
+        eprintln!("skipping: this process can write a read-only directory");
+        return;
+    }
     assert!(
         !refused.status.success(),
         "prune must refuse a surface the published document still carries"
@@ -1436,8 +1445,14 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
         "{stderr}"
     );
     assert!(
-        user_exists(&admin, &surface).await,
+        user_exists(&admin, &prior_user).await,
         "the still-published surface was deleted"
+    );
+    assert!(
+        document_surfaces(&manifest, &ch)
+            .iter()
+            .any(|descriptor| descriptor.user == prior_user),
+        "the failed publication left the mount serving the prior credential"
     );
 }
 
