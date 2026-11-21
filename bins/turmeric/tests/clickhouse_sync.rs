@@ -975,7 +975,10 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         user_exists(&admin, &old_name).await,
         "the failed prune deleted nothing"
     );
-    assert_eq!(native_count(&admin, "system.users", &published_names).await, 8);
+    assert_eq!(
+        native_count(&admin, "system.users", &published_names).await,
+        8
+    );
     for other in &others {
         assert!(
             user_exists(&admin, other).await,
@@ -1017,7 +1020,10 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     );
     let survivors: Vec<&str> = others.iter().map(String::as_str).collect();
     assert_eq!(native_count(&admin, "system.users", &survivors).await, 7);
-    assert_eq!(native_count(&admin, "system.databases", &survivors).await, 7);
+    assert_eq!(
+        native_count(&admin, "system.databases", &survivors).await,
+        7
+    );
     for other in &others {
         assert!(user_exists(&admin, other).await, "{other} was not pruned");
     }
