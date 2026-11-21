@@ -781,6 +781,58 @@ impl ReaderManifest {
         self.check_total_bound()
     }
 
+    /// Withdraws one published surface: its credential stops being served and
+    /// the surface moves to the retired queue, keyed by its username.
+    ///
+    /// This is the controlled first stage of replacing a surface the running
+    /// provisioner no longer builds — a layout or enforcement revision change
+    /// gives the same authority a new username. The native objects are left
+    /// alone, so the surface still occupies its capacity slot until `--prune`
+    /// deletes it; nothing here frees capacity or deletes a credential that is
+    /// still published. The bound is checked before the live entry is removed,
+    /// so a full document changes nothing. `None` means no published entry had
+    /// that username.
+    pub fn withdraw_surface(
+        &mut self,
+        ch_project_id: &str,
+        user: &str,
+    ) -> Result<Option<RestrictedDescriptor>> {
+        let found = self.restricted.get(ch_project_id).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(_, entry)| entry.user == user)
+                .map(|(authority_id, entry)| (authority_id.clone(), entry.clone()))
+        });
+        let Some((authority_id, entry)) = found else {
+            return Ok(None);
+        };
+        let descriptor = entry.descriptor(ch_project_id, &authority_id);
+        let already_retired = self
+            .retired
+            .get(ch_project_id)
+            .is_some_and(|entries| entries.contains_key(user));
+        if !already_retired && self.restricted_len() + self.retired_len() >= MAX_RESTRICTED_ENTRIES
+        {
+            return Err(Error::Readers(format!(
+                "reader manifest already has {MAX_RESTRICTED_ENTRIES} restricted and retired \
+                 descriptors"
+            )));
+        }
+        let entries = self
+            .restricted
+            .get_mut(ch_project_id)
+            .expect("the project map was present");
+        entries.remove(&authority_id);
+        if entries.is_empty() {
+            self.restricted.remove(ch_project_id);
+        }
+        self.retired
+            .entry(ch_project_id.to_owned())
+            .or_default()
+            .insert(user.to_owned(), RetiredEntry::from_entry(&entry));
+        Ok(Some(descriptor))
+    }
+
     /// The nonsecret descriptor bootstrap published for this exact access
     /// context, if the mounted document still carries its credential.
     ///

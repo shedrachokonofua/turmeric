@@ -16,7 +16,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use turmeric_chaccess::{
     Credentials, ReaderManifest, RestrictedDescriptor, deprovision_restricted_descriptor,
-    ensure_project_once, restricted_descriptor, restricted_surface_name, user_name,
+    ensure_project_once, ensure_restricted, restricted_descriptor, restricted_surface_name,
+    user_name,
 };
 use turmeric_control::{Actor, Control, NewProject, Project, ProjectSettings};
 use turmeric_query::EffectiveScope;
@@ -157,6 +158,18 @@ enum BootstrapCommand {
         /// mounted credential immediately but leaves the native objects.
         #[arg(long, requires = "manifest")]
         prune: bool,
+        /// Withdraw and stop serving the credentials of restricted surfaces
+        /// this provisioner no longer builds — a layout or enforcement revision
+        /// change gives the same authority a new username — without
+        /// provisioning their replacements. Publishes that withdrawal, and with
+        /// `--prune` deletes the withdrawn native surfaces, which frees their
+        /// capacity slots. Provisioning and publishing the new layout is a
+        /// later run, after the readers that used the withdrawn credential are
+        /// quiesced. Restricted reads of a withdrawn authority fail closed
+        /// until then, so this is the explicit incompatible-layout cutover of
+        /// the runbook, not a routine sync.
+        #[arg(long, requires = "manifest", conflicts_with = "rotate")]
+        withdraw_stale: bool,
     },
 }
 
@@ -433,6 +446,7 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     manifest,
                     cutover,
                     prune,
+                    withdraw_stale,
                 } => {
                     clickhouse_sync(
                         config,
@@ -442,6 +456,7 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                         manifest.as_deref(),
                         cutover,
                         prune,
+                        withdraw_stale,
                     )
                     .await?;
                 }
@@ -462,6 +477,11 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
 /// bounded. `--manifest` writes the versioned document the API mounts; without
 /// it, newly created or rotated credentials are printed once as `key=value`
 /// lines.
+///
+/// `--withdraw-stale` is the first stage of an incompatible restricted-layout
+/// cutover and provisions nothing: it unpublishes the surfaces this
+/// provisioner no longer builds, publishes that withdrawal and, with `--prune`,
+/// deletes their native objects so their capacity slots are actually free.
 async fn clickhouse_sync(
     config: &Config,
     control: &Control,
@@ -470,6 +490,7 @@ async fn clickhouse_sync(
     manifest: Option<&Path>,
     cutover: bool,
     prune: bool,
+    withdraw_stale: bool,
 ) -> Result<()> {
     if rotate && only.is_none() {
         bail!("clickhouse-sync --rotate requires --project <ch_project_id>");
@@ -523,7 +544,41 @@ async fn clickhouse_sync(
     let mut wrote = false;
     let mut failures = Vec::new();
     let mut restricted_total = 0usize;
+    // The staged withdrawal of an incompatible restricted layout. A layout or
+    // enforcement revision change gives the same authority a new surface name,
+    // and the withdrawn surface keeps its native capacity slot until it is
+    // deleted, so a project at the ceiling cannot provision the replacement
+    // first. This stage unpublishes the credentials of the surfaces this
+    // provisioner no longer builds and records them for pruning. Publication
+    // happens before any native deletion below, so a still-published surface is
+    // never dropped; the replacement is provisioned and published by a later
+    // run, once the readers of the withdrawn credential are quiesced.
+    if withdraw_stale {
+        let path = manifest.expect("--withdraw-stale requires --manifest");
+        for project in &selected {
+            let current = current_surface_names(control, project).await?;
+            for descriptor in document.restricted_descriptors(&project.ch_project_id) {
+                if current.contains(&descriptor.user) {
+                    continue;
+                }
+                let withdrawn = document
+                    .withdraw_surface(&project.ch_project_id, &descriptor.user)?
+                    .expect("the descriptor was just read from this document");
+                eprintln!(
+                    "withdrew restricted surface {} of project {} (authority {})",
+                    withdrawn.user, project.ch_project_id, withdrawn.authority_id
+                );
+            }
+        }
+        publish_document(path, &document, &mut before, &mut wrote)?;
+    }
     for project in &selected {
+        if withdraw_stale {
+            // The withdrawal stage provisions nothing: a replacement published
+            // here would serve a credential the withdrawn readers still hold,
+            // and at the ceiling there is no free slot yet.
+            break;
+        }
         let mut state = DocumentState {
             manifest,
             document: &mut document,
@@ -699,6 +754,31 @@ async fn ready_restricted_descriptors(
     Ok(descriptors)
 }
 
+/// The surface names this provisioner builds for one project's current access
+/// contexts. A published surface whose username is absent was built by an older
+/// layout, or for an authority that no longer exists; `--withdraw-stale`
+/// unpublishes exactly those.
+async fn current_surface_names(control: &Control, project: &Project) -> Result<BTreeSet<String>> {
+    let contexts = control
+        .project_access_contexts(project.id)
+        .await
+        .with_context(|| {
+            format!(
+                "resolving effective access contexts for project {}",
+                project.ch_project_id
+            )
+        })?;
+    let mut names = BTreeSet::new();
+    for access in &contexts {
+        let EffectiveScope::Restricted(restrictions) = &access.scope else {
+            continue;
+        };
+        let (surface, _) = restricted_surface_name(&project.ch_project_id, restrictions)?;
+        names.insert(surface);
+    }
+    Ok(names)
+}
+
 /// Provisions one project's reader and every distinct restricted surface in
 /// its current access contexts.
 ///
@@ -848,18 +928,11 @@ async fn sync_project(
 
     let mut keep = BTreeSet::new();
     let mut restricted_count = 0usize;
-    // Surfaces the published document holds under a username this sync does
-    // not provision. A schema-revision change keeps the authority id and gives
-    // the restriction a new username, so the selection is by username: the old
-    // surface is retired at the end of this run, and the capacity check must
-    // not count it or a project at the ceiling cannot move. An authority that
-    // is simply gone is retired the same way.
-    let retiring = document
-        .restricted_descriptors(&project.ch_project_id)
-        .into_iter()
-        .filter(|descriptor| !groups.contains_key(&descriptor.user))
-        .map(|descriptor| descriptor.user)
-        .collect::<Vec<_>>();
+    // Surfaces this run no longer provisions are retired after provisioning,
+    // by authority. A layout change that keeps the authority but changes the
+    // username is not retired here: it needs the staged `--withdraw-stale`
+    // cutover, because the old surface still holds its native capacity slot
+    // until prune deletes it.
     for (surface, accesses) in groups {
         let representative = accesses[0];
         let (descriptors, password, new_credentials) = if replace {
@@ -895,15 +968,9 @@ async fn sync_project(
             let existing = document
                 .restricted_password_for_surface(&project.ch_project_id, &surface)
                 .map(str::to_owned);
-            match turmeric_chaccess::ensure_restricted_replacing(
-                admin,
-                project,
-                representative,
-                turmeric_chaccess::Limits::default(),
-                &retiring,
-            )
-            .await
-            .with_context(|| format!("provisioning restricted surface {surface}"))?
+            match ensure_restricted(admin, project, representative)
+                .await
+                .with_context(|| format!("provisioning restricted surface {surface}"))?
             {
                 Some(credentials) => {
                     let descriptors =
