@@ -1044,7 +1044,7 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     {
         let message = error.to_string();
         if !message.contains("not found") {
-            return Err(error);
+            return Err(Error::ClickHouse(error));
         }
         tracing::info!(
             event = "chaccess.restricted.hidden_keys.reload_skipped",
