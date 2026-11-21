@@ -4,8 +4,9 @@
 // history: level k is live at a row when the previous k-1 rows match steps
 // 1..=k-1 and the row matches step k inside that attempt's entry window, so
 // repeated and overlapping steps work and one event fills one position. The
-// state is one chain flag and entry second per level, read through
-// `lagInFrame`, so no per-person event history is collected.
+// state is one chain flag per level, read through `lagInFrame`; the detailed
+// path keeps only the winning row's last step-count values in its aggregate,
+// so no per-person event history is buffered.
 // Unordered matches a step prefix inside one conversion window.
 // Exclusions, a held property, an event breakdown and conversion timing read
 // the same winning attempt.
@@ -1142,13 +1143,22 @@ fn strict_event_scan(
     )
 }
 
-/// One running chain flag and entry second per step level, computed for every
-/// canonical row. Level `k` at a row continues level `k-1` from the row
-/// before: `lagInFrame` supplies those positions directly, so a person's
-/// ordered history is folded with fixed per-level state instead of being
-/// collected into an array. `level_row` is the farthest chain ending at the
-/// row (the highest level wins) and `entry_row` is that chain's entry second.
-fn strict_levels(steps: &[StepQuery], payload: &[&str], scan: &str) -> String {
+/// One running chain flag per step level, computed for every canonical row.
+/// Level `k` at a row continues level `k-1` from the row before: `lagInFrame`
+/// supplies the matched flags and the entry second, so a person's ordered
+/// history is folded with fixed per-level state instead of being collected
+/// into an array. `level_row` is the farthest chain ending at the row.
+///
+/// `positioned` adds the canonical row number and the current and preceding
+/// `count - 1` step seconds and payloads. The detailed path then keeps only
+/// the winning row in its aggregate instead of buffering the partition for a
+/// window.
+fn strict_levels(
+    steps: &[StepQuery],
+    payload: &[&str],
+    positioned: bool,
+    scan: &str,
+) -> String {
     let count = steps.len();
     let order = "PARTITION BY person ORDER BY step_ts, step_idx, uuid";
     let flags = (1..=count)
@@ -1160,13 +1170,34 @@ fn strict_levels(steps: &[StepQuery], payload: &[&str], scan: &str) -> String {
     } else {
         format!(", {}", payload.join(", "))
     };
+    let position = if positioned {
+        format!(", row_number() OVER ({order}) AS pos")
+    } else {
+        String::new()
+    };
     let base = format!(
-        "SELECT person, step_ts, uuid, {flags}, step_idx{extra}, row_number() OVER ({order}) AS pos\nFROM (\n{scan}\n)"
+        "SELECT person, step_ts, uuid, {flags}, step_idx{extra}{position}\nFROM (\n{scan}\n)"
     );
-    let seconds = (0..count)
-        .map(|offset| format!("lagInFrame(step_ts, {offset}) OVER ({order}) AS t{offset}"))
-        .collect::<Vec<_>>()
-        .join(",\n");
+    let mut lags = Vec::new();
+    if positioned {
+        for offset in 0..count {
+            lags.push(format!(
+                "lagInFrame(step_ts, {offset}) OVER ({order}) AS t{offset}"
+            ));
+        }
+        for (index, name) in payload.iter().enumerate() {
+            for offset in 0..count {
+                lags.push(format!(
+                    "lagInFrame({name}, {offset}) OVER ({order}) AS p{index}_{offset}"
+                ));
+            }
+        }
+    }
+    let lags = if lags.is_empty() {
+        String::new()
+    } else {
+        format!("{},\n", lags.join(",\n"))
+    };
     let mut chains = vec!["if(m1, toUInt8(1), toUInt8(0)) AS c1".to_owned()];
     for index in 2..=count {
         let mut conditions = Vec::with_capacity(index + 1);
@@ -1194,15 +1225,8 @@ fn strict_levels(steps: &[StepQuery], payload: &[&str], scan: &str) -> String {
     for index in 1..=count {
         level = format!("if(c{index} = 1, toUInt8({index}), {level})");
     }
-    let entry = format!(
-        "if(level_row = 0, toUInt64(0), arrayElement([{}], level_row))",
-        (0..count)
-            .map(|offset| format!("t{offset}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
     format!(
-        "SELECT *, {level} AS level_row, {entry} AS entry_row\nFROM (\nSELECT *,\n{seconds},\n{chains}\nFROM (\n{base}\n)\n)"
+        "SELECT *, {level} AS level_row\nFROM (\nSELECT *,\n{lags}{chains}\nFROM (\n{base}\n)\n)"
     )
 }
 
@@ -1210,14 +1234,14 @@ fn strict_levels(steps: &[StepQuery], payload: &[&str], scan: &str) -> String {
 fn strict_chain_sql(steps: &[StepQuery], scan: &str) -> String {
     format!(
         "SELECT person, max(level_row) AS level\nFROM (\n{}\n)\nGROUP BY person",
-        strict_levels(steps, &[], scan)
+        strict_levels(steps, &[], false, scan)
     )
 }
 
-/// Strict detail. The per-row state gives the winning row and its entry;
-/// only that chain's consecutive rows (at most one per step) are collected,
-/// so the aggregation stays bounded by the step cap and never buffers a
-/// person's history.
+/// Strict detail. The chain flags and the current and preceding step values
+/// are per-row windows; the person's aggregate keeps only the winning row's
+/// fixed-width window, so a long history is never buffered. The winning row's
+/// last `level` values are the attempt's steps in order.
 fn strict_rows(
     steps: &[StepQuery],
     exclusions: &[ExclusionQuery],
@@ -1233,42 +1257,62 @@ fn strict_rows(
     if event_breakdown {
         payload.push("raw_dim");
     }
-    let levels = strict_levels(steps, &payload, scan);
-    let mut fields = vec!["pos".to_owned(), "step_ts".to_owned()];
+    let levels = strict_levels(steps, &payload, true, scan);
+    // The value tuple is the winning row's last `count` step seconds and
+    // payloads; the key maximizes level and then takes the earliest row.
+    let mut fields = (0..count)
+        .map(|offset| format!("t{offset}"))
+        .collect::<Vec<_>>();
+    for index in 0..payload.len() {
+        fields.extend((0..count).map(|offset| format!("p{index}_{offset}")));
+    }
+    let grouped = format!(
+        "SELECT person, max(level_row) AS level,\nargMin(tuple({}), tuple(-toInt64(level_row), pos)) AS winner\nFROM (\n{levels}\n)\nGROUP BY person",
+        fields.join(", ")
+    );
+    let times = (0..count)
+        .map(|offset| format!("tupleElement(winner, {})", offset + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut extracted = vec![format!("[{times}] AS times")];
+    let mut next = count + 1;
     if held {
-        fields.push("if(held IS NULL, '', held)".to_owned());
+        let holds = (0..count)
+            .map(|offset| {
+                let value = format!("tupleElement(winner, {})", next + offset);
+                format!("if({value} IS NULL, '', {value})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        extracted.push(format!("[{holds}] AS holds"));
+        next += count;
     }
     if event_breakdown {
-        fields.push("raw_dim".to_owned());
+        let dims = (0..count)
+            .map(|offset| format!("tupleElement(winner, {})", next + offset))
+            .collect::<Vec<_>>()
+            .join(", ");
+        extracted.push(format!("[{dims}] AS dims"));
     }
-    let broadcast = format!(
-        "SELECT *, max(level_row) OVER (PARTITION BY person) AS level,\nargMin(tuple(pos, entry_row), tuple(-toInt64(level_row), pos)) OVER (PARTITION BY person) AS winner\nFROM (\n{levels}\n)"
-    );
-    let winners = format!(
-        "SELECT *, tupleElement(winner, 1) AS end_pos, tupleElement(winner, 2) AS entry_ts\nFROM (\n{broadcast}\n)"
-    );
-    let aggregated = format!(
-        "SELECT person, level, end_pos, entry_ts,\narraySort(row -> tupleElement(row, 1), groupArray(tuple({}))) AS chain\nFROM (\n{winners}\n)\nWHERE level > 0 AND toInt64(pos) >= toInt64(end_pos) - toInt64(level) + 1 AND pos <= end_pos\nGROUP BY person, level, end_pos, entry_ts",
-        fields.join(", ")
+    let selected = format!(
+        "SELECT person, level, {}\nFROM (\n{grouped}\n)\nWHERE level > 0",
+        extracted.join(", ")
     );
     let mut outputs = vec![
         "person".to_owned(),
         "level".to_owned(),
         format!(
-            "arrayResize(arrayMap(row -> tupleElement(row, 2), chain), {count}, toUInt64(0)) AS step_at"
+            "arrayResize(arrayReverse(arraySlice(times, 1, level)), {count}, toUInt64(0)) AS step_at"
         ),
-        "entry_ts".to_owned(),
+        "arrayElement(times, level) AS entry_ts".to_owned(),
     ];
     if held {
         outputs.push(format!(
-            "arrayResize(arrayMap(row -> if(tupleElement(row, 3) = '', CAST(NULL AS Nullable(String)), tupleElement(row, 3)), chain), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
+            "arrayResize(arrayMap(x -> if(x = '', CAST(NULL AS Nullable(String)), x), arrayReverse(arraySlice(holds, 1, level))), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
         ));
     }
     if event_breakdown {
-        let field = if held { 4 } else { 3 };
-        outputs.push(format!(
-            "tupleElement(arrayElement(chain, 1), {field}) AS entry_dim"
-        ));
+        outputs.push("arrayElement(dims, level) AS entry_dim".to_owned());
     }
     if !exclusions.is_empty() {
         // Exact contiguity puts the matched steps on consecutive canonical
@@ -1278,7 +1322,7 @@ fn strict_rows(
         outputs.push("toUInt64(0) AS excluded_mask".to_owned());
     }
     PersonRows {
-        sql: format!("SELECT {}\nFROM (\n{aggregated}\n)", outputs.join(", ")),
+        sql: format!("SELECT {}\nFROM (\n{selected}\n)", outputs.join(", ")),
         hold_entry: held.then(|| "hold_at[1]".to_owned()),
         dimension: event_breakdown.then(|| "entry_dim".to_owned()),
         mask: (!exclusions.is_empty()).then(|| "excluded_mask".to_owned()),

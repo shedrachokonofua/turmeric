@@ -2855,6 +2855,9 @@ async fn real_clickhouse_strict_long_history_completes_26_steps() {
     let _services = SERVICES.lock().await;
     let (project, reader) = provision(&admin, &url, "funnel-strict-long").await;
     let none = json!({});
+    // Every event carries one held and breakdown value, so the option path
+    // exercises the payload lag columns as well as the step seconds.
+    let plan = json!({"plan": "long"});
     let events = 150_000_i64;
     let mut rows = Vec::with_capacity(events as usize);
     for index in 0..events {
@@ -2864,7 +2867,7 @@ async fn real_clickhouse_strict_long_history_completes_26_steps() {
             1_000_000 + index as u128,
             "A",
             index,
-            &none,
+            &plan,
             &none,
         ));
     }
@@ -2894,13 +2897,23 @@ async fn real_clickhouse_strict_long_history_completes_26_steps() {
         "minute",
         since,
         until,
-        json!({"time_to_convert": true}),
+        json!({
+            "time_to_convert": true,
+            "hold_constant": {"source": "event", "key": "plan"},
+            "breakdown": {"by": "event", "key": "plan"}
+        }),
     );
     let compiled = compile(&timed, context(&project)).unwrap();
     // The removed matcher folded a per-person array of every scanned event.
     assert!(
         !compiled.sql().contains("arrayFold("),
         "strict must not fold a per-person event array"
+    );
+    // A full-partition window would keep the person's whole scanned history
+    // until the winner is known. Every remaining window is ordered per row.
+    assert!(
+        !compiled.sql().contains("OVER (PARTITION BY person)"),
+        "detailed strict must not buffer the person partition"
     );
     let measured = compiled
         .execute_measured(&reader, None, None, None, None)
