@@ -1537,19 +1537,34 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
         project: project.clone(),
         surfaces: published.clone(),
     };
-    // One byte of headroom: the document's last string value is padded with
-    // spaces up to the byte bound, so the replacement entry cannot fit, which
-    // is the refusal under test.
-    let bytes = std::fs::read(&manifest).expect("manifest bytes");
-    let end = bytes
+    // One byte of headroom: the identity source is the one string field that
+    // tolerates a long padded value, so the replacement entry cannot fit,
+    // which is the refusal under test.
+    let mut document = ReaderManifest::load(&manifest).expect("published document");
+    let authority = published[0].authority_id.clone();
+    let identity = "i".repeat(256);
+    document
+        .restricted
+        .get_mut(&ch)
+        .expect("project entries")
+        .get_mut(&authority)
+        .expect("the published entry")
+        .sources
+        .identity = identity;
+    let bytes = document.to_bytes().expect("padded document");
+    let mut padded = bytes;
+    if padded.last() == Some(&b'\n') {
+        padded.pop();
+    }
+    let end = padded
         .iter()
         .rposition(|byte| *byte == b'"')
         .expect("a closing quote");
-    let mut padded = bytes[..end].to_vec();
-    padded.resize(MAX_MANIFEST_BYTES - 1 - (bytes.len() - end), b' ');
-    padded.extend_from_slice(&bytes[end..]);
-    assert_eq!(padded.len(), MAX_MANIFEST_BYTES - 1);
-    std::fs::write(&manifest, padded).unwrap();
+    let room = MAX_MANIFEST_BYTES - 1 - padded.len();
+    padded.splice(end..end, std::iter::repeat(b'a').take(room));
+    padded.push(b'\n');
+    assert_eq!(padded.len(), MAX_MANIFEST_BYTES);
+    std::fs::write(&manifest, &padded).unwrap();
     let member_b = control
         .add_member(
             org.id,
