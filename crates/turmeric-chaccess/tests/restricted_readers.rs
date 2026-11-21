@@ -19,8 +19,8 @@ use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_chaccess::{
     Credentials, Limits, RestrictedDescriptor, deprovision_restricted, ensure_project,
-    ensure_restricted, ensure_restricted_with_limits,
-    restricted_descriptor, restricted_surface_name,
+    ensure_restricted, ensure_restricted_with_limits, restricted_descriptor,
+    restricted_surface_name,
 };
 use turmeric_control::Project;
 use turmeric_query::{
