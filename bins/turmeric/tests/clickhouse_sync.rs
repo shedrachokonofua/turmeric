@@ -1149,12 +1149,9 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         "a raw empty profile still stores the empty document"
     );
     assert_safe_reads(&upgraded_capability, &resumed, 9).await;
-    let helen2 = restricted_latest_profile(
-        &upgraded_capability,
-        &resumed.sources.events,
-        "sync-helen2",
-    )
-    .await;
+    let helen2 =
+        restricted_latest_profile(&upgraded_capability, &resumed.sources.events, "sync-helen2")
+            .await;
     assert!(
         !helen2.contains("plan") && !helen2.contains("SSN-"),
         "the newest hidden-only profile wins without exposing the hidden key: {helen2}"
@@ -1202,7 +1199,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     let repaired_capability = factory
         .capability(&project_a, &revised_access, Some(&ready))
         .expect("repaired capability");
-    assert_safe_reads(&repaired_capability, &ready, 5).await;
+    assert_safe_reads(&repaired_capability, &ready, 9).await;
 
     // An unrelated project keeps working while the first project's credential
     // is replaced, removed or malformed.
@@ -1315,7 +1312,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     let cutover_capability = cutover_factory
         .capability(&project_a, &cutover_access, Some(&cutover_descriptor))
         .expect("cutover capability");
-    assert_safe_reads(&cutover_capability, &cutover_descriptor, 5).await;
+    assert_safe_reads(&cutover_capability, &cutover_descriptor, 9).await;
 
     // The pre-cutover project credential is retired by the same rotation.
     let stale = factory
