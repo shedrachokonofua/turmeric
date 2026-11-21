@@ -298,13 +298,15 @@ The batch route admits at most **eight in-flight request lifecycles** in one
 ingest process, so each replica has its own gate. The gate is process-wide and
 fixed, not a configuration value.
 It is acquired after the token, MAC and project origin-allowlist checks and
-before the request
-body is read; its RAII permit is held until the body, validated/prepared owned
-payload, publication and warning processing are complete or the request is
-cancelled. A ninth authenticated batch is answered `503 unavailable`
-immediately: its body is not read or decompressed, no quota settings or
-evidence read runs, and nothing is published. There is no queue of buffered
-bodies waiting for a permit. This bounds concurrent batch lifecycles, not
+before the request body is read; its RAII permit is held until the body,
+validated/prepared owned payload, publication and warning processing are
+complete or the request is cancelled. Because the allowlist is decided first, a
+token whose origin the project no longer serves is `403 origin_not_allowed`
+even when the gate is full, and never occupies a permit. A ninth otherwise-valid
+batch is answered `503 unavailable` immediately: its body is not read or
+decompressed, no quota settings or evidence read runs, and nothing is published.
+There is no queue of buffered bodies waiting for a permit.
+This bounds concurrent batch lifecycles, not
 process RSS, CPU rate or per-tenant fairness. `POST /_turmeric/r` is outside
 this batch-only gate and is not bounded by it.
 
