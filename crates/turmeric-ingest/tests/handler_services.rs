@@ -640,10 +640,13 @@ async fn cancelling_a_prepared_batch_releases_its_permit() {
     );
 
     // One replacement while the other seven are still held. If the cancelled
-    // request kept its permit, this would be shed.
+    // request had kept its permit, the gate would be full and this request
+    // would be shed with 503 at once. Instead it takes the freed permit and
+    // blocks downstream in preparation, so it is still in flight while the
+    // source stays closed.
     let replacement_app = app.clone();
     let replacement_token = token.clone();
-    let replacement = tokio::spawn(async move {
+    let mut replacement = tokio::spawn(async move {
         replacement_app
             .oneshot(post_with(
                 Some(ORIGIN),
@@ -654,9 +657,12 @@ async fn cancelling_a_prepared_batch_releases_its_permit() {
             .expect("responds")
             .status()
     });
-    tokio::time::timeout(Duration::from_secs(10), source.entered.notified())
-        .await
-        .expect("the replacement reaches quota preparation");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut replacement)
+            .await
+            .is_err(),
+        "the replacement was shed; the cancelled request leaked its permit"
+    );
 
     source.release.add_permits(MAX_IN_FLIGHT_BATCHES * 2);
     let status = tokio::time::timeout(Duration::from_secs(10), replacement)
@@ -750,18 +756,19 @@ async fn rejection_paths_return_their_permits() {
 }
 
 /// A valid token for an origin the project no longer allows is 403, even
-/// while every permit is held, and its body is never read.
+/// while every permit is held, and its body is never read. The held requests
+/// use the base project (whose origin is still allowed) so they occupy the
+/// gate; the denied request uses a second project whose origin was removed.
 #[tokio::test]
 async fn a_removed_origin_is_403_while_the_gate_is_full() {
-    let Some(base) = state().await else {
+    let Some(mut state) = state().await else {
         return;
     };
-    let Some((projects, ch_project)) = test_support::projects(ORIGIN, KEY).await else {
+    let Some((second, ch_project)) = test_support::projects(ORIGIN, KEY).await else {
         return;
     };
-    let mut state = base;
     state.projects = Arc::new(turmeric_control::ProjectCache::with_ttl(
-        projects.control(),
+        second.control(),
         Duration::from_millis(50),
     ));
     let source = BlockingSource::new();
@@ -770,7 +777,7 @@ async fn a_removed_origin_is_403_while_the_gate_is_full() {
     let retention = Arc::new(Retention::new(1 << 20, Metrics::in_memory()));
     state.quota = Arc::new(Adapter::new(evaluator, clock, retention));
     let now = chrono::Utc::now().timestamp();
-    let token = turmeric_token::mint(
+    let removed = turmeric_token::mint(
         &turmeric_token::Claims {
             kid: "k1".into(),
             project: ch_project.clone(),
@@ -782,15 +789,6 @@ async fn a_removed_origin_is_403_while_the_gate_is_full() {
         },
         KEY,
     );
-    let app = router(state.clone());
-    let warm = app
-        .clone()
-        .oneshot(post_with(Some(ORIGIN), &empty_batch("gate-warm"), &token))
-        .await
-        .expect("responds");
-    assert_eq!(warm.status(), StatusCode::OK);
-    source.release.add_permits(1);
-
     let control = state.projects.control();
     let project = control
         .all_projects()
@@ -812,12 +810,14 @@ async fn a_removed_origin_is_403_while_the_gate_is_full() {
         .expect("origin replacement");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
+    let app = router(state.clone());
+    let base_token = token();
     let polled = Arc::new(Semaphore::new(0));
     let mut held = Vec::new();
     for index in 0..MAX_IN_FLIGHT_BATCHES {
         let app = app.clone();
         let request = counted_post(
-            &token,
+            &base_token,
             false,
             empty_batch(&format!("gate-origin-held-{index}")).into_bytes(),
             Arc::new(AtomicUsize::new(0)),
@@ -831,7 +831,7 @@ async fn a_removed_origin_is_403_while_the_gate_is_full() {
 
     let denied_polls = Arc::new(AtomicUsize::new(0));
     let denied = counted_post(
-        &token,
+        &removed,
         false,
         empty_batch("gate-origin-denied").into_bytes(),
         Arc::clone(&denied_polls),
@@ -853,6 +853,6 @@ async fn a_removed_origin_is_403_while_the_gate_is_full() {
             .await
             .expect("a held request finishes")
             .expect("a held request does not panic");
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::OK);
     }
 }
