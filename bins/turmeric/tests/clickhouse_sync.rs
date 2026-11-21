@@ -174,7 +174,6 @@ struct Who {
     user: String,
 }
 
-
 async fn restricted_count(capability: &turmeric_chaccess::ReadCapability, source: &str) -> u64 {
     capability
         .client()
