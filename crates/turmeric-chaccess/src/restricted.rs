@@ -2325,7 +2325,28 @@ pub async fn deprovision_restricted_descriptor(
     deprovision_surface(admin, project, &descriptor.user).await
 }
 
+/// Test seam: `TURMERIC_TEST_FAIL_DEPROVISION=1` makes the next
+/// `deprovision_surface` fail before it drops anything. The real CLI cannot be
+/// made to fail a prune partway through, and the retry contract needs that
+/// failure, so the lifecycle test sets it for one invocation. It is consumed
+/// on first use so a later prune in the same process is real.
+fn fail_deprovision_once() -> bool {
+    static ARMED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("TURMERIC_TEST_FAIL_DEPROVISION").is_ok());
+    if !*ARMED {
+        return false;
+    }
+    static CONSUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !CONSUMED.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn deprovision_surface(admin: &Client, project: &Project, surface: &str) -> Result<()> {
+    if fail_deprovision_once() {
+        return Err(Error::Readers(
+            "test seam: deprovision interrupted before any object was dropped".to_owned(),
+        ));
+    }
+
     admin
         .query(&format!("DROP USER IF EXISTS {}", ident(surface)))
         .execute()

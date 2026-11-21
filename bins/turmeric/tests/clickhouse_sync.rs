@@ -174,6 +174,23 @@ struct Who {
     user: String,
 }
 
+fn cli_with(config: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_turmeric"));
+    command
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .env_remove("TURMERIC_CONFIG")
+        .env_remove("TURMERIC_DATABASE_URL")
+        .env_remove("TURMERIC_CLICKHOUSE_URL")
+        .env_remove("TURMERIC_CLICKHOUSE_USER")
+        .env_remove("TURMERIC_CLICKHOUSE_PASSWORD")
+        .env_remove("TURMERIC_CLICKHOUSE_READERS");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
 async fn restricted_count(capability: &turmeric_chaccess::ReadCapability, source: &str) -> u64 {
     capability
         .client()
@@ -855,6 +872,15 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             .iter()
             .any(|descriptor| descriptor.user == old_name)
     );
+    let old_password = ReaderManifest::load(&manifest)
+        .expect("published document")
+        .restricted_password_for_surface(ch, &old_name)
+        .expect("the old credential is published")
+        .to_owned();
+    let published_names: Vec<&str> = published
+        .iter()
+        .map(|descriptor| descriptor.user.as_str())
+        .collect();
 
     // The layout change: member 0's policy now also hides a property key, so
     // its restriction set — and therefore its surface name — changes while its
@@ -889,9 +915,15 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     );
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("ceiling"), "{stderr}");
-    assert!(
-        !user_exists(&admin, &new_name).await,
+    assert_eq!(
+        native_count(&admin, "system.users", &published_names).await,
+        8,
         "the refusal created no ninth native user"
+    );
+    assert_eq!(
+        native_count(&admin, "system.databases", &published_names).await,
+        8,
+        "the refusal created no ninth native database"
     );
     assert!(user_exists(&admin, &old_name).await);
     assert!(
@@ -900,9 +932,58 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             .any(|descriptor| descriptor.user == old_name),
         "the failed run left the old credential published"
     );
+    let others: Vec<String> = document_surfaces(&manifest, ch)
+        .iter()
+        .filter(|descriptor| descriptor.user != old_name)
+        .map(|descriptor| descriptor.user.clone())
+        .collect();
+    assert_eq!(others.len(), 7);
 
-    // Stage one of the cutover: withdraw the surface this provisioner no longer
-    // builds, publish that withdrawal, and delete its native objects.
+    // The withdrawal publishes before it deletes. A prune that fails leaves
+    // the surface in the retired queue with its native objects intact, and the
+    // next run retries it.
+    let interrupted = cli_with(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--withdraw-stale",
+            "--prune",
+        ],
+        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
+    );
+    assert!(!interrupted.status.success(), "the armed prune must fail");
+    let retired = ReaderManifest::load(&manifest)
+        .expect("published withdrawal")
+        .retired_descriptors();
+    assert!(
+        retired.iter().any(|descriptor| descriptor.user == old_name
+            && descriptor.authority_id == members[0].to_string()),
+        "the retired queue keeps the old surface's identity: {retired:?}"
+    );
+    assert!(
+        !std::fs::read_to_string(&manifest)
+            .expect("manifest text")
+            .contains(&old_password),
+        "a retired entry carries no password"
+    );
+    assert!(
+        user_exists(&admin, &old_name).await,
+        "the failed prune deleted nothing"
+    );
+    assert_eq!(native_count(&admin, "system.users", &published_names).await, 8);
+    for other in &others {
+        assert!(
+            user_exists(&admin, other).await,
+            "the interrupted prune left {other} alone"
+        );
+    }
+
+    // The retry deletes the withdrawn surface and frees its slot.
     succeeded(&cli(
         &config.0,
         &[
@@ -923,9 +1004,23 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         "the withdrawn surface is unpublished"
     );
     assert!(
+        ReaderManifest::load(&manifest)
+            .expect("pruned document")
+            .retired_descriptors()
+            .iter()
+            .all(|descriptor| descriptor.user != old_name),
+        "the retried prune removed the retired entry"
+    );
+    assert!(
         !user_exists(&admin, &old_name).await,
         "prune deleted the withdrawn native surface and freed its slot"
     );
+    let survivors: Vec<&str> = others.iter().map(String::as_str).collect();
+    assert_eq!(native_count(&admin, "system.users", &survivors).await, 7);
+    assert_eq!(native_count(&admin, "system.databases", &survivors).await, 7);
+    for other in &others {
+        assert!(user_exists(&admin, other).await, "{other} was not pruned");
+    }
 
     // Stage two: the routine run provisions and publishes the new layout.
     succeeded(&cli(&config.0, &routine));
@@ -939,6 +1034,23 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             .any(|published| published == &descriptor),
         "the published document carries the exact ready descriptor"
     );
+    let mut after = survivors.to_vec();
+    after.push(new_name.as_str());
+    assert_eq!(
+        native_count(&admin, "system.users", &after).await,
+        8,
+        "the replacement fills the freed slot and no more"
+    );
+    assert_eq!(native_count(&admin, "system.databases", &after).await, 8);
+    let replaced = ReaderManifest::load(&manifest).expect("replacement document");
+    for other in &others {
+        assert!(
+            replaced
+                .restricted_password_for_surface(ch, other)
+                .is_some_and(|password| password != old_password),
+            "{other}'s credential was lost or reused the withdrawn password"
+        );
+    }
 
     // The published credential serves exactly the permitted rows, with the
     // hidden column and key enforced.
@@ -991,6 +1103,20 @@ async fn user_exists(admin: &Client, user: &str) -> bool {
         .expect("user count")
         .n
         == 1
+}
+
+async fn native_count(admin: &Client, table: &str, names: &[&str]) -> u64 {
+    let mut total = 0;
+    for name in names {
+        total += admin
+            .query(&format!("SELECT count() AS n FROM {table} WHERE name = ?"))
+            .bind(name)
+            .fetch_one::<Count>()
+            .await
+            .expect("native count")
+            .n;
+    }
+    total
 }
 
 /// Retires every surface this test provisioned and refunds its ledger rows,
