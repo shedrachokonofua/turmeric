@@ -806,14 +806,16 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         members.push(member.id);
         policies.push(policy.id);
     }
-    turmeric_store::insert_batch(
-        &admin,
-        &batch(&ch_a, "pageview", "env0", "1.0.0"),
-        &format!("w-{suffix}"),
-        3,
-    )
-    .await
-    .expect("env0 events");
+    for copy in 0..3u32 {
+        turmeric_store::insert_batch(
+            &admin,
+            &batch(&ch_a, "pageview", "env0", "1.0.0"),
+            &format!("w-{suffix}-{copy}"),
+            1,
+        )
+        .await
+        .expect("env0 events");
+    }
 
     let ch = ch_a.as_str();
     let routine = [
