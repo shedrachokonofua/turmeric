@@ -295,7 +295,8 @@ a deployment cannot configure a static project, signing key or origin list.
 5. Over quota: return 429, and degrade in the order replay → network bodies → console → events, each recorded as an ingestion warning.
 
 The batch route admits at most **eight in-flight request lifecycles** in one
-ingest process. The gate is process-wide and fixed, not a configuration value.
+ingest process, so each replica has its own gate. The gate is process-wide and
+fixed, not a configuration value.
 It is acquired after the token, MAC and origin checks and before the request
 body is read; its RAII permit is held until the body, validated/prepared owned
 payload, publication and warning processing are complete or the request is
