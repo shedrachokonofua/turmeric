@@ -1782,10 +1782,7 @@ async fn an_overlong_step_past_the_window_does_not_poison_the_carried_run() {
     )
     .await;
     assert!(
-        empty_paths
-            .nodes
-            .iter()
-            .any(|node| node.label == "/start"),
+        empty_paths.nodes.iter().any(|node| node.label == "/start"),
         "the empty step past max_steps must not fail the query: {:?}",
         empty_paths.nodes
     );

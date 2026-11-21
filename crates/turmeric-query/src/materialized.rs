@@ -141,7 +141,13 @@ mod tests {
             "JSONExtractString(properties, {p1:String})"
         );
         assert_eq!(
-            string_expr("properties", "$host", "{p1:String}", FilterSource::Person, true),
+            string_expr(
+                "properties",
+                "$host",
+                "{p1:String}",
+                FilterSource::Person,
+                true
+            ),
             "JSONExtractString(properties, {p1:String})"
         );
         assert_eq!(

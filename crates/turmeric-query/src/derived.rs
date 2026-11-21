@@ -112,12 +112,16 @@ impl DerivedPlan {
                             detail,
                         }
                     })?;
-                    (expression(&rule.expression, parameters, leaf.stored())?, value_type)
+                    (
+                        expression(&rule.expression, parameters, leaf.stored())?,
+                        value_type,
+                    )
                 }
                 Derived::Lookup(table) => {
                     let table_name = bind(parameters, Parameter::String(name.clone()));
                     let rows = Source::lookup_rows(table_name).render();
-                    let key = property(&table.source, ValueType::String, parameters, leaf.stored())?;
+                    let key =
+                        property(&table.source, ValueType::String, parameters, leaf.stored())?;
                     from.push_str(&format!(" LEFT JOIN (SELECT key AS dl{index}_key, value AS dl{index}_value FROM {rows}) AS dl{index} ON ifNull({key}, '') = dl{index}.dl{index}_key"));
                     (
                         lookup_value(&format!("dl{index}_value"), table.value_type),
