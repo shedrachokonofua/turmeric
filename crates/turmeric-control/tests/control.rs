@@ -434,8 +434,8 @@ async fn endpoint_pattern_history_is_capped_per_project() {
     // The row is inserted directly, which is the state an upgrade finds.
     let legacy = "/history/legacy";
     sqlx::query(
-        "INSERT INTO definitions (id, project_id, kind, name, definition, version) \
-         VALUES ($1, $2, $3, $4, $5, 1)",
+        "INSERT INTO definitions (id, project_id, kind, name, definition, version, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 1, clock_timestamp())",
     )
     .bind(uuid::Uuid::new_v4())
     .bind(project)
