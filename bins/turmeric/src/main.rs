@@ -451,18 +451,30 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     clickhouse_sync(
                         config,
                         &control,
-                        rotate,
                         project.as_deref(),
                         manifest.as_deref(),
-                        cutover,
-                        prune,
-                        withdraw_stale,
+                        SyncMode {
+                            rotate,
+                            cutover,
+                            prune,
+                            withdraw_stale,
+                        },
                     )
                     .await?;
                 }
             }
             Ok(())
         })
+}
+
+/// The mode flags of one `clickhouse-sync` invocation: which of the mutually
+/// constrained behaviours the run performs.
+#[derive(Clone, Copy)]
+struct SyncMode {
+    rotate: bool,
+    cutover: bool,
+    prune: bool,
+    withdraw_stale: bool,
 }
 
 /// Applies the ClickHouse schema, then ensures each selected project's
@@ -485,17 +497,14 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
 async fn clickhouse_sync(
     config: &Config,
     control: &Control,
-    rotate: bool,
     only: Option<&str>,
     manifest: Option<&Path>,
-    cutover: bool,
-    prune: bool,
-    withdraw_stale: bool,
+    mode: SyncMode,
 ) -> Result<()> {
-    if rotate && only.is_none() {
+    if mode.rotate && only.is_none() {
         bail!("clickhouse-sync --rotate requires --project <ch_project_id>");
     }
-    if cutover && only.is_some() {
+    if mode.cutover && only.is_some() {
         bail!("clickhouse-sync --cutover replaces the whole document; omit --project");
     }
     let client = clickhouse_client(config);
@@ -516,7 +525,7 @@ async fn clickhouse_sync(
     let mut document = match manifest {
         Some(path) if path.exists() => match ReaderManifest::load(path) {
             Ok(document) => document,
-            Err(error) if cutover => {
+            Err(error) if mode.cutover => {
                 eprintln!(
                     "replacing the existing reader document because --cutover was requested: \
                      {error}"
@@ -531,7 +540,7 @@ async fn clickhouse_sync(
         },
         _ => ReaderManifest::empty(),
     };
-    let replace = rotate || cutover;
+    let replace = mode.rotate || mode.cutover;
     let published = manifest.is_some();
     // `before` is the document last written, so an unchanged run does not
     // rewrite the mount. Each project is published as soon as its own
@@ -553,7 +562,7 @@ async fn clickhouse_sync(
     // happens before any native deletion below, so a still-published surface is
     // never dropped; the replacement is provisioned and published by a later
     // run, once the readers of the withdrawn credential are quiesced.
-    if withdraw_stale {
+    if mode.withdraw_stale {
         let path = manifest.expect("--withdraw-stale requires --manifest");
         for project in &selected {
             let current = current_surface_names(control, project).await?;
@@ -573,7 +582,7 @@ async fn clickhouse_sync(
         publish_document(path, &document, &mut before, &mut wrote)?;
     }
     for project in &selected {
-        if withdraw_stale {
+        if mode.withdraw_stale {
             // The withdrawal stage provisions nothing: a replacement published
             // here would serve a credential the withdrawn readers still hold,
             // and at the ceiling there is no free slot yet.
@@ -602,7 +611,7 @@ async fn clickhouse_sync(
             }
         }
     }
-    if prune {
+    if mode.prune {
         let kept: BTreeSet<(String, String)> = document
             .retired_descriptors()
             .iter()
