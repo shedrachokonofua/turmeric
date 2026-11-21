@@ -1960,6 +1960,114 @@ async fn restricted_insights() {
         "{steps:?}"
     );
 
+    // Strict order runs item 186's per-row chain matcher on the same surface.
+    // The chain reads only the scan's own columns, so the restricted leaf
+    // keeps its sanitized JSON access and names no stored `prop_*` alias.
+    let strict = base(json!({
+        "kind": "funnels",
+        "steps": [
+            {"source": "event", "name": "view"},
+            {"source": "event", "name": "buy"}
+        ],
+        "order": "strict",
+        "conversion_window": {"count": 1, "unit": "day"}
+    }));
+    let strict_sql = compiled_sql(&main, &project.ch_project_id, strict.clone()).await;
+    assert!(
+        !strict_sql.contains("prop_"),
+        "a restricted strict funnel must not name a stored column: {strict_sql}"
+    );
+    assert!(
+        strict_sql.contains("lagInFrame"),
+        "the strict chain matcher compiled: {strict_sql}"
+    );
+    let steps = match run(&main, &project.ch_project_id, strict).await {
+        QueryResult::Funnels(result) => result
+            .steps
+            .into_iter()
+            .map(|step| (step.index, step.label, step.persons, step.drop_off))
+            .collect::<Vec<_>>(),
+        other => panic!("expected funnels, got {other:?}"),
+    };
+    assert_eq!(
+        steps,
+        vec![(0, "view".to_owned(), 4, 0), (1, "buy".to_owned(), 3, 1)]
+    );
+
+    // The detailed strict path carries the payload columns through the same
+    // chain: conversion timing is computed over the surface, not the table.
+    let strict_timed = base(json!({
+        "kind": "funnels",
+        "steps": [
+            {"source": "event", "name": "view"},
+            {"source": "event", "name": "buy"}
+        ],
+        "order": "strict",
+        "conversion_window": {"count": 1, "unit": "day"},
+        "time_to_convert": true
+    }));
+    let timed_sql = compiled_sql(&main, &project.ch_project_id, strict_timed.clone()).await;
+    assert!(
+        !timed_sql.contains("prop_"),
+        "a restricted timed strict funnel must not name a stored column: {timed_sql}"
+    );
+    let timed = match run(&main, &project.ch_project_id, strict_timed).await {
+        QueryResult::Funnels(result) => result.steps,
+        other => panic!("expected funnels, got {other:?}"),
+    };
+    assert_eq!(
+        timed
+            .iter()
+            .map(|step| (step.index, step.persons))
+            .collect::<Vec<_>>(),
+        vec![(0, 4), (1, 3)],
+        "{timed:?}"
+    );
+    assert_eq!(
+        timed
+            .iter()
+            .map(|step| {
+                (
+                    step.index,
+                    step.average_time_seconds.seconds(),
+                    step.median_time_seconds.seconds(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        // The three winning strict attempts convert 83100 s, 82800 s and
+        // 1800 s after their matched entry; the entry step is zero.
+        vec![
+            (0, Some(0.0), Some(0.0)),
+            (1, Some(55_900.0), Some(82_800.0))
+        ],
+        "{timed:?}"
+    );
+
+    // A step matcher on a hidden key never matches through the strict chain
+    // either: the mask holds and the result is empty, never `/hidden-1`.
+    let strict_leak = base(json!({
+        "kind": "funnels",
+        "steps": [
+            {"source": "virtual_event", "name": "leak_path"},
+            {"source": "event", "name": "buy"}
+        ],
+        "order": "strict",
+        "conversion_window": {"count": 1, "unit": "day"}
+    }));
+    let leak_steps = match run(&main, &project.ch_project_id, strict_leak).await {
+        QueryResult::Funnels(result) => result
+            .steps
+            .into_iter()
+            .map(|step| step.persons)
+            .collect::<Vec<_>>(),
+        other => panic!("expected funnels, got {other:?}"),
+    };
+    assert_eq!(
+        leak_steps,
+        vec![0, 0],
+        "a hidden step matcher cannot match a strict funnel"
+    );
+
     let retention = base(json!({
         "kind": "retention",
         "start": {"source": "event", "name": "view"},
