@@ -289,29 +289,40 @@ try {
   await poll(() => jsRequest(4322, "$JS.API.INFO"), value => !value.error);
   const received: Record<string, { metrics: number; traces: number; cacheHit: number; cacheMiss: number }> = {};
   const receiverStalls: StallEvent[] = [];
-  receiver = Bun.serve({ hostname: "127.0.0.1", port: 4318, async fetch(req) {
-    const body = Buffer.from(await req.arrayBuffer());
-    const signal = new URL(req.url).pathname.endsWith("metrics") ? "metrics" : "traces";
-    const parseStartedAtMs = Date.now(), parseStarted = performance.now();
-    for (const resource of messages(body, 1)) {
-      const resourceMessage = messages(resource, 1)[0]!;
-      let name = "";
-      for (const attr of messages(resourceMessage, 1)) if (messages(attr, 1)[0]?.toString() === "service.name") name = messages(messages(attr, 2)[0]!, 1)[0]?.toString() ?? "";
-      const row = received[name] ??= { metrics: 0, traces: 0, cacheHit: 0, cacheMiss: 0 }; row[signal]++;
-      if (signal === "metrics") for (const scope of messages(resource, 2)) for (const metric of messages(scope, 2)) {
-        if (messages(metric, 1)[0]?.toString() !== "turmeric.symbolicate.cache") continue;
-        for (const sum of messages(metric, 7)) for (const point of messages(sum, 1)) {
-          const value = messages(point, 6)[0];
-          for (const attr of messages(point, 7)) {
-            const label = messages(messages(attr, 2)[0]!, 1)[0]?.toString();
-            if (label === "hit") row.cacheHit = Number(value?.readBigInt64LE() ?? 0);
-            if (label === "miss") row.cacheMiss = Number(value?.readBigInt64LE() ?? 0);
+  // The OTLP receiver shares Bun's event loop with the latency client. Parsing
+  // a large export here would pause every in-flight request, so buffer it and
+  // drain only outside the measured window. The parse timing is recorded then,
+  // the same stall attribution the in-handler parse used to record.
+  const exported: { signal: "metrics" | "traces"; body: Buffer }[] = [];
+  function drain() {
+    while (exported.length > 0) {
+      const { signal, body } = exported.shift()!;
+      const parseStartedAtMs = Date.now(), parseStarted = performance.now();
+      for (const resource of messages(body, 1)) {
+        const resourceMessage = messages(resource, 1)[0]!;
+        let name = "";
+        for (const attr of messages(resourceMessage, 1)) if (messages(attr, 1)[0]?.toString() === "service.name") name = messages(messages(attr, 2)[0]!, 1)[0]?.toString() ?? "";
+        const row = received[name] ??= { metrics: 0, traces: 0, cacheHit: 0, cacheMiss: 0 }; row[signal]++;
+        if (signal === "metrics") for (const scope of messages(resource, 2)) for (const metric of messages(scope, 2)) {
+          if (messages(metric, 1)[0]?.toString() !== "turmeric.symbolicate.cache") continue;
+          for (const sum of messages(metric, 7)) for (const point of messages(sum, 1)) {
+            const value = messages(point, 6)[0];
+            for (const attr of messages(point, 7)) {
+              const label = messages(messages(attr, 2)[0]!, 1)[0]?.toString();
+              if (label === "hit") row.cacheHit = Number(value?.readBigInt64LE() ?? 0);
+              if (label === "miss") row.cacheMiss = Number(value?.readBigInt64LE() ?? 0);
+            }
           }
         }
       }
+      const parseMs = performance.now() - parseStarted;
+      if (parseMs >= 10) receiverStalls.push({ startedAtMs: parseStartedAtMs, endedAtMs: Date.now(), stallMs: parseMs });
     }
-    const parseMs = performance.now() - parseStarted;
-    if (parseMs >= 10) receiverStalls.push({ startedAtMs: parseStartedAtMs, endedAtMs: Date.now(), stallMs: parseMs });
+  }
+  receiver = Bun.serve({ hostname: "127.0.0.1", port: 4318, async fetch(req) {
+    const body = Buffer.from(await req.arrayBuffer());
+    const signal = new URL(req.url).pathname.endsWith("metrics") ? "metrics" : "traces";
+    exported.push({ signal, body });
     return new Response(null, { status: 200, headers: { "content-type": "application/x-protobuf" } });
   } });
   // The project is a database row. A unique slug and ClickHouse id keep repeat
@@ -331,6 +342,7 @@ try {
   if (apiToken === undefined) throw new Error("bootstrap api-token create printed no token");
   for (const telemetry of [false, true]) {
     for (const key of Object.keys(received)) delete received[key];
+    exported.length = 0;
     const mode: ModeEvidence = { telemetry, rssMiB: {}, idleSamples: {}, exporters: {}, channelProof: [] }; report.modes.push(mode);
     const env: NodeJS.ProcessEnv = { ...baseEnv };
     if (telemetry) env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
@@ -366,7 +378,7 @@ try {
     mode.warmup = { session, mappedErrorRows: Number(mapped) };
     // A cache hit has no second storage GET. The exported hit/miss counters
     // prove the shared worker cache in telemetry-on mode; off uses the same path.
-    if (telemetry) await poll(async () => received["turmeric-worker"], row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
+    if (telemetry) await poll(async () => { drain(); return received["turmeric-worker"]; }, row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
     if (telemetry) mode.warmup.cache = structuredClone(received["turmeric-worker"]!);
     const clientProbe = startClientProbe();
     const probe = startProbe(`${telemetry}-stall-probe`);
@@ -454,11 +466,12 @@ try {
       mode.channelProof.push({ channel, sequence: msg.message.seq, batchId: payload.batch_id, headers });
     }
     await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}'`), value => Number(value) === ids.length, budgets.drainTimeoutMs);
-    if (telemetry) await poll(async () => received, rows => ["turmeric-ingest", "turmeric-worker", "turmeric-api"].every(role => (rows[role]?.metrics ?? 0) > 0) && (rows["turmeric-worker"]?.traces ?? 0) > 0);
+    if (telemetry) await poll(async () => { drain(); return received; }, rows => ["turmeric-ingest", "turmeric-worker", "turmeric-api"].every(role => (rows[role]?.metrics ?? 0) > 0) && (rows["turmeric-worker"]?.traces ?? 0) > 0);
     for (let i = 0; i < budgets.runtime.idleSamples; i++) {
       await delay(budgets.runtime.idleSampleMs);
       for (const [role, child] of Object.entries(roles)) (mode.idleSamples[role] ??= []).push(rss(child.pid!));
     }
+    drain();
     mode.exporters = structuredClone(received);
     for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]!);
     await Promise.all(Object.values(roles).map(stop));
@@ -467,7 +480,7 @@ try {
       const server = finalTimings.get(slow.batchId);
       if (server) slow.server = server;
     }
-    if (!telemetry) assert(Object.keys(received).length === 0, "telemetry-off must export nothing");
+    if (!telemetry) { drain(); assert(Object.keys(received).length === 0, "telemetry-off must export nothing"); }
   }
   const original = await topology();
   const leaderIndex = Number(original.cluster.leader.replace("budget-", ""));

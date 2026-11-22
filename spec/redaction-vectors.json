@@ -1,111 +1,760 @@
 {
   "text": [
-    {"input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}", "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"},
-    {"input": "token=abc", "output": "token=[REDACTED:oauth]"},
-    {"input": "failed access_token=abc please retry", "output": "failed access_token=[REDACTED:oauth] please retry"},
-    {"input": "contact ada@example.com today", "output": "contact [REDACTED:email] today"},
-    {"input": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln here", "output": "jwt [REDACTED:jwt] here"},
-    {"input": "card 4539 1488 0343 6467 ok", "output": "card [REDACTED:card] ok"},
-    {"input": "card 4539-1488-0343-6467 ok", "output": "card [REDACTED:card] ok"},
-    {"input": "card 4539  1488 0343 6467 ok", "output": "card [REDACTED:card] ok"},
-    {"input": "card 4539\t1488\t0343\t6467 ok", "output": "card [REDACTED:card] ok"},
-    {"input": "card 4539 - 1488 0343 6467 ok", "output": "card [REDACTED:card] ok"},
-    {"input": "not card 1234 5678 9012 3456", "output": "not card 1234 5678 9012 3456"},
-    {"input": "not card 1234  5678 9012 3456", "output": "not card 1234  5678 9012 3456"},
-    {"input": "order 123456789 shipped", "output": "order [REDACTED:digits] shipped"},
-    {"input": "short 12345678 digits", "output": "short 12345678 digits"},
-    {"input": "ada@example.com", "output": "[REDACTED:email]"},
-    {"input": "contact ada%40example.com today", "output": "contact [REDACTED:email] today"},
-    {"input": "contact ada%25%40example.com today", "output": "contact ada%25[REDACTED:email] today"},
-    {"input": "{\"email\":\"ada%40example.com\"}", "output": "{\"email\":\"[REDACTED:email]\"}"},
-    {"input": "no sensitive data here", "output": "no sensitive data here"},
-    {"input": "[REDACTED:email]", "output": "[REDACTED:email]"},
-    {"input": "[REDACTED:digits] and [REDACTED:card]", "output": "[REDACTED:digits] and [REDACTED:card]"},
-    {"input": "card é4539 1488 0343 6467 ok", "output": "card é[REDACTED:card] ok"},
-    {"input": "طلب ١٢٣٤٥٦٧٨٩ تم", "output": "طلب [REDACTED:digits] تم"}
+    {
+      "input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}",
+      "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"
+    },
+    {
+      "input": "token=abc",
+      "output": "token=[REDACTED:oauth]"
+    },
+    {
+      "input": "failed access_token=abc please retry",
+      "output": "failed access_token=[REDACTED:oauth] please retry"
+    },
+    {
+      "input": "contact ada@example.com today",
+      "output": "contact [REDACTED:email] today"
+    },
+    {
+      "input": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln here",
+      "output": "jwt [REDACTED:jwt] here"
+    },
+    {
+      "input": "card 4539 1488 0343 6467 ok",
+      "output": "card [REDACTED:card] ok"
+    },
+    {
+      "input": "card 4539-1488-0343-6467 ok",
+      "output": "card [REDACTED:card] ok"
+    },
+    {
+      "input": "card 4539  1488 0343 6467 ok",
+      "output": "card [REDACTED:card] ok"
+    },
+    {
+      "input": "card 4539\t1488\t0343\t6467 ok",
+      "output": "card [REDACTED:card] ok"
+    },
+    {
+      "input": "card 4539 - 1488 0343 6467 ok",
+      "output": "card [REDACTED:card] ok"
+    },
+    {
+      "input": "not card 1234 5678 9012 3456",
+      "output": "not card 1234 5678 9012 3456"
+    },
+    {
+      "input": "not card 1234  5678 9012 3456",
+      "output": "not card 1234  5678 9012 3456"
+    },
+    {
+      "input": "order 123456789 shipped",
+      "output": "order [REDACTED:digits] shipped"
+    },
+    {
+      "input": "short 12345678 digits",
+      "output": "short 12345678 digits"
+    },
+    {
+      "input": "ada@example.com",
+      "output": "[REDACTED:email]"
+    },
+    {
+      "input": "contact ada%40example.com today",
+      "output": "contact [REDACTED:email] today"
+    },
+    {
+      "input": "contact ada%25%40example.com today",
+      "output": "contact ada%25[REDACTED:email] today"
+    },
+    {
+      "input": "{\"email\":\"ada%40example.com\"}",
+      "output": "{\"email\":\"[REDACTED:email]\"}"
+    },
+    {
+      "input": "no sensitive data here",
+      "output": "no sensitive data here"
+    },
+    {
+      "input": "[REDACTED:email]",
+      "output": "[REDACTED:email]"
+    },
+    {
+      "input": "[REDACTED:digits] and [REDACTED:card]",
+      "output": "[REDACTED:digits] and [REDACTED:card]"
+    },
+    {
+      "input": "card é4539 1488 0343 6467 ok",
+      "output": "card é[REDACTED:card] ok"
+    },
+    {
+      "input": "طلب ١٢٣٤٥٦٧٨٩ تم",
+      "output": "طلب [REDACTED:digits] تم"
+    },
+    {
+      "input": "token= is missing; request 12345 failed",
+      "output": "token=[REDACTED:oauth] is missing; request 12345 failed"
+    },
+    {
+      "input": "{\"note\":\"retry with access_token=TOPSECRET later\"}",
+      "output": "{\"note\":\"retry with access_token=[REDACTED:oauth] later\"}"
+    },
+    {
+      "input": "password=[\"TOPSECRET\"]&page=2",
+      "output": "password=[REDACTED:oauth]&page=2"
+    },
+    {
+      "input": "{\"note\":\"retry ?code=secret\",\"other\":\"safe\"}",
+      "output": "{\"note\":\"retry ?code=[REDACTED:oauth]\",\"other\":\"safe\"}"
+    },
+    {
+      "input": "password=hunter2,[\"suffix\"]&grant_type=password",
+      "output": "password=[REDACTED:oauth]&grant_type=password"
+    }
   ],
   "url": [
-    {"input": "https://app.example/cb?code=abc&state=xyz&page=2", "output": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]&page=2"},
-    {"input": "https://app.example/cb#access_token=t1&x=1", "output": "https://app.example/cb#access_token=[REDACTED:oauth]&x=1"},
-    {"input": "https://app.example/cb?code=1&state=2&access_token=3&id_token=4&refresh_token=5&token=6&client_secret=7&password=8&session_state=9", "output": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]&access_token=[REDACTED:oauth]&id_token=[REDACTED:oauth]&refresh_token=[REDACTED:oauth]&token=[REDACTED:oauth]&client_secret=[REDACTED:oauth]&password=[REDACTED:oauth]&session_state=[REDACTED:oauth]"},
-    {"input": "https://app.example/p?email=ada@example.com", "output": "https://app.example/p?email=[REDACTED:email]"},
-    {"input": "https://app.example/p?page=2&sort=asc", "output": "https://app.example/p?page=2&sort=asc"},
-    {"input": "HTTPS://App.Example/P?page=2", "output": "HTTPS://App.Example/P?page=2"},
-    {"input": "foo://u:p@/x?code=abc", "output": "foo:///x?code=[REDACTED:oauth]"},
-    {"input": "//u:p@host.test/cb?code=abc", "output": "//host.test/cb?code=[REDACTED:oauth]"},
-    {"input": "/cb?next=//user@evil.test/x", "output": "/cb?next=//[REDACTED:email]/x"},
-    {"input": "https://app.example/p/x@y?code=abc", "output": "https://app.example/p/x@y?code=[REDACTED:oauth]"},
-    {"input": "https://app.example/p?next=/cb?code=abc", "output": "https://app.example/p?next=/cb?code=[REDACTED:oauth]"},
-    {"input": "https://app.example/p?redirect_uri=https://x.test/cb?code=abc&state=s", "output": "https://app.example/p?redirect_uri=https://x.test/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"},
-    {"input": "https://app.example/p?xcode=abc", "output": "https://app.example/p?xcode=abc"},
-    {"input": "https://app.example/p?co%64e=abc", "output": "https://app.example/p?co%64e=[REDACTED:oauth]"},
-    {"input": "not a url ada@example.com", "output": "not a url [REDACTED:email]"},
-    {"input": "https://app.example/p?code=[REDACTED:oauth]", "output": "https://app.example/p?code=[REDACTED:oauth]"},
-    {"input": "https://user@host.com/p?access_token=SECRET", "output": "https://host.com/p?access_token=[REDACTED:oauth]"},
-    {"input": "https://user:pass@host.com/p?code=abc", "output": "https://host.com/p?code=[REDACTED:oauth]"},
-    {"input": "https://1234567890.example.com/p?code=abc", "output": "https://[REDACTED:digits].example.com/p?code=[REDACTED:oauth]"},
-    {"input": "/callback?code=abc", "output": "/callback?code=[REDACTED:oauth]"},
-    {"input": "/cb#access_token=t1&x=1", "output": "/cb#access_token=[REDACTED:oauth]&x=1"},
-    {"input": "/p//x@y?code=abc", "output": "/p//x@y?code=[REDACTED:oauth]"},
-    {"input": "/a//b@c/d", "output": "/a//b@c/d"},
-    {"input": "/assets//img@2x?token=SECRET", "output": "/assets//img@2x?token=[REDACTED:oauth]"},
-    {"input": "/assets//img@2x.png?token=SECRET", "output": "/assets//[REDACTED:email]?token=[REDACTED:oauth]"},
-    {"input": "https://app.example/assets/img@2x.png", "output": "https://app.example/assets/[REDACTED:email]"},
-    {"input": "custom+scheme://u:p@host.test/cb?code=abc", "output": "custom+scheme://host.test/cb?code=[REDACTED:oauth]"},
-    {"input": " https://u:p@host.test/cb?code=abc", "output": " https://host.test/cb?code=[REDACTED:oauth]"},
-    {"input": "see http://u:p@host.test/cb?code=abc", "output": "see http://host.test/cb?code=[REDACTED:oauth]"},
-    {"input": "see http://a.test and http://u:p@b.test/x?code=1", "output": "see http://a.test and http://b.test/x?code=[REDACTED:oauth]"},
-    {"input": "see http://a.test and x@y.test", "output": "see http://a.test and [REDACTED:email]"},
-    {"input": "/x/http://u@h/p", "output": "/x/http://u@h/p"},
-    {"input": "/p:x//y@z?code=abc", "output": "/p:x//y@z?code=[REDACTED:oauth]"},
-    {"input": "/p://y@z?code=abc", "output": "/p://y@z?code=[REDACTED:oauth]"},
-    {"input": "ht\ttps://u:p@host.test/cb?code=abc", "output": "ht\ttps://host.test/cb?code=[REDACTED:oauth]"},
-    {"input": "https://example.test/customers/ada%25%40example.com", "output": "https://example.test/customers/ada%25[REDACTED:email]"},
-    {"input": "https://app.example/#/cb?code=abc&state=xyz", "output": "https://app.example/#/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}
+    {
+      "input": "https://app.example/cb?code=abc&state=xyz&page=2",
+      "output": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]&page=2"
+    },
+    {
+      "input": "https://app.example/cb#access_token=t1&x=1",
+      "output": "https://app.example/cb#access_token=[REDACTED:oauth]&x=1"
+    },
+    {
+      "input": "https://app.example/cb?code=1&state=2&access_token=3&id_token=4&refresh_token=5&token=6&client_secret=7&password=8&session_state=9",
+      "output": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]&access_token=[REDACTED:oauth]&id_token=[REDACTED:oauth]&refresh_token=[REDACTED:oauth]&token=[REDACTED:oauth]&client_secret=[REDACTED:oauth]&password=[REDACTED:oauth]&session_state=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.example/p?email=ada@example.com",
+      "output": "https://app.example/p?email=[REDACTED:email]"
+    },
+    {
+      "input": "https://app.example/p?page=2&sort=asc",
+      "output": "https://app.example/p?page=2&sort=asc"
+    },
+    {
+      "input": "HTTPS://App.Example/P?page=2",
+      "output": "HTTPS://App.Example/P?page=2"
+    },
+    {
+      "input": "foo://u:p@/x?code=abc",
+      "output": "foo:///x?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "//u:p@host.test/cb?code=abc",
+      "output": "//host.test/cb?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "/cb?next=//user@evil.test/x",
+      "output": "/cb?next=//[REDACTED:email]/x"
+    },
+    {
+      "input": "https://app.example/p/x@y?code=abc",
+      "output": "https://app.example/p/x@y?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.example/p?next=/cb?code=abc",
+      "output": "https://app.example/p?next=/cb?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.example/p?redirect_uri=https://x.test/cb?code=abc&state=s",
+      "output": "https://app.example/p?redirect_uri=https://x.test/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.example/p?xcode=abc",
+      "output": "https://app.example/p?xcode=abc"
+    },
+    {
+      "input": "https://app.example/p?co%64e=abc",
+      "output": "https://app.example/p?co%64e=[REDACTED:oauth]"
+    },
+    {
+      "input": "not a url ada@example.com",
+      "output": "not a url [REDACTED:email]"
+    },
+    {
+      "input": "https://app.example/p?code=[REDACTED:oauth]",
+      "output": "https://app.example/p?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://user@host.com/p?access_token=SECRET",
+      "output": "https://host.com/p?access_token=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://user:pass@host.com/p?code=abc",
+      "output": "https://host.com/p?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://1234567890.example.com/p?code=abc",
+      "output": "https://[REDACTED:digits].example.com/p?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "/callback?code=abc",
+      "output": "/callback?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "/cb#access_token=t1&x=1",
+      "output": "/cb#access_token=[REDACTED:oauth]&x=1"
+    },
+    {
+      "input": "/p//x@y?code=abc",
+      "output": "/p//x@y?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "/a//b@c/d",
+      "output": "/a//b@c/d"
+    },
+    {
+      "input": "/assets//img@2x?token=SECRET",
+      "output": "/assets//img@2x?token=[REDACTED:oauth]"
+    },
+    {
+      "input": "/assets//img@2x.png?token=SECRET",
+      "output": "/assets//[REDACTED:email]?token=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.example/assets/img@2x.png",
+      "output": "https://app.example/assets/[REDACTED:email]"
+    },
+    {
+      "input": "custom+scheme://u:p@host.test/cb?code=abc",
+      "output": "custom+scheme://host.test/cb?code=[REDACTED:oauth]"
+    },
+    {
+      "input": " https://u:p@host.test/cb?code=abc",
+      "output": " https://host.test/cb?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "see http://u:p@host.test/cb?code=abc",
+      "output": "see http://host.test/cb?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "see http://a.test and http://u:p@b.test/x?code=1",
+      "output": "see http://a.test and http://b.test/x?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "see http://a.test and x@y.test",
+      "output": "see http://a.test and [REDACTED:email]"
+    },
+    {
+      "input": "/x/http://u@h/p",
+      "output": "/x/http://u@h/p"
+    },
+    {
+      "input": "/p:x//y@z?code=abc",
+      "output": "/p:x//y@z?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "/p://y@z?code=abc",
+      "output": "/p://y@z?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "ht\ttps://u:p@host.test/cb?code=abc",
+      "output": "ht\ttps://host.test/cb?code=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://example.test/customers/ada%25%40example.com",
+      "output": "https://example.test/customers/ada%25[REDACTED:email]"
+    },
+    {
+      "input": "https://app.example/#/cb?code=abc&state=xyz",
+      "output": "https://app.example/#/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.example.test/users/ada%40example.com/profile",
+      "output": "https://app.example.test/users/[REDACTED:email]/profile"
+    },
+    {
+      "input": "https://app.example.test/search?user=ada%40example.com&page=2",
+      "output": "https://app.example.test/search?user=[REDACTED:email]&page=2"
+    },
+    {
+      "input": "https://app.example.test/files/a%2Fada%40example.com",
+      "output": "https://app.example.test/files/a%2F[REDACTED:email]"
+    },
+    {
+      "input": "https://app.example.test/a%2Fb?next=%2Fusers%2Fada%40example.com",
+      "output": "https://app.example.test/a%2Fb?next=%2Fusers%2F[REDACTED:email]"
+    },
+    {
+      "input": "https://x/users/ada%40example%2Ecom",
+      "output": "https://x/users/[REDACTED:email]"
+    },
+    {
+      "input": "ada@example%2Ecom",
+      "output": "[REDACTED:email]"
+    },
+    {
+      "input": "x/a%40e%2Ec%6Fm",
+      "output": "x/[REDACTED:email]"
+    },
+    {
+      "input": "%40example.com",
+      "output": "[REDACTED:email]"
+    },
+    {
+      "input": "ada%40example.c",
+      "output": "ada%40example.c"
+    },
+    {
+      "input": "https://app.example/cb?code=&page=2&sort=asc",
+      "output": "https://app.example/cb?code=[REDACTED:oauth]&page=2&sort=asc"
+    },
+    {
+      "input": "https://app.example/?email=ada%40example.com.",
+      "output": "https://app.example/?email=[REDACTED:email]."
+    },
+    {
+      "input": "https://app.test/cb?code=TOP SECRET&state=X",
+      "output": "https://app.test/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://e.test/?code=secret,\"moresecret\"&x=1",
+      "output": "https://e.test/?code=[REDACTED:oauth]&x=1"
+    },
+    {
+      "input": "https://example.test/?data={\"password\":\"secret\"}",
+      "output": "https://example.test/?data={\"password\":\"[REDACTED:oauth]\"}"
+    },
+    {
+      "input": "https://x.test/?code=TOP, \"SECRET\"&state=X",
+      "output": "https://x.test/?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+    },
+    {
+      "input": "\"https://e.test/?code=secret\"",
+      "output": "\"https://e.test/?code=[REDACTED:oauth]\""
+    },
+    {
+      "input": "[next=https://app.test/cb?code=TOP\"SECRET&x=1]",
+      "output": "[next=https://app.test/cb?code=[REDACTED:oauth]&x=1]"
+    },
+    {
+      "input": "{\"url\":\"https://user:pass@api.example.com\",\"next\":\"@evil\"}",
+      "output": "{\"url\":\"https://api.example.com\",\"next\":\"@evil\"}"
+    },
+    {
+      "input": "https://x.test/?code=TOP, {\"x\":\"SECRET\"}&state=X",
+      "output": "https://x.test/?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.test/cb?code=[1,{\"value\":\"SECRET\"}]&state=X",
+      "output": "https://app.test/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+    },
+    {
+      "input": "https://app.test/?next=https://alice:TOPSECRET@localhost/path",
+      "output": "https://app.test/?next=https://localhost/path"
+    },
+    {
+      "input": "https://x/a%2Fada@example.com",
+      "output": "https://x/a%2F[REDACTED:email]"
+    },
+    {
+      "input": "https://x/ada%25smith%40example.com",
+      "output": "https://x/[REDACTED:email]"
+    }
   ],
   "headers": [
-    {"input": {"Authorization": "Bearer secret", "Content-Type": "application/json"}, "output": {"Authorization": "[REDACTED:header]", "Content-Type": "application/json"}},
-    {"input": {"authorization": "Bearer secret"}, "output": {"authorization": "[REDACTED:header]"}},
-    {"input": {"Cookie": "sid=abc", "Set-Cookie": "sid=abc", "Proxy-Authorization": "Basic abc", "X-Api-Key": "k"}, "output": {"Cookie": "[REDACTED:header]", "Proxy-Authorization": "[REDACTED:header]", "Set-Cookie": "[REDACTED:header]", "X-Api-Key": "[REDACTED:header]"}},
-    {"input": {"X-Access-Token": "t", "X-Client-Secret": "s", "X-Session-Id": "1"}, "output": {"X-Access-Token": "[REDACTED:header]", "X-Client-Secret": "[REDACTED:header]", "X-Session-Id": "[REDACTED:header]"}},
-    {"input": {"x-request-id": "abc", "Accept": "text/html"}, "output": {"Accept": "text/html", "x-request-id": "abc"}},
-    {"input": {"X-Token": "[REDACTED:header]"}, "output": {"X-Token": "[REDACTED:header]"}},
-    {"input": {"Location": "https://app.example/cb?code=AUTHCODE&state=xyz"}, "output": {"Location": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}},
-    {"input": {"Location": "https://user:pass@localhost/cb?code=AUTHCODE"}, "output": {"Location": "https://localhost/cb?code=[REDACTED:oauth]"}},
-    {"input": {"Location": "https://user:pass@app.example/cb?code=AUTHCODE"}, "output": {"Location": "https://app.example/cb?code=[REDACTED:oauth]"}},
-    {"input": {"Content-Location": "/cb?code=abc"}, "output": {"Content-Location": "/cb?code=[REDACTED:oauth]"}},
-    {"input": {"X-User-Email": "alice@example.com"}, "output": {"X-User-Email": "[REDACTED:email]"}},
-    {"input": {"X-Request-Id": "123456789"}, "output": {"X-Request-Id": "[REDACTED:digits]"}},
-    {"input": {"Location": "https://app.example?email=user@example.com"}, "output": {"Location": "https://app.example?email=[REDACTED:email]"}},
-    {"input": {"X-Debug": "{\"url\":\"https://api.example.com\",\"password\":\"p@ssw0rd\"}"}, "output": {"X-Debug": "{\"url\":\"https://api.example.com\",\"password\":\"[REDACTED:oauth]\"}"}},
-    {"input": {"X-Client-Context": "{\"origin\":\"https://app.example.com\",\"password\":\"correct@horse-battery-staple\"}"}, "output": {"X-Client-Context": "{\"origin\":\"https://app.example.com\",\"password\":\"[REDACTED:oauth]\"}"}},
-    {"input": {"X-Form": "redirect_uri=https://app.example.com&password=Tr0ub4dor@horse-staple&grant_type=password"}, "output": {"X-Form": "redirect_uri=https://[REDACTED:oauth]&grant_type=password"}},
-    {"input": {"X-Context": "{\"url\":\"https://api.example.com\",\"email\":\"ada@example.com\"}"}, "output": {"X-Context": "{\"url\":\"https://api.example.com\",\"email\":\"[REDACTED:email]\"}"}},
-    {"input": {"Location": "https://alice:s3cr3t:tail@example.com/"}, "output": {"Location": "https://example.com/"}},
-    {"input": {"X-Context": "{\"url\":\"https://api.example.com\",\"user\":\"alice@internal\"}"}, "output": {"X-Context": "{\"url\":\"https://api.example.com\",\"user\":\"alice@internal\"}"}},
-    {"input": {"X-Card": "é4539 1488 0343 6467"}, "output": {"X-Card": "é[REDACTED:card]"}},
-    {"input": {"Location": "https://user:p&ss@localhost/"}, "output": {"Location": "https://localhost/"}},
-    {"input": {"X-Context": "{\"a\":\"https://safe.test/?page=1\",\"b\":\"https://u:p@localhost/\"}"}, "output": {"X-Context": "{\"a\":\"https://safe.test/?page=1\",\"b\":\"https://localhost/\"}"}},
-    {"input": {"X-Context": "{\"url\":\"https://safe.test/?code=abc\",\"password\":\"secret\"}"}, "output": {"X-Context": "{\"url\":\"https://safe.test/?code=[REDACTED:oauth]\",\"password\":\"[REDACTED:oauth]\"}"}},
-    {"input": {"X-Debug": "{\"url\":\"https://api.example.com/?code=abc\",\"password\":\"prefix&SUPERSECRET\"}"}, "output": {"X-Debug": "{\"url\":\"https://api.example.com/?code=[REDACTED:oauth]\",\"password\":\"[REDACTED:oauth]\"}"}},
-    {"input": {"X-Request-Id": "١٢٣٤٥٦٧٨٩"}, "output": {"X-Request-Id": "[REDACTED:digits]"}},
-    {"input": {"X-User-Email": "ada%40example.com"}, "output": {"X-User-Email": "[REDACTED:email]"}},
-    {"input": {"X-Context": "{\"email\":\"ada%40example.com\"}"}, "output": {"X-Context": "{\"email\":\"[REDACTED:email]\"}"}},
-    {"input": {"Location": "https://alice:SECRET&code=OTHER@localhost/"}, "output": {"Location": "https://[REDACTED:oauth]"}},
-    {"input": {"Location": "https://TOKEN&state=x@host/"}, "output": {"Location": "https://[REDACTED:oauth]"}}
+    {
+      "input": {
+        "Authorization": "Bearer secret",
+        "Content-Type": "application/json"
+      },
+      "output": {
+        "Authorization": "[REDACTED:header]",
+        "Content-Type": "application/json"
+      }
+    },
+    {
+      "input": {
+        "authorization": "Bearer secret"
+      },
+      "output": {
+        "authorization": "[REDACTED:header]"
+      }
+    },
+    {
+      "input": {
+        "Cookie": "sid=abc",
+        "Set-Cookie": "sid=abc",
+        "Proxy-Authorization": "Basic abc",
+        "X-Api-Key": "k"
+      },
+      "output": {
+        "Cookie": "[REDACTED:header]",
+        "Proxy-Authorization": "[REDACTED:header]",
+        "Set-Cookie": "[REDACTED:header]",
+        "X-Api-Key": "[REDACTED:header]"
+      }
+    },
+    {
+      "input": {
+        "X-Access-Token": "t",
+        "X-Client-Secret": "s",
+        "X-Session-Id": "1"
+      },
+      "output": {
+        "X-Access-Token": "[REDACTED:header]",
+        "X-Client-Secret": "[REDACTED:header]",
+        "X-Session-Id": "[REDACTED:header]"
+      }
+    },
+    {
+      "input": {
+        "x-request-id": "abc",
+        "Accept": "text/html"
+      },
+      "output": {
+        "Accept": "text/html",
+        "x-request-id": "abc"
+      }
+    },
+    {
+      "input": {
+        "X-Token": "[REDACTED:header]"
+      },
+      "output": {
+        "X-Token": "[REDACTED:header]"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://app.example/cb?code=AUTHCODE&state=xyz"
+      },
+      "output": {
+        "Location": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://user:pass@localhost/cb?code=AUTHCODE"
+      },
+      "output": {
+        "Location": "https://localhost/cb?code=[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://user:pass@app.example/cb?code=AUTHCODE"
+      },
+      "output": {
+        "Location": "https://app.example/cb?code=[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "Content-Location": "/cb?code=abc"
+      },
+      "output": {
+        "Content-Location": "/cb?code=[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "X-User-Email": "alice@example.com"
+      },
+      "output": {
+        "X-User-Email": "[REDACTED:email]"
+      }
+    },
+    {
+      "input": {
+        "X-Request-Id": "123456789"
+      },
+      "output": {
+        "X-Request-Id": "[REDACTED:digits]"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://app.example?email=user@example.com"
+      },
+      "output": {
+        "Location": "https://app.example?email=[REDACTED:email]"
+      }
+    },
+    {
+      "input": {
+        "X-Debug": "{\"url\":\"https://api.example.com\",\"password\":\"p@ssw0rd\"}"
+      },
+      "output": {
+        "X-Debug": "{\"url\":\"https://api.example.com\",\"password\":\"[REDACTED:oauth]\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Client-Context": "{\"origin\":\"https://app.example.com\",\"password\":\"correct@horse-battery-staple\"}"
+      },
+      "output": {
+        "X-Client-Context": "{\"origin\":\"https://app.example.com\",\"password\":\"[REDACTED:oauth]\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Form": "redirect_uri=https://app.example.com&password=Tr0ub4dor@horse-staple&grant_type=password"
+      },
+      "output": {
+        "X-Form": "redirect_uri=https://[REDACTED:oauth]&grant_type=password"
+      }
+    },
+    {
+      "input": {
+        "X-Context": "{\"url\":\"https://api.example.com\",\"email\":\"ada@example.com\"}"
+      },
+      "output": {
+        "X-Context": "{\"url\":\"https://api.example.com\",\"email\":\"[REDACTED:email]\"}"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://alice:s3cr3t:tail@example.com/"
+      },
+      "output": {
+        "Location": "https://example.com/"
+      }
+    },
+    {
+      "input": {
+        "X-Context": "{\"url\":\"https://api.example.com\",\"user\":\"alice@internal\"}"
+      },
+      "output": {
+        "X-Context": "{\"url\":\"https://api.example.com\",\"user\":\"alice@internal\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Card": "é4539 1488 0343 6467"
+      },
+      "output": {
+        "X-Card": "é[REDACTED:card]"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://user:p&ss@localhost/"
+      },
+      "output": {
+        "Location": "https://localhost/"
+      }
+    },
+    {
+      "input": {
+        "X-Context": "{\"a\":\"https://safe.test/?page=1\",\"b\":\"https://u:p@localhost/\"}"
+      },
+      "output": {
+        "X-Context": "{\"a\":\"https://safe.test/?page=1\",\"b\":\"https://localhost/\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Context": "{\"url\":\"https://safe.test/?code=abc\",\"password\":\"secret\"}"
+      },
+      "output": {
+        "X-Context": "{\"url\":\"https://safe.test/?code=[REDACTED:oauth]\",\"password\":\"[REDACTED:oauth]\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Debug": "{\"url\":\"https://api.example.com/?code=abc\",\"password\":\"prefix&SUPERSECRET\"}"
+      },
+      "output": {
+        "X-Debug": "{\"url\":\"https://api.example.com/?code=[REDACTED:oauth]\",\"password\":\"[REDACTED:oauth]\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Request-Id": "١٢٣٤٥٦٧٨٩"
+      },
+      "output": {
+        "X-Request-Id": "[REDACTED:digits]"
+      }
+    },
+    {
+      "input": {
+        "X-User-Email": "ada%40example.com"
+      },
+      "output": {
+        "X-User-Email": "[REDACTED:email]"
+      }
+    },
+    {
+      "input": {
+        "X-Context": "{\"email\":\"ada%40example.com\"}"
+      },
+      "output": {
+        "X-Context": "{\"email\":\"[REDACTED:email]\"}"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://alice:SECRET&code=OTHER@localhost/"
+      },
+      "output": {
+        "Location": "https://[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://TOKEN&state=x@host/"
+      },
+      "output": {
+        "Location": "https://[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "X-Mixed": "https://api.example,{\"password\":\"p@SUPERSECRET\"}"
+      },
+      "output": {
+        "X-Mixed": "https://api.example,{\"password\":\"[REDACTED:oauth]\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Callback": "{\"url\":\"https://app.example/cb?code=public\",\"password\":\"prefix&TOPSECRET\"}"
+      },
+      "output": {
+        "X-Callback": "{\"url\":\"https://app.example/cb?code=[REDACTED:oauth]\",\"password\":\"[REDACTED:oauth]\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Note": "see https://api.example/cb?code=public,{\"password\":\"prefix&TOPSECRET\"}"
+      },
+      "output": {
+        "X-Note": "see https://api.example/cb?code=[REDACTED:oauth],{\"password\":\"[REDACTED:oauth]\"}"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://x/users/ada%40example%2Ecom"
+      },
+      "output": {
+        "Location": "https://x/users/[REDACTED:email]"
+      }
+    },
+    {
+      "input": {
+        "X-User-Email": "ada@example%2Ecom"
+      },
+      "output": {
+        "X-User-Email": "[REDACTED:email]"
+      }
+    },
+    {
+      "input": {
+        "X-Debug": "{\"note\":\"retry with access_token=TOPSECRET later\"}"
+      },
+      "output": {
+        "X-Debug": "{\"note\":\"retry with access_token=[REDACTED:oauth] later\"}"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://app.example/cb?code=&page=2&sort=asc"
+      },
+      "output": {
+        "Location": "https://app.example/cb?code=[REDACTED:oauth]&page=2&sort=asc"
+      }
+    },
+    {
+      "input": {
+        "Location": "https://app.example/?email=ada%40example.com."
+      },
+      "output": {
+        "Location": "https://app.example/?email=[REDACTED:email]."
+      }
+    },
+    {
+      "input": {
+        "Location": "https://app.test/cb?code=TOP SECRET&state=X"
+      },
+      "output": {
+        "Location": "https://app.test/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "X-Debug": "[next=https://app.test/cb?code=TOP\"SECRET&x=1]"
+      },
+      "output": {
+        "X-Debug": "[next=https://app.test/cb?code=[REDACTED:oauth]&x=1]"
+      }
+    },
+    {
+      "input": {
+        "X-Note": "see https://app.test/cb?code=TOP, \"SECRET\"&state=X"
+      },
+      "output": {
+        "X-Note": "see https://app.test/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+      }
+    },
+    {
+      "input": {
+        "X-Callback": "{\"url\":\"https://user:pass@api.example.com\",\"next\":\"@evil\"}"
+      },
+      "output": {
+        "X-Callback": "{\"url\":\"https://api.example.com\",\"next\":\"@evil\"}"
+      }
+    },
+    {
+      "input": {
+        "X-Json": "\"https://e.test/?code=secret\""
+      },
+      "output": {
+        "X-Json": "\"https://e.test/?code=[REDACTED:oauth]\""
+      }
+    }
   ],
   "body": [
-    {"input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}", "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"},
-    {"input": "{\"nested\":{\"access_\\u0074oken\" : \"secret\\\"tail\"},\"expires_in\":3600}", "output": "{\"nested\":{\"access_\\u0074oken\" : \"[REDACTED:oauth]\"},\"expires_in\":3600}"},
-    {"input": "{\"description\":\"access_token\",\"ok\":\"safe\"}", "output": "{\"description\":\"access_token\",\"ok\":\"safe\"}"},
-    {"input": "access_token=abc&refresh_token=xyz&page=2", "output": "access_token=[REDACTED:oauth]&refresh_token=[REDACTED:oauth]&page=2"},
-    {"input": "next=/cb?code=abc&ok=1", "output": "next=/cb?code=[REDACTED:oauth]&ok=1"},
-    {"input": "{\"email\":\"ada@example.com\",\"page\":2}", "output": "{\"email\":\"[REDACTED:email]\",\"page\":2}"},
-    {"input": "email=ada%40example.com&password=x", "output": "email=[REDACTED:email]&password=[REDACTED:oauth]"},
-    {"input": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "output": "Bearer [REDACTED:jwt]"},
-    {"input": "card 4539 1488 0343 6467", "output": "card [REDACTED:card]"},
-    {"input": "order 123456789", "output": "order [REDACTED:digits]"},
-    {"input": "{\"ok\":true}", "output": "{\"ok\":true}"},
-    {"input": null, "output": null}
+    {
+      "input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}",
+      "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"
+    },
+    {
+      "input": "{\"nested\":{\"access_\\u0074oken\" : \"secret\\\"tail\"},\"expires_in\":3600}",
+      "output": "{\"nested\":{\"access_\\u0074oken\" : \"[REDACTED:oauth]\"},\"expires_in\":3600}"
+    },
+    {
+      "input": "{\"description\":\"access_token\",\"ok\":\"safe\"}",
+      "output": "{\"description\":\"access_token\",\"ok\":\"safe\"}"
+    },
+    {
+      "input": "access_token=abc&refresh_token=xyz&page=2",
+      "output": "access_token=[REDACTED:oauth]&refresh_token=[REDACTED:oauth]&page=2"
+    },
+    {
+      "input": "next=/cb?code=abc&ok=1",
+      "output": "next=/cb?code=[REDACTED:oauth]&ok=1"
+    },
+    {
+      "input": "{\"email\":\"ada@example.com\",\"page\":2}",
+      "output": "{\"email\":\"[REDACTED:email]\",\"page\":2}"
+    },
+    {
+      "input": "email=ada%40example.com&password=x",
+      "output": "email=[REDACTED:email]&password=[REDACTED:oauth]"
+    },
+    {
+      "input": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+      "output": "Bearer [REDACTED:jwt]"
+    },
+    {
+      "input": "card 4539 1488 0343 6467",
+      "output": "card [REDACTED:card]"
+    },
+    {
+      "input": "order 123456789",
+      "output": "order [REDACTED:digits]"
+    },
+    {
+      "input": "{\"ok\":true}",
+      "output": "{\"ok\":true}"
+    },
+    {
+      "input": null,
+      "output": null
+    }
   ]
 }

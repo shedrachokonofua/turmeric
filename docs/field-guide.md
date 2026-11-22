@@ -267,3 +267,10 @@ rising. `drainTimeoutMs` waits only for those two error-count polls (warmup
 mapping and the post-burst count). It does not retry the job, raise the 250 ms
 target, or change the workload.
 
+
+The telemetry-on receiver runs in the same Bun event loop as the latency
+client. `runtime-budget.ts` buffers each OTLP export and drains the bodies only
+before an evidence read; parsing a large export inside the receiver handler can
+pause every in-flight `send` and put ~100 ms tail outliers into the sorted
+`latenciesMs` while telemetry-off and ingest CPU match a green run. Keep the
+parse outside the measured window when changing the evidence path.
