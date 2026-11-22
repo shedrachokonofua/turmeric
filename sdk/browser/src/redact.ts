@@ -30,44 +30,24 @@ function byteAt(s: string, i: number): string {
   const h = s.slice(i + 1, i + 3);
   return s[i] === "%" && /^[0-9A-Fa-f]{2}$/.test(h) ? String.fromCharCode(parseInt(h, 16)) : "";
 }
-function space(s: string, i: number): number {
-  while (i < s.length && WS.includes(s[i] ?? "")) i++;
-  return i;
-}
+// True when the character at `at` is escaped by an odd run of backslashes.
 function oddSlash(s: string, at: number): boolean {
   let n = 0;
-  while (at > 0 && s[at - 1] === "\\") { n++; at--; }
+  while (s[--at] === "\\") n++;
   return n % 2 === 1;
 }
-// The index after the closing quote of the string opened at `at`, or 0.
-function closeQuote(s: string, at: number): number {
-  if (s[at] !== '"') return 0;
-  for (let i = at + 1; i < s.length; i++) {
-    if (s[i] === "\\" && i + 1 < s.length) i++;
-    else if (s[i] === '"') return i + 1;
-  }
-  return 0;
-}
-// One quote pass. Each string closes in linear time; a regex over
-// `(?:[^"\\]|\\.)*` retries every escaped quote across a raw href.
+// One quote pass: every `"key": "value"` whose key is a credential parameter.
+// The value class retries escaped quotes only inside a matched pair, and the
+// corpus and the opaque-header smoke pin its runtime.
+const JSON_OAUTH = /("(?:[^"\\]|\\.)*")([ \t\n\r]*:[ \t\n\r]*)"(?:[^"\\]|\\.)*"/g;
 function redactJsonOAuth(s: string): string {
-  let out = "", copied = 0;
-  for (let at = 0; at < s.length; at++) {
-    if (s[at] !== '"') continue;
-    const keyEnd = closeQuote(s, at);
-    if (!keyEnd) break;
-    let i = space(s, keyEnd);
-    if (s[i] !== ":") { at = keyEnd - 1; continue; }
-    i = space(s, i + 1);
-    const valueEnd = closeQuote(s, i);
-    let key = "";
-    try { key = JSON.parse(s.slice(at, keyEnd)); } catch { /* not a key */ }
-    if (!valueEnd || !Object.hasOwn(OAUTH_PARAMS, key)) { at = keyEnd - 1; continue; }
-    out += s.slice(copied, i) + '"[REDACTED:oauth]"';
-    copied = valueEnd;
-    at = valueEnd - 1;
-  }
-  return copied ? out + s.slice(copied) : s;
+  return s.replace(JSON_OAUTH, (m, key: string, sep: string) => {
+    try {
+      return Object.hasOwn(OAUTH_PARAMS, JSON.parse(key)) ? key + sep + '"[REDACTED:oauth]"' : m;
+    } catch {
+      return m;
+    }
+  });
 }
 
 // The text floor: JSON credential fields, then the OAuth value spans, then the
