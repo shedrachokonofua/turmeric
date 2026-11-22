@@ -508,7 +508,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .expect("read the recorded versions");
-        assert_eq!(versions, (1..=13).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=14).collect::<Vec<_>>());
         let versioned: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM information_schema.columns
              WHERE table_name = 'projects' AND column_name = 'version'",
@@ -582,7 +582,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("read the last migration");
-        assert_eq!(latest, 13);
+        assert_eq!(latest, 14);
 
         // An old replica's role change carries no version; the trigger moves it.
         sqlx::query("UPDATE members SET role = 'admin' WHERE id = $1")
