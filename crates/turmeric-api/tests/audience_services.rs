@@ -789,7 +789,7 @@ async fn test_account_rules_resolve_derived_definitions() {
         &json!({"definition": team_lower_rule(), "rows": {}}).to_string(),
     )
     .await;
-    assert_eq!(stored.status, 200, "{}", stored.text());
+    assert_eq!(stored.status, 201, "{}", stored.text());
     let mut mirror = Mirror::default();
     mirror
         .poll(&world.control, &world.admin)
@@ -981,7 +981,7 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
         &json!({"definition": team_lower_rule(), "rows": {}}).to_string(),
     )
     .await;
-    assert_eq!(stored.status, 200, "{}", stored.text());
+    assert_eq!(stored.status, 201, "{}", stored.text());
     let mut mirror = Mirror::default();
     mirror
         .poll(&world.control, &world.admin)
@@ -1326,7 +1326,7 @@ async fn paths_audience_filters_session_reads() {
         &json!({"definition": team_lower_rule(), "rows": {}}).to_string(),
     )
     .await;
-    assert_eq!(stored.status, 200, "{}", stored.text());
+    assert_eq!(stored.status, 201, "{}", stored.text());
     let mut mirror = Mirror::default();
     mirror
         .poll(&world.control, &world.admin)
