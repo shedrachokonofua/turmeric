@@ -32,8 +32,6 @@
 // the current event is how many of those latest timestamps still satisfy
 // `t + window > step_ts + 1` (docs/spec.md §11).
 
-use std::collections::BTreeSet;
-
 /// Most step entries one funnel result may hold: dimensions times steps. The
 /// query asks ClickHouse for one row past this, and the executor refuses a
 /// larger breakdown before expanding it. A top-N `limit` folds the remainder.
@@ -416,10 +414,6 @@ struct MatcherConstraint {
 struct StepQuery {
     predicate: String,
     label: String,
-    /// Event names this step can match, including every matcher of a
-    /// virtual event or action. Two sequential steps whose sets intersect can
-    /// match one occurrence and are rejected.
-    events: BTreeSet<String>,
     matchers: Vec<MatcherConstraint>,
 }
 
@@ -622,8 +616,7 @@ fn named_predicate(
                     event: name.clone(),
                     filters: Vec::new(),
                 }],
-                label: name.clone(),
-                events: BTreeSet::from([name]),
+                label: name,
             }
         }
         FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => {
@@ -631,7 +624,6 @@ fn named_predicate(
             StepQuery {
                 predicate: derived::matcher_predicate(name, definitions, identity, leaf, parameters)?,
                 label: name.clone(),
-                events: matchers.iter().map(|matcher| matcher.event.clone()).collect(),
                 matchers,
             }
         }
