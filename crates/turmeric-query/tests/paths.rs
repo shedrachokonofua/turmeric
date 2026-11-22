@@ -385,11 +385,7 @@ fn unsupported_options_fail_explicitly() {
     assert_eq!(feature(limited), "top-N paths");
     let mut bots = base();
     bots["bots"] = json!("exclude");
-    compile(
-        &serde_json::from_value(bots).unwrap(),
-        context("project-a"),
-    )
-    .unwrap();
+    compile(&serde_json::from_value(bots).unwrap(), context("project-a")).unwrap();
     let mut accounts = base();
     accounts["filter_test_accounts"] = json!(true);
     compile(

@@ -1230,7 +1230,12 @@ async fn paths_audience_filters_session_reads() {
     // The mixed session: the crawler anchors it and the human continues it,
     // so each bot mode keeps a step of the other actor.
     for (person, path, offset, properties) in [
-        ("crawler", "/", 2, json!({"$bot": true, "$device_type": "bot"})),
+        (
+            "crawler",
+            "/",
+            2,
+            json!({"$bot": true, "$device_type": "bot"}),
+        ),
         ("human-00", "/", 3, json!({"team": "Design"})),
         ("human-00", "/next", 4, json!({"team": "Design"})),
     ] {
