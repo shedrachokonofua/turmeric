@@ -59,7 +59,7 @@ const STACK_ROOT = env.RUST_TEST_STACK_ROOT ?? "/tmp";
 const WEIGHTS_FILE = join(dirname(new URL(import.meta.url).pathname), "rust-test-weights.json");
 // Per-stack ClickHouse memory cap: the server refuses work above it instead of
 // letting the kernel OOM-kill the job.
-const CH_MEMORY_BYTES = Number(env.RUST_TEST_CLICKHOUSE_MEMORY_BYTES ?? 3_000_000_000);
+const CH_MEMORY_BYTES = Number(env.RUST_TEST_CLICKHOUSE_MEMORY_BYTES ?? 3_200_000_000);
 
 const t0 = Date.now();
 const secs = () => ((Date.now() - t0) / 1000).toFixed(1);
@@ -280,6 +280,31 @@ function daemon(stack: Stack, name: string, cmd: string[], cwd: string, extraEnv
   return logFile;
 }
 
+// ClickHouse sizes its thread pools (and with them its working memory) from the
+// CPUs it is allowed to run on. The container reports the host's 16-32 CPUs
+// while the pod's quota is a few, so each server is pinned to a window of
+// CH_CPUS of the CPUs this job may use; windows rotate so stacks do not all
+// share the first ones. Pinning only sets what the server sees: the pod's CFS
+// quota still bounds the total.
+const CH_CPUS = Number(env.RUST_TEST_CLICKHOUSE_CPUS ?? 4);
+function allowedCpus(): number[] {
+  try {
+    const line = readFileSync("/proc/self/status", "utf8").match(/Cpus_allowed_list:\s*(\S+)/)?.[1] ?? "";
+    return line.split(",").flatMap((range) => {
+      const [from, to = from] = range.split("-").map(Number);
+      return Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    });
+  } catch {
+    return [];
+  }
+}
+function clickhouseCpus(index: number): string[] {
+  const cpus = allowedCpus();
+  if (cpus.length <= CH_CPUS || CH_CPUS <= 0) return [];
+  const window = Array.from({ length: CH_CPUS }, (_, i) => cpus[(index * CH_CPUS + i) % cpus.length]);
+  return ["taskset", "-c", window.join(",")];
+}
+
 async function startStack(index: number): Promise<Stack> {
   const dir = join(STACK_ROOT, `stack-${index}`);
   rmSync(dir, { recursive: true, force: true });
@@ -331,6 +356,7 @@ async function startStack(index: number): Promise<Stack> {
     stack,
     "clickhouse",
     [
+      ...clickhouseCpus(index),
       "clickhouse",
       "server",
       "--",
