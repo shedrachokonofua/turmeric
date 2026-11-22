@@ -1994,7 +1994,8 @@ no native surface yet; a native descriptor never weakens or widens it.
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
   results. Context carries the authenticated `ch_project_id`, stored IANA
-  timezone, the project's stored `test_account_filters` and one deterministic
+  timezone, the project's stored `test_account_filters`, the events leaf (the
+  base table, or the restricted reader's surface view) and one deterministic
   UTC clock instant; it is not document input.
   Every table leaf is a project-guarded structural source, including nested
   sources. All values use typed named HTTP query parameters. Only compiler

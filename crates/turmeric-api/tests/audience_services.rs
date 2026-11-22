@@ -15,6 +15,7 @@
 //! Skips unless the service URLs are set. `TURMERIC_REQUIRE_SERVICES=1` turns
 //! a missing URL into a failure.
 
+mod support;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use turmeric_api::ServeSettings;
-use turmeric_chaccess::{ReaderFactory, ReaderManifest};
+use turmeric_chaccess::ReaderFactory;
 use turmeric_control::{
     Actor, Control, NewApiToken, NewProject, Project, ProjectSettings, Role, Scope,
 };
@@ -38,7 +39,6 @@ const POLL: Duration = Duration::from_millis(50);
 struct World {
     control: Control,
     admin: clickhouse::Client,
-    ch_url: String,
     nats_url: String,
 }
 
@@ -94,7 +94,6 @@ async fn world() -> Option<World> {
     Some(World {
         control,
         admin,
-        ch_url,
         nats_url,
     })
 }
@@ -147,17 +146,9 @@ async fn tenant(world: &World) -> Tenant {
     }
 }
 
-async fn readers(world: &World, tenants: &[&Tenant]) -> ReaderFactory {
-    let mut projects = serde_json::Map::new();
-    for tenant in tenants {
-        let credentials = turmeric_chaccess::ensure_project(&world.admin, &tenant.project)
-            .await
-            .expect("reader user");
-        projects.insert(tenant.ch.clone(), json!({"password": credentials.password}));
-    }
-    let document = json!({"projects": projects}).to_string();
-    let manifest = ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
-    ReaderFactory::new(world.ch_url.clone(), manifest)
+async fn readers(tenants: &[&Tenant]) -> ReaderFactory {
+    let ids: Vec<&str> = tenants.iter().map(|tenant| tenant.ch.as_str()).collect();
+    support::readers(&ids).await.expect("reader factory")
 }
 
 fn free_port() -> SocketAddr {
@@ -475,7 +466,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     )
     .await;
 
-    let readers = readers(&world, &[&a, &b]).await;
+    let readers = readers(&[&a, &b]).await;
     let server = start(&world, readers).await;
 
     // Bot modes: include keeps all seven; exclude keeps the three humans; only
@@ -763,7 +754,7 @@ async fn test_account_rules_resolve_derived_definitions() {
     .await;
     insert(&world.admin, &c.ch, "unset", json!({}), json!({})).await;
 
-    let readers = readers(&world, &[&c]).await;
+    let readers = readers(&[&c]).await;
     let server = start(&world, readers).await;
 
     // The definitions API stores the rule. The mirror sync makes it readable to
@@ -958,7 +949,7 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
     )
     .await;
 
-    let factory = readers(&world, &[&project]).await;
+    let factory = readers(&[&project]).await;
     let server = start(&world, factory).await;
     let stored = send(
         server.addr,
@@ -1037,7 +1028,7 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
     // with the same hash the compiler uses, and each one's extrapolated count
     // is one event: a kept core, crawler or ada row would put someone else in
     // the result.
-    let reader = readers(&world, &[&project])
+    let reader = readers(&[&project])
         .await
         .project_capability(&project.ch)
         .expect("reader")
@@ -1282,7 +1273,7 @@ async fn paths_audience_filters_session_reads() {
         }
     }
 
-    let factory = readers(&world, &[&a, &b]).await;
+    let factory = readers(&[&a, &b]).await;
     let server = start(&world, factory).await;
 
     // All twenty sessions; exclude keeps the sixteen humans, qa and the
@@ -1452,7 +1443,7 @@ async fn test_account_person_and_event_host_rules_do_not_alias() {
         json!({"$host": "other.test"}),
     )
     .await;
-    let factory = readers(&world, &[&project]).await;
+    let factory = readers(&[&project]).await;
     let server = start(&world, factory).await;
 
     let host = |source: &str, value: &str| {
