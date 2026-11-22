@@ -59,7 +59,7 @@ const STACK_ROOT = env.RUST_TEST_STACK_ROOT ?? "/tmp";
 const WEIGHTS_FILE = join(dirname(new URL(import.meta.url).pathname), "rust-test-weights.json");
 // Per-stack ClickHouse memory cap: the server refuses work above it instead of
 // letting the kernel OOM-kill the job.
-const CH_MEMORY_BYTES = Number(env.RUST_TEST_CLICKHOUSE_MEMORY_BYTES ?? 1_500_000_000);
+const CH_MEMORY_BYTES = Number(env.RUST_TEST_CLICKHOUSE_MEMORY_BYTES ?? 3_000_000_000);
 
 const t0 = Date.now();
 const secs = () => ((Date.now() - t0) / 1000).toFixed(1);
@@ -415,7 +415,26 @@ const cpuStat = (): Record<string, number> => {
     return {};
   }
 };
-const memoryNow = () => readNumber(join(CGROUP, "memory.current")) ?? readNumber("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+/** Sum of every process's resident set: the fallback when the container's
+ * cgroup exposes no memory counter. Counts shared pages once per process, so it
+ * overstates a little. */
+const rssTotal = (): number => {
+  let total = 0;
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const match = readFileSync(`/proc/${entry}/status`, "utf8").match(/VmRSS:\s+(\d+) kB/);
+      if (match) total += Number(match[1]) * 1024;
+    } catch {
+      // the process exited
+    }
+  }
+  return total;
+};
+const memoryNow = () =>
+  readNumber(join(CGROUP, "memory.current")) ??
+  readNumber("/sys/fs/cgroup/memory/memory.usage_in_bytes") ??
+  rssTotal();
 let peakMemory = 0;
 const sampler = setInterval(() => {
   const now = memoryNow();
