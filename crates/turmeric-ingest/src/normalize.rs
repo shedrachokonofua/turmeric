@@ -74,17 +74,21 @@ pub struct RequestFacts<'a> {
 pub enum NormalizeError {
     #[error("batch_id must not be empty")]
     EmptyBatchId,
-    /// Sent as the `Nats-Msg-Id` header, so it must be a header-safe token:
-    /// async-nats panics on a line break in a header value.
-    #[error("batch_id must be visible ASCII")]
-    UnsafeBatchId,
+    /// The wire contract fixes `batch_id` to a UUID: it is the project-scoped
+    /// JetStream dedupe key and the ingestion-warning identity, and a UUID is
+    /// always a header-safe token.
+    #[error("batch_id must be a UUID")]
+    BatchIdNotUuid,
     #[error("sent_at is not RFC 3339")]
     SentAt,
 }
 
 /// The four channels of one accepted batch. An empty channel is not published.
+/// `batch_uuid` is the `batch_id` parsed once here, so later stages (message
+/// ids, ingestion warnings) never re-parse what normalization proved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Channels {
+    pub batch_uuid: uuid::Uuid,
     pub events: IngestedBatch,
     pub network: IngestedNetwork,
     pub errors: IngestedErrors,
@@ -145,9 +149,8 @@ fn normalize(
     if batch.batch_id.is_empty() {
         return Err(NormalizeError::EmptyBatchId);
     }
-    if !batch.batch_id.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(NormalizeError::UnsafeBatchId);
-    }
+    let batch_uuid =
+        uuid::Uuid::parse_str(&batch.batch_id).map_err(|_| NormalizeError::BatchIdNotUuid)?;
     let sent_at = parse_time(&batch.sent_at).ok_or(NormalizeError::SentAt)?;
     let skew_ms = batch_skew_ms(received_at, sent_at);
     let request_props = request_properties(facts);
@@ -180,7 +183,7 @@ fn normalize(
         .filter_map(|record| normalize_vital(record, &ctx))
         .collect();
     let envelope = Envelope {
-        batch_id: batch.batch_id,
+        batch_id: batch_uuid.to_string(),
         project_id: claims.project.clone(),
         received_at,
         sent_at,
@@ -190,6 +193,7 @@ fn normalize(
         token_user: claims.user.clone(),
     };
     Ok(Channels {
+        batch_uuid,
         events: IngestedBatch {
             batch_id: envelope.batch_id.clone(),
             project_id: envelope.project_id.clone(),
@@ -556,6 +560,7 @@ mod tests {
 
     const SENT: &str = "2026-10-20T12:00:00.000Z";
     const UUID: &str = "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11";
+    const BATCH_ID: &str = "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14";
 
     fn at(ms: i64) -> DateTime<Utc> {
         Utc.timestamp_millis_opt(1_792_454_400_000 + ms).unwrap()
@@ -579,7 +584,7 @@ mod tests {
 
     fn batch(events: Value) -> Batch {
         serde_json::from_value(json!({
-            "batch_id": "batch-1",
+            "batch_id": BATCH_ID,
             "sent_at": SENT,
             "attempt": 3,
             "sdk": {"name": "turmeric-js", "version": "0.1.0"},
@@ -871,23 +876,30 @@ mod tests {
     }
 
     #[test]
-    fn batch_id_with_a_line_break_rejects_the_batch() {
-        let mut bad = batch(json!([]));
-        bad.batch_id = "batch-1\nX-Injected: 1".into();
-        let err = normalize_batch(bad, &claims(None), RequestFacts::default(), received());
-        assert_eq!(err, Err(NormalizeError::UnsafeBatchId));
+    fn a_non_uuid_batch_id_rejects_the_batch() {
+        // "1", "2", … is what a server-side integration sends; a header
+        // injection attempt fails the same way.
+        for bad_id in ["batch-1", "1", "b1\r\nNats-Msg-Id: other"] {
+            let mut bad = batch(json!([]));
+            bad.batch_id = bad_id.into();
+            let err = normalize_batch(bad, &claims(None), RequestFacts::default(), received());
+            assert_eq!(err, Err(NormalizeError::BatchIdNotUuid));
+        }
     }
 
     #[test]
-    fn an_sdk_uuid_batch_id_is_a_header_safe_token() {
+    fn a_uuid_batch_id_flows_as_the_parsed_canonical_id() {
         let mut ok = batch(json!([]));
-        ok.batch_id = "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14".into();
-        assert!(normalize_batch(ok, &claims(None), RequestFacts::default(), received()).is_ok());
+        ok.batch_id = "6F1C3A9E-2B7D-4C1A-8E5F-0D9A7B3C2E14".into();
+        let out = normalize_batch(ok, &claims(None), RequestFacts::default(), received())
+            .expect("uuid batch id normalizes");
+        assert_eq!(out.batch_uuid.to_string(), BATCH_ID);
+        assert_eq!(out.events.batch_id, BATCH_ID);
     }
 
     fn channel_batch(extra: Value) -> Batch {
         let mut value = json!({
-            "batch_id": "batch-1",
+            "batch_id": BATCH_ID,
             "sent_at": SENT,
             "attempt": 3,
             "sdk": {"name": "turmeric-js", "version": "0.1.0"},

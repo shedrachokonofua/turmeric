@@ -151,6 +151,13 @@ pub fn batch(
     })
 }
 
+/// Wire batch ids must be UUIDs, so a test label maps to the UUIDv5 of its
+/// bytes: the same label keeps one batch identity across retries and different
+/// labels differ. Services tests build run-unique ids instead.
+pub fn batch_uuid(label: &str) -> String {
+    Uuid::new_v5(&Uuid::nil(), label.as_bytes()).to_string()
+}
+
 pub fn validated(
     project: &str,
     batch_id: &str,
@@ -191,7 +198,7 @@ pub fn validated_wire(
         "s",
         received,
         batch(
-            batch_id,
+            &batch_uuid(batch_id),
             sent,
             attempt,
             vec![event(id, wire_ts, name)],
@@ -216,7 +223,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let first = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 1),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -228,7 +235,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let rejected = adapter
         .prepare(
             project,
-            validated("p", "r", rejected_id, "a", start, start, 1),
+            validated("p", &batch_uuid("r"), rejected_id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -258,7 +265,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let retry = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, now, 2),
+            validated("p", &batch_uuid("b"), id, "a", start, now, 2),
             RequestFacts::default(),
             now,
             65536,
@@ -290,7 +297,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let rejected_retry = adapter
         .prepare(
             project,
-            validated("p", "r", rejected_id, "a", start, now, 2),
+            validated("p", &batch_uuid("r"), rejected_id, "a", start, now, 2),
             RequestFacts::default(),
             now,
             65536,
@@ -302,7 +309,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
         adapter
             .prepare(
                 project,
-                validated("p", "b", id, "changed", start, now, 2),
+                validated("p", &batch_uuid("b"), id, "changed", start, now, 2),
                 RequestFacts::default(),
                 now,
                 65536
@@ -314,7 +321,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
         adapter
             .prepare(
                 project,
-                validated("p", "other", id, "changed", start, now, 2),
+                validated("p", &batch_uuid("other"), id, "changed", start, now, 2),
                 RequestFacts::default(),
                 now,
                 65536
@@ -325,7 +332,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let repacked = adapter
         .prepare(
             project,
-            validated("p", "repacked", id, "a", start, now, 2),
+            validated("p", &batch_uuid("repacked"), id, "a", start, now, 2),
             RequestFacts::default(),
             now,
             65536,
@@ -337,7 +344,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let fresh = adapter
         .prepare(
             project,
-            validated("p", "fresh", fresh_id, "a", now, now, 1),
+            validated("p", &batch_uuid("fresh"), fresh_id, "a", now, now, 1),
             RequestFacts::default(),
             now,
             65536,
@@ -364,7 +371,7 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let expired = adapter
         .prepare(
             project,
-            validated("p", "b", id, "changed", now, now, 1),
+            validated("p", &batch_uuid("b"), id, "changed", now, now, 1),
             RequestFacts::default(),
             now,
             65536,
@@ -388,7 +395,7 @@ async fn attempts_and_receipt_skew_keep_one_logical_identity() {
     let first = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 1),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -437,7 +444,7 @@ async fn request_enrichment_is_not_part_of_the_logical_identity() {
     let first = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 1),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 1),
             RequestFacts {
                 user_agent: Some(chrome),
                 country: Some("CH"),
@@ -457,7 +464,7 @@ async fn request_enrichment_is_not_part_of_the_logical_identity() {
     let retry = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 2),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 2),
             RequestFacts {
                 user_agent: Some(
                     "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0",
@@ -499,7 +506,7 @@ async fn an_unpublishable_channel_size_refuses_before_reserving() {
         adapter
             .prepare(
                 project,
-                validated("p", "too-big", id, "a", start, start, 1),
+                validated("p", &batch_uuid("too-big"), id, "a", start, start, 1),
                 RequestFacts::default(),
                 start,
                 1
@@ -511,7 +518,7 @@ async fn an_unpublishable_channel_size_refuses_before_reserving() {
     let admitted = adapter
         .prepare(
             project,
-            validated("p", "fits", id, "a", start, start, 1),
+            validated("p", &batch_uuid("fits"), id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -536,7 +543,7 @@ async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
     let first = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 1),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -553,7 +560,7 @@ async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
     let repacked = adapter
         .prepare(
             project,
-            validated("p", "repacked", id, "a", late, late, 1),
+            validated("p", &batch_uuid("repacked"), id, "a", late, late, 1),
             RequestFacts::default(),
             late,
             65536,
@@ -570,7 +577,7 @@ async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
     let fresh = adapter
         .prepare(
             project,
-            validated("p", "after", id, "a", after, after, 1),
+            validated("p", &batch_uuid("after"), id, "a", after, after, 1),
             RequestFacts::default(),
             after,
             65536,
@@ -606,7 +613,7 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
                 "s",
                 start,
                 batch(
-                    "full",
+                    &batch_uuid("full"),
                     start,
                     1,
                     vec![],
@@ -640,7 +647,7 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
                 "s",
                 start,
                 batch(
-                    "stripped",
+                    &batch_uuid("stripped"),
                     start,
                     1,
                     vec![],
@@ -671,7 +678,7 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
                     "s",
                     start,
                     batch(
-                        "changed",
+                        &batch_uuid("changed"),
                         start,
                         1,
                         vec![],
@@ -712,7 +719,7 @@ async fn concurrent_first_retries_share_one_decision() {
             adapter
                 .prepare(
                     project,
-                    validated("p", "same", id, "a", start, start, 1),
+                    validated("p", &batch_uuid("same"), id, "a", start, start, 1),
                     RequestFacts::default(),
                     start,
                     65536,
@@ -724,6 +731,55 @@ async fn concurrent_first_retries_share_one_decision() {
     }
     for task in tasks {
         assert_eq!(task.await.unwrap(), Decision::Accepted);
+    }
+    assert_eq!(evaluator.projected(project, "p").await.unwrap().1.events, 1);
+}
+
+/// `parse_str` folds hyphenated, 32-hex, braced and URN spellings into one
+/// UUID. Quota must key on that form: a second spelling is the same request,
+/// not a second reservation.
+#[tokio::test]
+async fn equivalent_uuid_spellings_are_one_batch() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Adapter::new(evaluator.clone(), clock, retention(DEFAULT_RETENTION));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let canonical = "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14";
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", canonical, id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(first.batch_id(), canonical);
+    for spelling in [
+        "6F1C3A9E-2B7D-4C1A-8E5F-0D9A7B3C2E14",
+        "6f1c3a9e2b7d4c1a8e5f0d9a7b3c2e14",
+        "{6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14}",
+        "urn:uuid:6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14",
+    ] {
+        let retry = adapter
+            .prepare(
+                project,
+                validated("p", spelling, id, "a", start, start, 2),
+                RequestFacts::default(),
+                start,
+                65536,
+            )
+            .await
+            .unwrap();
+        // A retry re-normalizes its own attempt, so the payloads differ
+        // there. The batch identity, the decision and the reservation do not.
+        assert_eq!(retry.batch_id(), canonical, "{spelling}");
+        assert_eq!(retry.decision(), Decision::Accepted, "{spelling}");
+        assert_eq!(retry.channels().events.events.len(), 1, "{spelling}");
     }
     assert_eq!(evaluator.projected(project, "p").await.unwrap().1.events, 1);
 }
@@ -744,7 +800,7 @@ async fn channel_outcomes_are_independent_and_terminal_failures_block() {
             "s",
             start,
             batch(
-                batch_id,
+                &batch_uuid(batch_id),
                 start,
                 1,
                 vec![event(Uuid::new_v4(), start, "a")],
@@ -754,7 +810,13 @@ async fn channel_outcomes_are_independent_and_terminal_failures_block() {
         )
     };
     let batch = adapter
-        .prepare(project, prepare("b"), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            prepare(&batch_uuid("b")),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(batch.decision(), Decision::Accepted);
@@ -803,7 +865,7 @@ async fn channel_outcomes_are_independent_and_terminal_failures_block() {
     let other = adapter
         .prepare(
             project,
-            prepare("other"),
+            prepare(&batch_uuid("other")),
             RequestFacts::default(),
             start,
             65536,
@@ -840,7 +902,7 @@ async fn retained_retry_survives_normalization_horizon() {
     let project = Uuid::new_v4();
     for name in ["accepted", "rejected"] {
         let mut body = batch(
-            name,
+            &batch_uuid(name),
             now,
             1,
             vec![event(Uuid::new_v4(), now - Duration::hours(2), "a")],
@@ -953,7 +1015,12 @@ async fn repacked_network_at_exact_cap_reuses_reservation() {
         let prepared = adapter
             .prepare(
                 project,
-                validated_json("p", "s", now, batch(name, now, 1, vec![], records, vec![])),
+                validated_json(
+                    "p",
+                    "s",
+                    now,
+                    batch(&batch_uuid(name), now, 1, vec![], records, vec![]),
+                ),
                 RequestFacts::default(),
                 now,
                 65536,
@@ -1021,7 +1088,7 @@ async fn matching_retries_reapply_the_retained_degraded_projection() {
             "s",
             start,
             batch(
-                "degraded",
+                &batch_uuid("degraded"),
                 start,
                 attempt,
                 vec![event(event_id, start, "a")],
@@ -1078,7 +1145,7 @@ async fn a_request_decision_expires_at_48_hours() {
     let first = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 1),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -1099,7 +1166,7 @@ async fn a_request_decision_expires_at_48_hours() {
                     "s",
                     last,
                     batch(
-                        "b",
+                        &batch_uuid("b"),
                         last,
                         2,
                         vec![event(id, start, "a"), event(Uuid::new_v4(), last, "b")],
@@ -1119,7 +1186,7 @@ async fn a_request_decision_expires_at_48_hours() {
     assert!(
         retention
             .batch(
-                &turmeric_ingest::retention::Key::batch(project, "p", "b"),
+                &turmeric_ingest::retention::Key::batch(project, "p", &batch_uuid("b")),
                 after
             )
             .is_none()
@@ -1134,7 +1201,7 @@ async fn a_request_decision_expires_at_48_hours() {
                 "s",
                 after,
                 batch(
-                    "b",
+                    &batch_uuid("b"),
                     after,
                     2,
                     vec![event(id, after, "a"), event(Uuid::new_v4(), after, "b")],
@@ -1164,7 +1231,7 @@ async fn byte_eviction_recovers_the_evaluators_finished_decision() {
     let first = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 1),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -1172,7 +1239,7 @@ async fn byte_eviction_recovers_the_evaluators_finished_decision() {
         .await
         .unwrap();
     assert_eq!(first.decision(), Decision::Accepted);
-    let key = turmeric_ingest::retention::Key::batch(project, "p", "b");
+    let key = turmeric_ingest::retention::Key::batch(project, "p", &batch_uuid("b"));
     assert!(retention.batch(&key, start).is_some());
     // Drop the adapter's metadata while the evaluator keeps the request
     // decision and its reservation.
@@ -1185,7 +1252,7 @@ async fn byte_eviction_recovers_the_evaluators_finished_decision() {
     let retry = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 2),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 2),
             RequestFacts::default(),
             start,
             65536,
@@ -1209,7 +1276,7 @@ async fn ten_thousand_large_batches_stay_within_the_byte_budget() {
     for n in 0..10_000 {
         let at = clock.now();
         let body = batch(
-            &format!("large-{n}"),
+            &batch_uuid(&format!("large-{n}")),
             at,
             1,
             vec![json!({
@@ -1251,7 +1318,7 @@ async fn the_adapter_updates_the_retained_bytes_gauge() {
     adapter
         .prepare(
             Uuid::new_v4(),
-            validated("p", "b", Uuid::new_v4(), "a", start, start, 1),
+            validated("p", &batch_uuid("b"), Uuid::new_v4(), "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -1291,7 +1358,7 @@ async fn a_retained_retry_cannot_grow_its_network_body_charge() {
                 "s",
                 start,
                 batch(
-                    "b",
+                    &batch_uuid("b"),
                     start,
                     1,
                     vec![],
@@ -1330,7 +1397,7 @@ async fn a_retained_retry_cannot_grow_its_network_body_charge() {
                 "s",
                 later,
                 batch(
-                    "b",
+                    &batch_uuid("b"),
                     later,
                     2,
                     vec![],
@@ -1384,7 +1451,7 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
             "s",
             start,
             batch(
-                batch_id,
+                &batch_uuid(batch_id),
                 start,
                 1,
                 vec![],
@@ -1448,7 +1515,7 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
                 "s",
                 start,
                 batch(
-                    "fresh",
+                    &batch_uuid("fresh"),
                     start,
                     1,
                     vec![],
@@ -1565,7 +1632,7 @@ async fn an_evicted_degraded_batch_is_accepted_again_with_new_skew() {
             "s",
             received,
             batch(
-                "degraded",
+                &batch_uuid("degraded"),
                 sent,
                 attempt,
                 vec![event(event_id, start, "a")],
@@ -1687,7 +1754,15 @@ async fn a_retained_retry_keeps_its_own_timestamp_after_the_record_is_replaced()
     adapter
         .prepare(
             project,
-            validated("p", "prune", Uuid::new_v4(), "a", later, later, 1),
+            validated(
+                "p",
+                &batch_uuid("prune"),
+                Uuid::new_v4(),
+                "a",
+                later,
+                later,
+                1,
+            ),
             RequestFacts::default(),
             later,
             65536,
@@ -1741,7 +1816,7 @@ async fn a_changed_network_payload_after_eviction_is_a_conflict() {
             "s",
             start,
             batch(
-                batch_id,
+                &batch_uuid(batch_id),
                 start,
                 1,
                 vec![],
@@ -1793,7 +1868,7 @@ async fn a_retained_retry_drops_the_age_filtered_duplicate() {
             "s",
             sent,
             batch(
-                "dup",
+                &batch_uuid("dup"),
                 sent,
                 1,
                 vec![event(id, start, "a"), event(id, stale, "a")],
@@ -1857,7 +1932,7 @@ async fn a_retained_retry_keeps_the_admitted_console_count() {
             "s",
             sent,
             batch(
-                "console-dup",
+                &batch_uuid("console-dup"),
                 sent,
                 1,
                 vec![],
@@ -1919,7 +1994,7 @@ async fn an_evicted_rejected_batch_stays_rejected_after_the_quota_rises() {
             "s",
             sent,
             batch(
-                "rejected",
+                &batch_uuid("rejected"),
                 sent,
                 1,
                 vec![event(id, sent, "a")],
@@ -2009,7 +2084,7 @@ async fn an_unfinished_degradation_resumes_on_retry() {
             "s",
             sent,
             batch(
-                "unfinished",
+                &batch_uuid("unfinished"),
                 sent,
                 1,
                 vec![event(event_id, sent, "a")],
@@ -2057,7 +2132,7 @@ async fn a_retained_retry_keeps_the_admitted_network_body() {
             "s",
             sent,
             batch(
-                "body-dup",
+                &batch_uuid("body-dup"),
                 sent,
                 1,
                 vec![],
@@ -2181,7 +2256,7 @@ async fn retained_state_is_byte_bounded() {
         let (project, ch) = &projects[n % projects.len()];
         let at = clock.now();
         let body = batch(
-            &format!("large-{n}"),
+            &batch_uuid(&format!("large-{n}")),
             at,
             1,
             vec![json!({

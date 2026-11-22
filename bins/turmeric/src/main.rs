@@ -1375,6 +1375,7 @@ fn ingest_settings(
         replay,
         quota_source,
         quota_retention_bytes: ingest.quota_retention_bytes,
+        legacy_probe: ingest.legacy_probe,
     })
 }
 

@@ -289,10 +289,63 @@ response without project-specific CORS headers. No
 token, key or project lookup input is logged. The control plane is required:
 a deployment cannot configure a static project, signing key or origin list.
 
-2. Correct clock skew, normalize, enrich (UA, geo from `CF-IPCountry`, bot taxonomy inputs), apply the per-channel PII redaction floor, apply ingestion filters (dry-run support).
+2. Correct clock skew, normalize, enrich (UA, geo from `CF-IPCountry`, bot taxonomy inputs), apply the per-channel PII redaction floor, apply ingestion filters (dry-run support). `batch_id` must be a UUID (`format: uuid` in the wire schema); anything else is refused `400 malformed_batch` before quota, so a non-SDK client cannot lose warnings or a quota rejection to an unusable id.
 3. Replay chunks go to RGW (per-session encryption key, content-addressed assets); the index record goes to NATS.
-4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<batch_id>:<channel>`. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed. Each serialized channel must fit NATS's message cap or the whole request is refused with 413 before publishing.
+4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<project_id>:<batch_id>:<channel>:v2` - the warnings scheme plus a namespace marker, because the stream is shared across projects and its duplicate window is stream-wide: without the project, two projects reusing a batch id would silently drop the second channel. The trailing `:v2` keeps every scoped id disjoint from the pre-scoping namespace: a pre-scoping id is any visible-ASCII batch id (colons included) followed by `:<channel>`, so it always ends in a channel name and can never equal `<project_id>:<batch_id>:<channel>:v2`. A historical channel id therefore cannot occupy a scoped id. A duplicate ack on a scoped publish is success only when it names this channel's own message on this subject: a marker's claim under the same id proves nothing and is a retryable 503, never an acknowledgement of data the server did not store. `batch_id` is the canonical lowercase hyphenated UUID, so the equivalent spellings `parse_str` accepts (uppercase, 32-hex, braced, URN) are one batch for quota admission and for the scoped id. Before scoping, a channel was stored under `<batch_id>:<channel>` in the spelling the client sent. While the stream's current duplicate window has not elapsed since this process started - the window is re-read from the shared stream, so another role converging it to a larger value extends the probe - a channel this process has not yet acknowledged is first probed under the pre-scoping ids of the spellings a client actually sent: this request's spelling, and the spelling the acceptance was admitted under when one is retained, deduplicated, so at most two. Only those spellings are probed, and only when they carry no colon. A marker id is `<spelling>:<channel>`, and a spelling that carries a colon can equal another project's message id: `urn:uuid:<V>:events` is exactly the warning id of project `urn`, batch `V`, channel `events`, reason `events_rejected`, and `urn` is a legal project id (`^[a-z0-9_-]{1,64}$`). `parse_str` accepts that URN, so a request spelling with a colon is not probed, and a colon-free marker has fewer segments than a warning id and never the `warnings` segment. A braced spelling carries no colon, so it is probed. The other UUID forms are not guessed. A pre-upgrade channel was stored under the spelling its own request carried, and the SDK retries that batch verbatim, so the request spelling finds it; guessing the canonical and uppercase forms would store a marker per channel for every fresh batch, and a marker lives for the stream's max age rather than the probe window. A retry that changes spelling is found through the admitted spelling, which the first request stored. The probe publishes a marker carrying the id to `turmeric.ingest.<project_id>.migration`, a subject no consumer reads; the marker is stored only when no message in the window holds that id. A duplicate ack names the message that holds it. When that message is this channel (same subject and id), the channel is stored, and the scoped id is claimed by a marker on the same subject, so every later publish of the scoped id is a duplicate, in any spelling and in any process. Otherwise the channel is published under the scoped id. Either way the probed id is claimed for the rest of the window. The pre-scoping probe reads only the message a duplicate ack names, never the subject: a last-message read would return a stored payload that a client can size to `max_payload`, paid by every accepted channel. The scoped id is looked up without publishing anything: the last message on the channel's subject, read only for an oversize channel of an unpublished acceptance, proves the channel stored when it carries that id, so a channel an earlier attempt stored under it counts as stored even when this attempt's serialization has grown past the NATS cap, and an id nothing holds stays free for a fitting delivery of the same batch. A retained acceptance published in full, meaning every channel is held under its scoped id, is not probed for dedupe again. Markers are therefore stored at most once per channel and probed spelling: at most two per charged first admission, per retained unpublished acceptance, and per eviction replay. Two residual costs are accepted. A retry after an eviction reads the pre-scoping message its duplicate ack names, up to `max_payload`, on each replay while that id is inside the window (channels stored before the scoped deploy, for the first window after it). A pre-scoping copy stored under a spelling outside the probed set is not found after an eviction or a restart: that covers a retry that changes spelling when the admitted spelling was not retained, and a colon-bearing spelling, which is not probed because its marker can name another project's warning id. SDK clients send canonical UUIDs and retry them verbatim, so only non-SDK clients are affected, and the result is a duplicate copy, metered as usage, not lost data. The degradation ladder checks each projection's size before it reserves, and that check stores nothing: a body-bearing channel that does not fit can still fit once its body is stripped, and a console channel the same way once it is dropped, so the check must not refuse a batch the ladder can make publishable and must not claim a scoped id the stripped projection will publish under. Only the projection the ladder settles on, and only when that decision is an acceptance, is probed: under those spellings with a claiming marker, and under its scoped id with a read that stores nothing. A stored copy is landed and skipped, and a pre-scoping copy's scoped id is claimed so no later publish stores a second copy. A channel that must be published and cannot fit refuses the request `413 payload_too_large` before any reservation. A rejection publishes nothing, so its retry is never a 413 for size: the retained decision and its 429 stand even when a later attempt's serialization no longer fits. A retained published acceptance skips this size probe: every channel is already held, so an oversize one counts as landed and its retry is `200` with no second copy. The `[ingest] legacy_probe` fence (below) turns the probe off; a fenced process has no probe to find a landed copy, so every oversize channel of an unpublished acceptance is refused `413`. Because the probe claims the pre-scoping id, an old replica must never serve alongside a new one while unscoped ids can still be inside the duplicate window: the shipped chart rolls ingest with `Recreate`, and an upgrade outside the chart must stop every old ingest replica before starting a new one. **Downgrade:** the fence is `[ingest] legacy_probe = false` (chart value `config.ingest.legacyProbe`). A fenced process never claims a pre-scoping id. It publishes every channel under its scoped id, stores a retry of a batch from before the fence again as a metered duplicate, and refuses a new oversize channel with `413` without probing it. Roll back in three steps with ingest serving throughout: (1) roll out this release with `legacy_probe = false`, a ConfigMap change that the `Recreate` strategy rolls out, so no probing replica serves once the rollout completes; (2) wait `stream.duplicate_window` after that rollout completes, the claim lifetime, since a claim expires one window after its marker is stored and no probing replica stores one after the rollout; (3) start the older release by any means, including `helm rollback`, because a fenced replica never claims and cannot conflict with an older one. The wait is required: a probe can claim an id and crash before its scoped publish, and an old replica that receives the duplicate ack for that id treats it as landed, answers 200, and the SDK removes the batch, so that batch is lost. Within the fenced rollout the one residual loss is an unpublished acceptance whose oversize channel was landed under a pre-scoping id before the fence while its other channels were still unstored: its retry is refused `413`, which the SDK does not retry (`transport.ts`), so those channels are lost. A deployment that cannot accept that residual uses stop-wait-start instead: stop every replica of the new release, wait `stream.duplicate_window` after the last one stopped, then start the older release, at the cost of an outage. After the wait, an old replica may store a copy of a batch this release already stored under the scoped id, because the unscoped id has left the window: that is a duplicate, metered as usage, not a loss. The lookup is not an offer with `Nats-Expected-Last-Msg-Id`: a rejected offer still records the id as in flight on a replicated stream, and every later publish of that id fails as a duplicate in process. A probe failure, or a duplicate ack whose named message cannot be read, other than `no message found`, is a retryable 503 rather than an unproven publish or a terminal 413. After the duplicate window a batch is one scoped publish. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed; a channel that must be published now and cannot fit the scoped header is a definite 413.
 5. Over quota: return 429, and degrade in the order replay → network bodies → console → events, each recorded as an ingestion warning.
+
+The pre-scoping probe is a migration aid, not steady-state behaviour: every
+request looks its channels up under their pre-scoping ids while the window is
+open, whatever `attempt` it reports. The shipped SDK replays a batch that left
+the page on unload still at attempt 1, so an attempt gate would miss the copy
+the probe exists to find. A probing process keeps the window open for one
+duplicate window after it starts, which covers the dedupe lifetime of every
+message stored before it, and re-reads the stream's window so a widened one is
+covered too. After that the scoped release is the only writer and the lookup
+stops. All markers of one acceptance go out together, so the lookup pays one
+acknowledgement round trip however many channels and spellings it covers.
+
+These rules refine step 4 above: the probe runs on the projection the ladder
+settles, whether that projection is an acceptance or a size-refused one, and a
+channel that must be published and cannot fit is refused on its own once the
+batch's other channels publish. The size probe is bounded and says so. The
+dedupe probe guesses no other UUID form, but the size preflight probes the
+canonical lowercase forms (hyphenated, 32-hex, braced) plus the uppercase
+hyphenated variant, beside the two dedupe spellings; colon-bearing forms stay
+unprobed for the reason above.
+It does not enumerate arbitrary case forms: a copy stored under mixed case or
+uppercase 32-hex is not found. The ladder's own size check stores nothing, so a
+projection it strips can never find its scoped id already claimed; the probe
+runs once, on the projection the ladder settles. A projection that settles as
+a rejection and fits publishes nothing and is not probed at all, so its retry
+keeps the retained `429` however its serialization grows.
+
+An oversize channel the probe cannot prove stored must not refuse the whole
+batch while the window is open: that is the duplicate-not-loss rule, and a
+spelling the probe does not cover is exactly the case it exists for. So the
+channels that fit are published first, each under its scoped id and therefore
+duplicate-safe on a retry, and only the unproven oversize channel is refused.
+The request is then answered `413 payload_too_large` after those PubAcks; it is
+never a `200`, which would claim whole-batch success for data the server did
+not store, and the byte cap is never relaxed to make the channel fit. The
+batch is not marked published, so a retry probes again, deduplicates the
+channels already stored and repeats the `413`; the refused channel's data is
+still metered, because the admission reserved it. A batch where every channel
+is oversize and unproven is refused `413` before any reservation, as before. A
+channel whose PubAck was already recorded is landed without a probe, so a
+partially published acceptance still answers its retry after the duplicate
+window closes. With the window closed a process cannot prove any copy, so an
+unpublished acceptance with an oversize channel is refused `413` as a whole
+before anything publishes; that is the fenced and post-window behaviour, and
+it is unchanged.
+
+Only a pre-scoping replica is unsafe to overlap: two replicas of this release
+both claim ids and publish scoped data, never unscoped data. The chart's
+`config.ingest.rolloutStrategy` therefore defaults to `Recreate`, which the
+rollout that introduces scoped ids must use, and may be set to
+`RollingUpdate` by a deployment that is past the migration window: no
+pre-scoping replica can then serve, and a delayed replacement replica no longer
+gaps ingest.
 
 The batch route admits at most **eight in-flight request lifecycles** in one
 ingest process, so each replica has its own gate. The gate is process-wide and
@@ -328,7 +381,11 @@ are unchanged. This channel does not itself choose when to degrade.
 
 Each decision publishes on `turmeric.ingest.<project_id>.warnings`, covered by
 the existing stream's `turmeric.ingest.*.*` subject, with stable message ID
-`<project_id>:<batch_uuid>:warnings:<channel>:<reason>`. The durable
+`<project_id>:<batch_uuid>:warnings:<channel>:<reason>`. A probe marker never
+holds a warning id: only a colon-free spelling is probed, so a marker id is
+`<uuid form>:<channel>`, which has fewer colon-separated segments than this id
+and never the `warnings` segment. A colon-bearing spelling such as the URN form
+is not probed, because `urn:uuid:<V>:events` is this id for project `urn`. The durable
 `ch-writer-warnings` consumer validates the project/subject, channel/reason pair
 and strict payload shape, then inserts into `ingestion_warnings` using the
 existing stream-generation/sequence dedupe token. Invalid records terminate;
@@ -501,8 +558,13 @@ Batch lifecycle:
 - Each non-empty channel must fit the NATS cap before reservation. Publication
   marks its contributions `Ambiguous` before submit and `Published` after
   PubAck. Channel outcomes are independent: partial publication and lost PubAck
-  keep all possibly published usage. `DefiniteFailure` releases only proven
-  unattempted data, is terminal, and blocks republishing that retained acceptance.
+  keep all possibly published usage. A recorded `Published` is monotonic: an
+  attempt that cannot prove its own outcome (its PubAck was lost) leaves the
+  channel `Published` rather than downgrading it, so a retry whose payload has
+  grown past a smaller cap still counts that channel stored and recovers
+  instead of refusing the batch. `DefiniteFailure` releases only proven
+  unattempted data, is terminal, and blocks republishing that retained
+  acceptance.
 
 Replay lifecycle:
 
@@ -628,7 +690,7 @@ These are local cached accounting guarantees, not distributed strict limits.
 ### NATS JetStream (Turmeric's own cluster)
 
 - Subchart of the Turmeric Helm chart; 3 replicas; file store on a PVC sized for the retention window.
-- Stream `TURMERIC_INGEST`: subjects `turmeric.ingest.<project_id>.{events,network,errors,vitals,replay_index}`, limits retention (~72 h, by age and bytes), dedupe window ≥ the SDK retry horizon.
+- Stream `TURMERIC_INGEST`: subjects `turmeric.ingest.<project_id>.{events,network,errors,vitals,replay_index,warnings,migration}`, limits retention (~72 h, by age and bytes), dedupe window ≥ the SDK retry horizon. `migration` carries only the pre-scoping probe markers and scoped-id claims; no consumer reads it.
 - Derived subjects `turmeric.derived.<project_id>.*` (`session_closed`, `release_deployed`, …).
 - Consumers:
   - `ch-writer`: durable pull; ClickHouse insert with `insert_deduplication_token` = the batch's stream sequence range plus the stream's creation time. That creation time is read from the server once, before the pull opens, and every delivery that pull buffers is inserted and settled under it, so a stream deleted and recreated under the same name (its sequences restart at 1) cannot share a token with the previous generation. While the un-suffixed durable consumer from before generations were named still exists, the writer keeps consuming it: it already belongs to this stream and holds the per-message progress, which an ack floor cannot express, so nothing already stored is re-inserted. A generation-named consumer, named with the stream's creation time, is created only once that one is gone. Whichever consumer a bind takes, it re-reads the creation time after the consumer is settled and retries while the two disagree, so a stream replaced during the bind — between any of the name-addressed lookups and creates — is never consumed under the generation just read. The ack subject carries the consumer name, so an ack still in flight from the previous generation is addressed to a consumer the new one does not have and cannot settle the new generation's message at the same sequence; `non_replicated_deduplication_window` set on the tables. `max_deliver` is 20 and `max_ack_pending` is set explicitly (2000). A batch whose insert still fails on its 20th delivery is dead-lettered: the writer logs it at error, increments `turmeric.worker.dead_lettered{channel}` and answers `Term`, so one poison batch cannot hold the channel's ack-pending budget or redeliver forever. Any transport error on the pull (a NATS restart, a dropped subscription, a missed heartbeat) rebinds before another delivery is taken: the channel looks the stream up again and reads the generation that name points at now, retrying until shutdown, because the pull is addressed by name and can resume serving a stream recreated during the gap. The channel exits only on shutdown. A deleted consumer therefore never takes the other channels down with it.

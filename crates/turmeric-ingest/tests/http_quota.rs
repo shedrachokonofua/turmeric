@@ -149,7 +149,7 @@ async fn world_with(
     ));
     let client = async_nats::connect(nats).await.expect("nats");
     let js = async_nats::jetstream::new(client);
-    stream::ensure_stream(
+    let stream = stream::ensure_stream(
         &js,
         &StreamSettings {
             replicas: 1,
@@ -200,17 +200,20 @@ async fn world_with(
         clock.clone(),
         retention.clone(),
     ));
-    let ingest = handler::router(state(
-        &projects,
-        js.clone(),
-        1024 * 1024,
-        metrics.clone(),
-        quota.clone(),
-        objects,
-        evaluator.clone(),
-        clock,
-        retention.clone(),
-    ));
+    let ingest = handler::router(AppState {
+        legacy_probe: Arc::new(std::sync::Mutex::new(Some(stream))),
+        ..state(
+            &projects,
+            js.clone(),
+            1024 * 1024,
+            metrics.clone(),
+            quota.clone(),
+            objects,
+            evaluator.clone(),
+            clock,
+            retention.clone(),
+        )
+    });
     let api = turmeric_api::router(turmeric_api::AppState {
         control: control.clone(),
         sdk: None,
@@ -285,6 +288,7 @@ fn state(
         replay_quota: Arc::new(turmeric_ingest::replay_quota::Adapter::new(
             evaluator, clock, retention,
         )),
+        legacy_probe: Arc::new(std::sync::Mutex::new(None)),
         batch_gate: Default::default(),
     }
 }
@@ -501,6 +505,72 @@ async fn http_day_cap_rejects_the_eleventh_event_without_publication() {
         1
     );
     assert_eq!(warning_metric(&world, "events_rejected"), 1);
+    world.close().await;
+}
+
+/// R5: a non-SDK client that numbers its batches "1", "2", … used to get a
+/// 200 for a quota-rejected batch with its warning silently lost. The UUID
+/// rule refuses it 400 before quota runs.
+#[tokio::test]
+async fn a_non_uuid_batch_id_over_quota_is_400_malformed_batch() {
+    let Some(world) = world(ProjectSettings {
+        max_events_per_day: Some(0),
+        ..ProjectSettings::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let at = Utc::now();
+    let (status, body) = post(
+        &world.ingest,
+        &world.ch_project,
+        batch("1", at, vec![event(Uuid::new_v4(), at)], vec![], vec![]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "malformed_batch");
+    assert_eq!(count(&world, "events").await, 0);
+    assert_eq!(count(&world, "ingestion_warnings").await, 0);
+    world.close().await;
+}
+
+/// A second spelling of an admitted batch UUID is the same request: it must
+/// not reserve again, and its retry must not store a second channel.
+#[tokio::test]
+async fn a_second_spelling_of_an_admitted_batch_uuid_adds_nothing() {
+    let Some(world) = world(ProjectSettings {
+        max_events_per_day: Some(1),
+        ..ProjectSettings::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let at = Utc::now();
+    let canonical = Uuid::new_v4().to_string();
+    let records = vec![event(Uuid::new_v4(), at)];
+    let (status, body) = post(
+        &world.ingest,
+        &world.ch_project,
+        batch(&canonical, at, records.clone(), vec![], vec![]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(wait_count(&world, "events", 1).await, 1);
+
+    // The 32-hex spelling is the same UUID, so it is the retained request:
+    // no second reservation, and its channel dedupes against the first.
+    let simple = canonical.replace('-', "");
+    let (status, body) = post(
+        &world.ingest,
+        &world.ch_project,
+        batch(&simple, at, records, vec![], vec![]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(count(&world, "events").await, 1);
     world.close().await;
 }
 
@@ -786,7 +856,7 @@ async fn http_publish_failure_retries_without_double_charge() {
     assert!(
         world
             .quota
-            .publish(world.project_id, &prepared, &failing, 1024 * 1024)
+            .publish(world.project_id, &prepared, &failing, 1024 * 1024, None)
             .await
             .is_err()
     );

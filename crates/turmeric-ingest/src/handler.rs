@@ -2,7 +2,7 @@
 //! check. A handler does I/O and maps outcomes to responses; every acceptance
 //! rule lives in [`crate::pipeline`].
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -92,6 +92,12 @@ pub struct AppState {
     pub quota: Arc<crate::batch_quota::Adapter>,
     /// Replay admission on that same evaluator.
     pub replay_quota: Arc<crate::replay_quota::Adapter>,
+    /// The stream that answers whether a pre-scoping message id already holds
+    /// data, so a duplicate acknowledgement can be distinguished from another
+    /// project reusing the id. Production always installs it; only tests that
+    /// never touch the batch route leave it `None`, which publishes under the
+    /// scoped id directly.
+    pub legacy_probe: Arc<Mutex<Option<async_nats::jetstream::stream::Stream>>>,
     /// Process-wide lifecycle bound for the batch route. Replay does not
     /// take this permit.
     pub batch_gate: BatchGate,
@@ -350,6 +356,9 @@ async fn admit(
             if message == "payload_too_large" {
                 return reject(state, origins, origin, Rejection::PayloadTooLarge);
             }
+            if message == "malformed_batch" {
+                return reject(state, origins, origin, Rejection::Malformed);
+            }
             tracing::warn!(error = %message, "ingest: quota admission failed");
             return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -358,16 +367,32 @@ async fn admit(
     let accepted = prepared.decision() == crate::quota::Decision::Accepted;
     if accepted {
         let started = Instant::now();
+        let legacy_probe = state
+            .legacy_probe
+            .lock()
+            .expect("legacy probe lock")
+            .clone();
         let published = adapter
             .publish(
                 resolved.project_id,
                 &prepared,
                 &state.jetstream,
                 state.max_payload,
+                legacy_probe.as_ref(),
             )
             .await;
         let publish_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if let Err(error) = published {
+            // A channel that must be published now and cannot fit the scoped
+            // header is definitely unattempted: a retry cannot help the SDK,
+            // so answer 413 instead of the 503 that would keep it retrying.
+            let message = error.to_string();
+            if message == "payload_too_large" {
+                state
+                    .metrics
+                    .record_nats_publish("publish", started.elapsed());
+                return reject(state, origins, origin, Rejection::PayloadTooLarge);
+            }
             // The adapter already marked every submitted channel Ambiguous and
             // left later channels unattempted. A 503 retries them; it must not
             // mark those later channels DefiniteFailure or the retained
@@ -375,12 +400,24 @@ async fn admit(
             state
                 .metrics
                 .record_nats_publish("publish", started.elapsed());
-            tracing::warn!(error = %error, "ingest: quota publication failed");
+            tracing::warn!(error = %message, "ingest: quota publication failed");
             return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
         }
         state
             .metrics
             .record_nats_publish("publish", started.elapsed());
+        // Every channel that could publish has its PubAck. A channel no probe
+        // could prove stored is refused on its own: the request is not a
+        // success for it, and a retry repeats this answer because the batch is
+        // not marked published.
+        if !prepared.refused().is_empty() {
+            tracing::warn!(
+                batch_id = %prepared.batch_id(),
+                channels = ?prepared.refused(),
+                "ingest: oversize channel refused after its batch published"
+            );
+            return reject(state, origins, origin, Rejection::PayloadTooLarge);
+        }
         let events = u64::try_from(prepared.channels().events.events.len()).unwrap_or(u64::MAX);
         state.metrics.record_batch_accepted(events);
         if *TIMING_ENABLED {
@@ -404,16 +441,15 @@ async fn admit(
 fn warning_records(
     prepared: &crate::batch_quota::Prepared,
 ) -> Vec<turmeric_protocol::warnings::IngestionWarning> {
-    let Ok(batch_id) = uuid::Uuid::parse_str(prepared.batch_id()) else {
-        return Vec::new();
-    };
+    // Normalization proved the batch id is a UUID, so a rejected or degraded
+    // batch can never lose its warnings to an unparseable id.
     prepared
         .reasons()
         .iter()
         .map(|reason| {
             crate::warnings::decision(
                 prepared.channels().project_id.clone(),
-                batch_id,
+                prepared.batch_uuid(),
                 prepared.received_at(),
                 *reason,
             )

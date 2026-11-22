@@ -48,6 +48,8 @@ path_style = {{ .Values.objectStorage.pathStyle }}
 
 [ingest]
 listen = "0.0.0.0:8081"
+# Not piped through `default`: an explicit false must stay false.
+legacy_probe = {{ .Values.config.ingest.legacyProbe }}
 
 [replay]
 max_raw_bytes = {{ .Values.config.replay.maxRawBytes | int }}

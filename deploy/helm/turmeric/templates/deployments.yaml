@@ -5,6 +5,19 @@ kind: Deployment
 metadata:
   name: {{ $.Release.Name }}-turmeric-{{ $role }}
 spec:
+  {{- if eq $role "ingest" }}
+  # The pre-scoping probe claims an old message id, and an older replica would
+  # answer a retry of that id with a duplicate acknowledgement instead of
+  # storing its payload. Recreate keeps old and new ingest replicas from
+  # serving together across the upgrade that introduces scoped ids. A
+  # downgrade does not need an outage: set config.ingest.legacyProbe to false
+  # (a ConfigMap change, so this Recreate rolls it), keep ingest serving for
+  # stream.duplicate_window, then roll back. Later upgrades may roll, because
+  # two replicas of this release only claim ids and publish scoped data. See
+  # the Downgrade rule in docs/spec.md section 7, step 4.
+  strategy:
+    type: {{ default "Recreate" $.Values.config.ingest.rolloutStrategy }}
+  {{- end }}
   replicas: {{ index $.Values.turmeric $role "replicas" }}
   selector:
     matchLabels:

@@ -28,9 +28,9 @@ pub async fn emit(state: &AppState, warning: &IngestionWarning) -> anyhow::Resul
         payload.into(),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("warning publish failed"))?
+    .map_err(|err| anyhow::anyhow!("warning publish failed: {err:?}"))?
     .await
-    .map_err(|_| anyhow::anyhow!("warning PubAck failed"))?;
+    .map_err(|err| anyhow::anyhow!("warning PubAck failed: {err:?}"))?;
     state
         .metrics
         .record_ingest_warning(&warning.project_id, warning.reason.as_str());
@@ -49,7 +49,8 @@ pub async fn respond(
 ) -> Response {
     let mut reasons = Vec::with_capacity(warnings.len());
     for warning in warnings {
-        if emit(state, warning).await.is_err() {
+        if let Err(err) = emit(state, warning).await {
+            tracing::warn!(error = %err, "warning emit failed");
             return crate::handler::finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
         }
         reasons.push(warning.reason);

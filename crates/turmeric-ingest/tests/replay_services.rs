@@ -173,6 +173,7 @@ fn state(
         }),
         quota,
         replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
+        legacy_probe: Arc::new(std::sync::Mutex::new(None)),
         batch_gate: Default::default(),
     }
 }

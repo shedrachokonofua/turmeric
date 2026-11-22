@@ -1,12 +1,13 @@
-//! The ordered acceptance rules for one SDK batch, with no HTTP or NATS in
-//! them. The handler reads the request, calls [`accept`], publishes the
-//! result and maps a [`Rejection`] to a status. Keeping the order here means
-//! each rule is tested without a server.
+//! The ordered acceptance rules for one SDK batch, with no HTTP in them.
+//! The handler reads the request, calls [`accept`], publishes the result and
+//! maps a [`Rejection`] to a status. Keeping the order here means each rule
+//! is tested without a server.
 //!
 //! Order: origin allowlist (403), token verify with the origin bound (401),
 //! gunzip under the decompressed cap (413), JSON depth (413), typed parse
 //! (400), event count (413), session binding (403), then normalization.
 
+use anyhow::Context;
 use std::io::Read;
 
 use chrono::{DateTime, Utc};
@@ -247,8 +248,13 @@ fn channel_session_mismatch(batch: &Batch, session_id: &str) -> bool {
             .any(|record| record.session_id != session_id)
 }
 
-/// One channel ready to publish. `msg_id` is `<batch_id>:<channel>`, so a
-/// retry of the same batch dedupes per channel instead of per batch.
+/// One channel ready to publish. `msg_id` is
+/// `<project_id>:<batch_id>:<channel>:v2`: the stream is shared across
+/// projects, so scoping the id by project keeps one project's batch from
+/// deduplicating another's, while a retry of the same batch still dedupes per
+/// channel. The trailing namespace marker keeps the scoped ids disjoint from
+/// every pre-scoping `<batch spelling>:<channel>` id, which always ends in a
+/// channel name and can therefore never end in `v2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outbound {
     pub kind: SubjectKind,
@@ -256,72 +262,112 @@ pub struct Outbound {
     pub payload: Vec<u8>,
 }
 
+/// Trailing marker of the project-scoped message id. A pre-scoping id is
+/// `<batch spelling>:<channel>` and always ends in one of the four channel
+/// names, so it can never end in this marker.
+const SCOPED_SUFFIX: &str = "v2";
+
 /// Serializes each non-empty channel. An empty channel is not published. A
-/// channel whose JSON exceeds `max_payload` refuses the whole batch, so the
-/// browser retries all of them together.
+/// channel whose JSON exceeds `max_payload` under its scoped id is refused
+/// only when no pre-scoping spellings are supplied: with a spelling list the
+/// caller must probe whether the channel already landed under the shorter old
+/// id before it decides, because the current serialization can have grown
+/// past the legacy header while the stored copy still exists.
 pub fn outbound(
     channels: &normalize::Channels,
     max_payload: usize,
+    legacy_spellings: &[String],
 ) -> Result<Vec<Outbound>, Rejection> {
-    let batch_id = channels.events.batch_id.as_str();
+    let ids = Ids {
+        project: channels.events.project_id.as_str(),
+        batch: channels.events.batch_id.as_str(),
+    };
     let mut messages = Vec::new();
     push(
         &mut messages,
-        batch_id,
+        &ids,
         SubjectKind::Events,
         &channels.events,
         channels.events.events.len(),
         max_payload,
+        legacy_spellings,
     )?;
     push(
         &mut messages,
-        batch_id,
+        &ids,
         SubjectKind::Network,
         &channels.network,
         channels.network.records.len(),
         max_payload,
+        legacy_spellings,
     )?;
     push(
         &mut messages,
-        batch_id,
+        &ids,
         SubjectKind::Errors,
         &channels.errors,
         channels.errors.records.len(),
         max_payload,
+        legacy_spellings,
     )?;
     push(
         &mut messages,
-        batch_id,
+        &ids,
         SubjectKind::Vitals,
         &channels.vitals,
         channels.vitals.records.len(),
         max_payload,
+        legacy_spellings,
     )?;
     Ok(messages)
 }
 
+/// The parts of one channel's message id: the project scope and the canonical
+/// batch UUID.
+struct Ids<'a> {
+    project: &'a str,
+    batch: &'a str,
+}
+
 fn push<T: serde::Serialize>(
     messages: &mut Vec<Outbound>,
-    batch_id: &str,
+    ids: &Ids<'_>,
     kind: SubjectKind,
     value: &T,
     records: usize,
     max_payload: usize,
+    legacy_spellings: &[String],
 ) -> Result<(), Rejection> {
     if records == 0 {
         return Ok(());
     }
     let payload = serde_json::to_vec(value).map_err(|_| Rejection::Malformed)?;
-    check_publishable(payload.len(), max_payload)?;
+    let msg_id = format!(
+        "{}:{}:{}:{SCOPED_SUFFIX}",
+        ids.project,
+        ids.batch,
+        kind.as_str()
+    );
+    // An empty spelling list is a caller that will publish this channel now,
+    // so an oversize one is refused here. A caller that still has spellings to
+    // probe, or that looks the scoped id up itself, serializes the channel and
+    // decides after the lookup: refusing here would drop a stored copy.
+    if check_publishable(payload.len(), &msg_id, max_payload).is_err()
+        && legacy_spellings.is_empty()
+    {
+        return Err(Rejection::PayloadTooLarge);
+    }
     messages.push(Outbound {
         kind,
-        msg_id: format!("{batch_id}:{}", kind.as_str()),
+        msg_id,
         payload,
     });
     Ok(())
 }
 
-fn normalize_checked(
+/// Normalization as a rejection, so every caller surfaces the same
+/// snake_case error key (`malformed_batch`) the HTTP surface answers with.
+pub(crate) fn normalize_checked(
     batch: Batch,
     claims: &Claims,
     facts: RequestFacts<'_>,
@@ -330,13 +376,256 @@ fn normalize_checked(
     normalize::normalize_batch(batch, claims, facts, received_at).map_err(|_| Rejection::Malformed)
 }
 
+/// Publishes one channel and waits for its PubAck.
+///
+/// A channel stored before message ids were project-scoped carries the
+/// pre-scoping `<batch spelling>:<channel>` id, and the SDK's durable outbox
+/// retries it after a deploy. JetStream dedupes only an identical id, so a
+/// retry must find out whether that id already holds the channel.
+///
+/// `legacy` is the stream and the spellings to look up, or `None` to skip the
+/// lookup. The spellings are bounded by the admission and request forms; a
+/// hit on any of them means the channel is already stored and its scoped id is
+/// claimed by a marker, so every later publish of that scoped id is a
+/// duplicate, whatever spelling or process retries it.
+pub async fn publish_channel(
+    js: &async_nats::jetstream::Context,
+    subject: String,
+    project_id: &str,
+    message: &Outbound,
+    legacy: Option<(&async_nats::jetstream::stream::Stream, &[String])>,
+    max_payload: usize,
+) -> anyhow::Result<()> {
+    if let Some((stream, spellings)) = legacy {
+        let ids: Vec<String> = spellings
+            .iter()
+            .map(|spelling| legacy_msg_id(spelling, message.kind))
+            .collect();
+        if probe_legacy(js, stream, project_id, &subject, &ids).await? {
+            publish_marker(js, project_id, &message.msg_id).await?;
+            return Ok(());
+        }
+    }
+    publish_scoped(js, subject, message, max_payload).await
+}
+
+/// Payload of the dedupe probe. No consumer filters its subject, so the bytes
+/// are never parsed.
+const PROBE_PAYLOAD: &[u8] = b"pre-scoping message id probe";
+
+/// Whether the channel is already stored under its pre-scoping id.
+///
+/// A marker published with the old id on a subject no consumer filters is
+/// stored only when no message in the duplicate window holds that id. A
+/// duplicate ack names the message that holds it by sequence: this channel's
+/// subject plus the old id means it landed, and nothing is published. Either
+/// way the id is spent for the rest of the window, so no second copy can be
+/// stored under it.
+///
+/// The publish is the whole lookup. There is no prior read of the subject: a
+/// last-message read returns the stored payload, which a client can make as
+/// large as `max_payload`, so every accepted channel would pull that much
+/// from NATS. The named message is the marker in the common case; it is a
+/// pre-deploy channel only when that channel was stored under the old id.
+///
+/// Unlike the scoped lookup, this one has to claim: the old id must be spent
+/// for the rest of the window so no second copy can be stored under it, and
+/// only the marker publish does that. A pre-scoping id is never published
+/// again by this process, so the claim costs nothing.
+pub(crate) async fn legacy_landed(
+    js: &async_nats::jetstream::Context,
+    stream: &async_nats::jetstream::stream::Stream,
+    project_id: &str,
+    subject: &str,
+    legacy_id: &str,
+) -> anyhow::Result<bool> {
+    let (duplicate, sequence) = publish_marker(js, project_id, legacy_id).await?;
+    if !duplicate {
+        return Ok(false);
+    }
+    stored_on_subject(stream, sequence, subject, legacy_id).await
+}
+
+/// Whether the scoped id already holds this channel's message.
+///
+/// The lookup must not claim the id: a retry that cannot fit its channel must
+/// leave the id to a delivery that can, and a claim would turn that delivery's
+/// publish into a duplicate, losing the channel. It must not publish at all:
+/// a conditional offer with `Nats-Expected-Last-Msg-Id` is answered
+/// `WrongLastMessageId` and stores nothing on a single-server stream, but on a
+/// replicated one the rejected id is left "in process" and the later data
+/// publish fails `duplicate message id is in process` (nats-server 2.11.17,
+/// three replicas), which is the same lost channel. So the lookup only reads:
+/// the last message on the channel's subject, which is where a grown retry's
+/// channel sits unless a newer batch published after it. That read proves the
+/// channel stored; anything else leaves it unproven, and the caller refuses
+/// the channel as a 413. An unproven read is a retryable error, never a
+/// refusal: the channel may be stored.
+pub(crate) async fn scoped_landed(
+    stream: &async_nats::jetstream::stream::Stream,
+    subject: &str,
+    scoped_id: &str,
+) -> anyhow::Result<bool> {
+    match stream.get_last_raw_message_by_subject(subject).await {
+        Ok(stored) => Ok(carries(&stored, scoped_id)),
+        // Nothing is stored on the subject, so nothing holds the id.
+        Err(error)
+            if error.kind()
+                == async_nats::jetstream::stream::RawMessageErrorKind::NoMessageFound =>
+        {
+            Ok(false)
+        }
+        // An unproven answer must not refuse a channel that may be stored.
+        Err(error) => Err(error).context("reading the last message of the channel"),
+    }
+}
+
+async fn stored_on_subject(
+    stream: &async_nats::jetstream::stream::Stream,
+    sequence: u64,
+    subject: &str,
+    id: &str,
+) -> anyhow::Result<bool> {
+    match stream.get_raw_message(sequence).await {
+        Ok(stored) => Ok(stored.subject.as_str() == subject && carries(&stored, id)),
+        // The message that held the id is gone; its window entry is on its way
+        // out, so a scoped publish cannot duplicate a stored channel.
+        Err(error)
+            if error.kind()
+                == async_nats::jetstream::stream::RawMessageErrorKind::NoMessageFound =>
+        {
+            Ok(false)
+        }
+        // An unproven answer must not publish a second copy: the retry is a 503.
+        Err(error) => Err(error).context("reading the message named by the dedupe probe"),
+    }
+}
+
+/// Looks a channel up under every pre-scoping id at once.
+///
+/// The markers of one channel are published together, so the lookup costs one
+/// acknowledgement round trip however many spellings it covers: ingest latency
+/// is bound by durable publishes, and a serial marker per spelling made one
+/// request pay six acks instead of two (see the runtime budget). One landing
+/// spelling proves the channel stored; only when none does is an error
+/// returned, so an unproven sibling cannot fail a channel already found.
+pub(crate) async fn probe_legacy(
+    js: &async_nats::jetstream::Context,
+    stream: &async_nats::jetstream::stream::Stream,
+    project_id: &str,
+    subject: &str,
+    legacy_ids: &[String],
+) -> anyhow::Result<bool> {
+    let probes = legacy_ids
+        .iter()
+        .map(|legacy_id| legacy_landed(js, stream, project_id, subject, legacy_id));
+    let mut failure = None;
+    for result in futures_util::future::join_all(probes).await {
+        match result {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => failure = failure.or(Some(error)),
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(false),
+    }
+}
+
+fn carries(stored: &async_nats::jetstream::message::StreamMessage, legacy_id: &str) -> bool {
+    stored
+        .headers
+        .get(async_nats::header::NATS_MESSAGE_ID)
+        .is_some_and(|value| value.as_str() == legacy_id)
+}
+
+/// Publishes a marker that claims `id` in the stream's dedupe window. Returns
+/// whether the window already held `id` and the sequence that holds it. The
+/// migration subject has no consumer, so the marker is never parsed.
+pub(crate) async fn publish_marker(
+    js: &async_nats::jetstream::Context,
+    project_id: &str,
+    id: &str,
+) -> anyhow::Result<(bool, u64)> {
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, id);
+    let subject = format!("turmeric.ingest.{project_id}.migration");
+    let ack = js
+        .publish_with_headers(subject, headers, PROBE_PAYLOAD.into())
+        .await?
+        .await?;
+    Ok((ack.duplicate, ack.sequence))
+}
+
+/// The pre-scoping message id of one channel, in the spelling the probe uses.
+pub(crate) fn legacy_msg_id(spelling: &str, kind: SubjectKind) -> String {
+    format!("{spelling}:{}", kind.as_str())
+}
+
+/// Checks the scoped header after the legacy probe had its chance: a channel
+/// that landed under the shorter old id is skipped above, and only a channel
+/// that must be published now is refused as a 413. A caller that ran one probe
+/// wave for several channels calls this directly.
+///
+/// A duplicate ack is success only when the message that holds the id is this
+/// channel's, on this subject: the id names the channel's own data, so a
+/// concurrent delivery that stored it first is a legitimate dedupe. A marker
+/// claim under the same id is not, and it fails as a retryable error instead
+/// of acknowledging a channel that was never stored.
+pub(crate) async fn publish_scoped(
+    js: &async_nats::jetstream::Context,
+    subject: String,
+    message: &Outbound,
+    max_payload: usize,
+) -> anyhow::Result<()> {
+    check_publishable(message.payload.len(), &message.msg_id, max_payload)
+        .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
+    let ack = js
+        .publish_with_headers(subject.clone(), headers, message.payload.clone().into())
+        .await?
+        .await?;
+    if ack.duplicate {
+        // A duplicate ack means some message already holds the id, and this
+        // publish stored nothing. It is this channel only when that message
+        // sits on this subject with this id: a marker claiming the id on the
+        // migration subject proves the data landed elsewhere or not at all,
+        // and reporting success here would answer 200 with no channel data.
+        let stream = js
+            .get_stream(turmeric_protocol::STREAM_NAME)
+            .await
+            .context("reading the stream for a duplicate publish")?;
+        anyhow::ensure!(
+            stored_on_subject(&stream, ack.sequence, &subject, &message.msg_id).await?,
+            "duplicate message id does not name this channel"
+        );
+    }
+    Ok(())
+}
+
+/// Bytes the `Nats-Msg-Id` header adds to the published message: the
+/// `NATS/1.0` preamble, the trailing blank line and the one header entry.
+/// async-nats refuses a publish whose header block plus payload exceeds the
+/// server's `max_payload`, so the fit check adds them.
+fn msg_id_overhead(msg_id: &str) -> usize {
+    const FRAMING: &str = "NATS/1.0\r\n\r\nNats-Msg-Id: \r\n";
+    FRAMING.len() + msg_id.len()
+}
+
 /// Checks the serialized batch against the largest message NATS accepts. A
 /// batch that passes every other cap can still exceed NATS's `max_payload`
-/// (1 MiB by default, below the 4 MiB decompressed cap). Publishing it would
-/// fail every retry, so it is refused here as a 413 the SDK drops, instead of
-/// surfacing as the 503 that tells it to retry.
-pub fn check_publishable(payload_len: usize, max_payload: usize) -> Result<(), Rejection> {
-    if payload_len > max_payload {
+/// (1 MiB by default, below the 4 MiB decompressed cap), and the published
+/// message carries the scoped id's header besides the payload. Publishing it
+/// would fail every retry, so it is refused here as a 413 the SDK drops,
+/// instead of surfacing as the 503 that tells it to retry.
+pub fn check_publishable(
+    payload_len: usize,
+    msg_id: &str,
+    max_payload: usize,
+) -> Result<(), Rejection> {
+    if payload_len.saturating_add(msg_id_overhead(msg_id)) > max_payload {
         return Err(Rejection::PayloadTooLarge);
     }
     Ok(())
@@ -398,6 +687,7 @@ mod tests {
     use turmeric_protocol::ingested::IngestedBatch;
 
     const ORIGIN: &str = "http://127.0.0.1:4173";
+    const BATCH_ID: &str = "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14";
     const KEY: &[u8] = &[7u8; 32];
     const NOW: i64 = 1_792_454_400;
 
@@ -453,7 +743,7 @@ mod tests {
             })
             .collect();
         serde_json::to_vec(&serde_json::json!({
-            "batch_id": "b1",
+            "batch_id": BATCH_ID,
             "sent_at": "2026-10-20T12:00:00.000Z",
             "attempt": 1,
             "sdk": {"name": "turmeric-js", "version": "0.1.0"},
@@ -692,10 +982,14 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_over_the_nats_max_payload_is_413_and_exactly_at_it_is_accepted() {
-        assert_eq!(check_publishable(1_048_576, 1_048_576), Ok(()));
+    fn a_payload_plus_its_message_id_header_over_the_nats_max_payload_is_413() {
+        let msg_id = format!("dev:{BATCH_ID}:events:v2");
+        let overhead = msg_id_overhead(&msg_id);
+        assert_eq!(overhead, msg_id.len() + 27);
+        let fits = 1_048_576 - overhead;
+        assert_eq!(check_publishable(fits, &msg_id, 1_048_576), Ok(()));
         assert_eq!(
-            check_publishable(1_048_577, 1_048_576),
+            check_publishable(fits + 1, &msg_id, 1_048_576),
             Err(Rejection::PayloadTooLarge)
         );
         assert_eq!(Rejection::PayloadTooLarge.status(), 413);
@@ -703,18 +997,23 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_id_that_is_not_a_header_token_is_400_before_publish() {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "batch_id": "b1\r\nNats-Msg-Id: other",
-            "sent_at": "2026-10-20T12:00:00.000Z",
-            "attempt": 1,
-            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
-            "events": [],
-        }))
-        .unwrap();
-        let err = run(ORIGIN, &token(ORIGIN, "dev"), &body, false, &limits());
-        assert_eq!(err, Err(Rejection::Malformed));
+    fn a_non_uuid_batch_id_is_400() {
+        // A server-side integration that numbers its batches "1", "2", … and a
+        // header injection attempt are both refused before publish or quota.
+        for bad_id in ["1", "b1\r\nNats-Msg-Id: other"] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "batch_id": bad_id,
+                "sent_at": "2026-10-20T12:00:00.000Z",
+                "attempt": 1,
+                "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+                "events": [],
+            }))
+            .unwrap();
+            let err = run(ORIGIN, &token(ORIGIN, "dev"), &body, false, &limits());
+            assert_eq!(err, Err(Rejection::Malformed), "{bad_id}");
+        }
         assert_eq!(Rejection::Malformed.status(), 400);
+        assert_eq!(Rejection::Malformed.error_key(), "malformed_batch");
     }
 
     #[test]
@@ -793,7 +1092,7 @@ mod tests {
     #[test]
     fn each_non_empty_channel_is_published_with_its_own_message_id() {
         let mut body = serde_json::json!({
-            "batch_id": "batch-1",
+            "batch_id": BATCH_ID,
             "sent_at": "2026-10-20T12:00:00.000Z",
             "attempt": 1,
             "sdk": {"name": "turmeric-js", "version": "0.1.0"},
@@ -812,7 +1111,7 @@ mod tests {
         let bytes = serde_json::to_vec(&body).unwrap();
         let channels =
             run_channels(ORIGIN, &token(ORIGIN, "dev"), &bytes, false, &limits()).unwrap();
-        let messages = outbound(&channels, 1_048_576).unwrap();
+        let messages = outbound(&channels, 1_048_576, &[]).unwrap();
         let ids: Vec<_> = messages
             .iter()
             .map(|message| message.msg_id.as_str())
@@ -820,12 +1119,63 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "batch-1:events",
-                "batch-1:network",
-                "batch-1:errors",
-                "batch-1:vitals"
+                format!("dev:{BATCH_ID}:events:v2"),
+                format!("dev:{BATCH_ID}:network:v2"),
+                format!("dev:{BATCH_ID}:errors:v2"),
+                format!("dev:{BATCH_ID}:vitals:v2")
             ]
         );
+    }
+
+    /// The stream is shared across projects: the same batch id posted by two
+    /// projects must produce two message ids, or JetStream's duplicate window
+    /// silently drops the second project's channel.
+    #[test]
+    fn outbound_msg_id_includes_project() {
+        let body = serde_json::json!({
+            "batch_id": BATCH_ID,
+            "sent_at": "2026-10-20T12:00:00.000Z",
+            "attempt": 1,
+            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+            "events": [{
+                "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+                "event": "pageview",
+                "ts": "2026-10-20T12:00:00.000Z",
+                "distinct_id": "anon",
+                "session_id": "s1",
+                "properties": {}
+            }],
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let mut ids = Vec::new();
+        for project in ["dev", "beta"] {
+            let channels = accept(
+                &limits(),
+                &ProjectIdentity {
+                    project_id: project.into(),
+                    allowed_origins: vec![ORIGIN.into(), "http://localhost:4173".into()],
+                },
+                &keys,
+                Request {
+                    token: &token(ORIGIN, project),
+                    origin: ORIGIN,
+                    body: &bytes,
+                    gzipped: false,
+                    facts: RequestFacts::default(),
+                    received_at: received(),
+                },
+            )
+            .unwrap();
+            ids.push(
+                outbound(&channels, 1_048_576, &[])
+                    .unwrap()
+                    .into_iter()
+                    .map(|message| message.msg_id)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(ids[0], [format!("dev:{BATCH_ID}:events:v2")]);
+        assert_eq!(ids[1], [format!("beta:{BATCH_ID}:events:v2")]);
     }
 
     #[test]
@@ -838,7 +1188,7 @@ mod tests {
             &limits(),
         )
         .unwrap();
-        assert!(outbound(&channels, 1_048_576).unwrap().is_empty());
+        assert!(outbound(&channels, 1_048_576, &[]).unwrap().is_empty());
     }
 
     #[test]
@@ -851,8 +1201,34 @@ mod tests {
             &limits(),
         )
         .unwrap();
-        let err = outbound(&channels, 8);
+        let err = outbound(&channels, 8, &[]);
         assert_eq!(err, Err(Rejection::PayloadTooLarge));
+    }
+
+    /// A channel that no longer fits under the longer scoped header is still
+    /// admitted when it fits under a pre-scoping id: the probe decides whether
+    /// it already landed before the scoped header can refuse the retry.
+    #[test]
+    fn a_scoped_channel_over_the_cap_is_allowed_when_a_legacy_id_fits() {
+        let mut body: serde_json::Value = serde_json::from_slice(&batch_json(1)).unwrap();
+        body["events"][0]["properties"]["blob"] = serde_json::Value::String("x".repeat(400));
+        let body = serde_json::to_vec(&body).unwrap();
+        let channels =
+            run_channels(ORIGIN, &token(ORIGIN, "dev"), &body, false, &limits()).unwrap();
+        let payload = serde_json::to_vec(&channels.events).unwrap().len();
+        let scoped = format!("dev:{BATCH_ID}:events:v2");
+        let legacy = format!("{BATCH_ID}:events");
+        let max = payload + 27 + scoped.len() - 1;
+        assert!(payload + 27 + legacy.len() <= max);
+        assert_eq!(
+            outbound(&channels, max, &[]),
+            Err(Rejection::PayloadTooLarge),
+            "without a legacy spelling the longer scoped header refuses it"
+        );
+        assert!(
+            outbound(&channels, max, &[BATCH_ID.to_string()]).is_ok(),
+            "the legacy id fits, so the probe gets its chance"
+        );
     }
 
     #[test]
@@ -860,7 +1236,7 @@ mod tests {
         let mut few = limits();
         few.max_events_per_batch = 1;
         let body = serde_json::json!({
-            "batch_id": "batch-1",
+            "batch_id": BATCH_ID,
             "sent_at": "2026-10-20T12:00:00.000Z",
             "attempt": 1,
             "sdk": {"name": "turmeric-js", "version": "0.1.0"},
@@ -882,7 +1258,7 @@ mod tests {
         let mut record = record("network");
         record["session_id"] = serde_json::json!("other");
         let body = serde_json::json!({
-            "batch_id": "batch-1",
+            "batch_id": BATCH_ID,
             "sent_at": "2026-10-20T12:00:00.000Z",
             "attempt": 1,
             "sdk": {"name": "turmeric-js", "version": "0.1.0"},

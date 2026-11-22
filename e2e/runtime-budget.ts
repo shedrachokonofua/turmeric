@@ -13,7 +13,7 @@ interface StreamInfo {
   raw: Record<string, unknown>;
   config: { num_replicas: number };
   cluster: { leader: string; replicas: { current: boolean; offline: boolean }[] };
-  state: { messages: number };
+  state: { messages: number; subjects: Record<string, number> };
 }
 interface StoredMessage { message: { data: string; hdrs: string; seq: number } }
 interface ExportEvidence { metrics: number; traces: number; cacheHit: number; cacheMiss: number }
@@ -227,8 +227,12 @@ async function jsRequest(port: number, subject: string, body: object = {}) {
         const end = data.indexOf("\r\n"); if (end < 0) return;
         const line = data.subarray(0, end).toString();
         if (line.startsWith("MSG ")) {
-          const size = Number(line.split(" ").at(-1)); if (data.length < end + 2 + size + 2) return;
-          const result = object(JSON.parse(data.subarray(end + 2, end + 2 + size).toString()));
+          // A filtered stream info is larger than one socket chunk. Wait for
+          // the declared payload instead of parsing the first fragment.
+          const size = Number(line.split(" ").at(-1));
+          const payloadStart = end + 2;
+          if (data.length < payloadStart + size) return;
+          const result = object(JSON.parse(data.subarray(payloadStart, payloadStart + size).toString()));
           clearTimeout(timer); socket.end(); if (result.error) reject(new Error(JSON.stringify(result))); else done(result); return;
         }
         if (line === "PING") socket.write("PONG\r\n");
@@ -238,11 +242,24 @@ async function jsRequest(port: number, subject: string, body: object = {}) {
     return promise;
 }
 async function info(port = 4322): Promise<StreamInfo> {
-  const value = await jsRequest(port, "$JS.API.STREAM.INFO.TURMERIC_INGEST");
+  // Subject counts are omitted unless the request names a filter. `>` is
+  // every subject; the reply is larger than one socket read, which jsRequest
+  // waits out. The server also omits `subjects` when no subject matches the
+  // filter, and an empty stream has none (topology runs before the first
+  // publish), so a missing map is zero subjects there. A non-empty stream
+  // reporting none means the filter was dropped from the request.
+  const value = await jsRequest(port, "$JS.API.STREAM.INFO.TURMERIC_INGEST", { subjects_filter: ">" });
   const config = object(value.config), cluster = object(value.cluster), state = object(value.state);
   if (typeof config.num_replicas !== "number" || typeof cluster.leader !== "string" || !Array.isArray(cluster.replicas) || typeof state.messages !== "number") throw new Error("invalid stream info");
+  if (state.subjects === undefined && state.messages > 0) throw new Error("stream info omitted subject counts");
+  const subjects = object(state.subjects ?? {});
+  const subjectCounts: Record<string, number> = {};
+  for (const [subject, count] of Object.entries(subjects)) {
+    if (typeof count !== "number") throw new Error("invalid stream subject count");
+    subjectCounts[subject] = count;
+  }
   const replicas = cluster.replicas.map(value => { const r = object(value); return { current: r.current === true, offline: r.offline === true }; });
-  return { raw: value, config: { num_replicas: config.num_replicas }, cluster: { leader: cluster.leader, replicas }, state: { messages: state.messages } };
+  return { raw: value, config: { num_replicas: config.num_replicas }, cluster: { leader: cluster.leader, replicas }, state: { messages: state.messages, subjects: subjectCounts } };
 }
 async function stored(port: number, query: object): Promise<StoredMessage> {
   const value = await jsRequest(port, "$JS.API.STREAM.MSG.GET.TURMERIC_INGEST", query);
@@ -443,14 +460,20 @@ try {
       eventsPerSecond: latencies.length * budgets.runtime.eventsPerBatch / seconds, eventsPerCpuSecond: latencies.length * budgets.runtime.eventsPerBatch / cpuSeconds,
       p99Ms: latencies[Math.ceil(latencies.length * 0.99) - 1]!, latenciesMs: latencies };
     const after = await topology(); mode.after = after;
-    assert(after.state.messages - before.state.messages === budgets.runtime.batches * 2, "two retained channels per acknowledged batch");
+    // The legacy message-id probe stores a marker per channel while it runs.
+    // Count only this project's channel subjects so the assertion still proves
+    // two retained channels per acknowledged batch.
+    const channelMessages = (i: StreamInfo) =>
+      (i.state.subjects[`turmeric.ingest.${project}.events`] ?? 0) +
+      (i.state.subjects[`turmeric.ingest.${project}.errors`] ?? 0);
+    assert(channelMessages(after) - channelMessages(before) === budgets.runtime.batches * 2, "two retained channels per acknowledged batch");
     mode.channelProof = [];
     for (const channel of ["events", "errors"]) {
       const msg = await stored(4322, { last_by_subj: `turmeric.ingest.${project}.${channel}` });
       const payload = object(JSON.parse(Buffer.from(msg.message.data, "base64").toString()));
       if (typeof payload.batch_id !== "string") throw new Error("missing channel batch id");
       const headers = Buffer.from(msg.message.hdrs, "base64").toString();
-      assert(ids.includes(payload.batch_id) && headers.includes(`${payload.batch_id}:${channel}`), "channel dedupe id");
+      assert(ids.includes(payload.batch_id) && headers.includes(`${project}:${payload.batch_id}:${channel}:v2`), "channel dedupe id");
       mode.channelProof.push({ channel, sequence: msg.message.seq, batchId: payload.batch_id, headers });
     }
     await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}'`), value => Number(value) === ids.length, budgets.drainTimeoutMs);

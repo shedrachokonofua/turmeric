@@ -134,6 +134,9 @@ function document(doc,    kind,name,role,config,spec,security) {
         role = name; sub(/^test-turmeric-/, "", role)
         check(role ~ /^(ingest|worker|api|migrate)$/, "known role")
         workload(doc, role)
+        if (kind == "Deployment" && role == "ingest") {
+            expect(block(block(doc, "spec"), "strategy"), "type", "Recreate")
+        }
     }
     if (kind == "ConfigMap" && name ~ /^test-turmeric-(config|migrate-config)$/) {
         config = block(block(doc, "data"), "turmeric.toml")
@@ -227,6 +230,33 @@ for override in control.existingSecret= objectStorage.endpoint= objectStorage.bu
         failures=$((failures + 1))
     fi
 done
+# The downgrade fence renders as a config value and rolls the ingest Recreate
+# Deployment: its checksum/config annotation must change with it.
+if ! printf '%s\n' "$rendered" | grep -q '^ *legacy_probe = true$'; then
+    printf '%s\n' 'FAIL: the default render must keep the pre-scoping probe on' >&2
+    failures=$((failures + 1))
+fi
+if ! fenced=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set config.ingest.legacyProbe=false); then
+    printf '%s\n' 'FAIL: the downgrade fence must render' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$fenced" | grep -q '^ *legacy_probe = false$'; then
+    printf '%s\n' 'FAIL: legacyProbe=false must render legacy_probe = false' >&2
+    failures=$((failures + 1))
+elif [ "$(printf '%s\n' "$rendered" | grep -m1 'checksum/config:')" = "$(printf '%s\n' "$fenced" | grep -m1 'checksum/config:')" ]; then
+    printf '%s\n' 'FAIL: the fence must change the ingest checksum/config annotation' >&2
+    failures=$((failures + 1))
+fi
+# The Recreate rollout is the fence for the upgrade that introduces scoped
+# message ids. A deployment past the migration window may roll later upgrades,
+# so the value renders a rolling strategy without changing the default.
+if ! rolling=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set config.ingest.rolloutStrategy=RollingUpdate); then
+    printf '%s\n' 'FAIL: a rolling ingest strategy must render' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$rolling" | grep -q '^ *type: RollingUpdate$'; then
+    printf '%s\n' 'FAIL: rolloutStrategy=RollingUpdate must render a rolling ingest strategy' >&2
+    failures=$((failures + 1))
+fi
+
 for override in turmeric.nats.existingSecret= turmeric.nats.keys.ingest= turmeric.nats.keys.worker= turmeric.nats.keys.api=; do
     if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set "$override" >/dev/null 2>&1; then
         printf '%s\n' "FAIL: rendering with $override must fail" >&2

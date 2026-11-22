@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Batch {
     /// SDK-generated UUID, reused on every retry of the same batch.
+    #[schemars(schema_with = "uuid_schema")]
     pub batch_id: String,
     /// RFC 3339 UTC with milliseconds, from the client clock at send time.
     pub sent_at: String,
@@ -28,6 +29,13 @@ pub struct Batch {
     /// Absent on an old SDK batch, which is the same as an empty channel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vitals: Vec<VitalRecord>,
+}
+
+fn uuid_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "format": "uuid"
+    })
 }
 
 /// One captured request. Resource timing carries no headers or bodies; a
