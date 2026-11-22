@@ -51,18 +51,25 @@
 //!   reader) and contains no hidden key at all: raw JSON, `JSONExtract*`, and
 //!   key enumeration cannot recover the value or the key name.
 //! - **Everything else is denied by privilege.** The surface database contains
-//!   the `events` view plus ungranted support objects (`person_pass_source`,
-//!   `person_pass` and `person_pass_secret` when needed). The reader is
-//!   granted column-level `SELECT` on the canonical fourteen-column
-//!   event projection, full `SELECT` on the five definition mirrors it needs to
-//!   resolve definitions under the same project policies, `SELECT` on the
-//!   surface view, and `dictGet` on the project identity dictionary plus the
-//!   surface person dictionary. The unrestricted shared role is never granted.
-//!   `sessions`, the channel tables, `usage_daily`, `person_distinct_id`, the
-//!   global/other-project dictionaries, every `system.*` table, settings
-//!   manipulation and `remote`/`url`/`file`/`s3`/`postgres`-class sources are
-//!   unreachable. A precomputed aggregate over excluded rows is therefore
-//!   never exposed; allowed session analyses recompute from the surface events.
+//!   the `events` and `replay_index` views plus ungranted support objects
+//!   (`person_pass_source`, `person_pass` and `person_pass_secret` when
+//!   needed; `replay_admitted_mv`, `replay_excluded_mv` and
+//!   `eligible_sessions` always). The reader is granted column-level `SELECT`
+//!   on the canonical fourteen-column event projection, full `SELECT` on the
+//!   five definition mirrors it needs to resolve definitions under the same
+//!   project policies, `SELECT` on both surface views, and `dictGet` on the
+//!   project identity dictionary plus the surface person dictionary. The raw
+//!   shared replay index and the private admission state are never granted.
+//!   The unrestricted shared role is never granted. `sessions`, the channel
+//!   tables other than `replay_index`, `usage_daily`, `person_distinct_id`,
+//!   the global and other-project dictionaries, every `system.*` table,
+//!   settings manipulation and `remote`/`url`/`file`/`s3`/`postgres`-class
+//!   sources are unreachable. A precomputed aggregate over excluded rows is
+//!   therefore never exposed; allowed session analyses recompute from the
+//!   surface events. The definer replay projection joins a per-surface
+//!   eligibility state whose markers are written synchronously by
+//!   materialized views, so one visible event cannot authorize a mixed
+//!   session's index, gap counts or assets.
 //! - **Limits are held.** The reader binds the shared `turmeric_ro` profile
 //!   (readonly, execution/memory/row caps). Restricted users share one quota
 //!   per project with that project's reader, and the project reader leaves the
@@ -108,9 +115,16 @@
 //!   row's membership may lag identity merges or profile changes, and a miss
 //!   fails closed (the row is excluded), matching the eventual consistency of
 //!   the identity dictionaries.
-//! - `sessions`, `usage_daily` and the channel tables are deliberately denied
-//!   rather than masked: their aggregate states cannot be re-filtered by an
-//!   outer event predicate. Allowed analyses recompute from the surface events.
+//! - `sessions`, `usage_daily` and the channel tables other than
+//!   `replay_index` are deliberately denied rather than masked: their aggregate
+//!   states cannot be re-filtered by an outer event predicate. Allowed analyses
+//!   recompute from the surface events. `replay_index` is the exception because
+//!   its rows are session metadata, not an aggregate: a definer projection
+//!   join admits a session only when at least one of its events is inside the
+//!   data view and none was ever excluded. The admission markers are appended
+//!   synchronously by the writer and survive event TTL, so a session that
+//!   becomes mixed is denied at the next query. A session with no admitted
+//!   rows is invisible, and a mixed session is invisible too.
 
 use std::collections::BTreeSet;
 
@@ -132,14 +146,16 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 7;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
 /// Hard ceilings on provisioned restricted surfaces and shared-table sanitizer
 /// columns. Together with the rolling materialization ledger they bound
 /// cross-tenant column growth, full-table rewrites and their frequency; a
-/// refused provision fails closed.
+/// refused provision fails closed. The surface ceiling counts distinct
+/// restriction sets, not physical surfaces left behind by one retiring
+/// enforcement revision.
 const MAX_RESTRICTED_SURFACES: u64 = 64;
 const MAX_RESTRICTED_SURFACES_PER_PROJECT: u64 = 8;
 const MAX_SANITIZER_COLUMNS: u64 = 64;
@@ -156,6 +172,19 @@ const MIRRORS: [&str; 5] = [
     "endpoint_patterns",
 ];
 
+/// Per-surface materialized views that remember every admitted and every
+/// excluded event for the life of the surface. They feed the private
+/// `replay_session_state` table synchronously as the writer inserts events, so
+/// a session that becomes mixed is denied at the next query rather than after
+/// a dictionary lifetime.
+const REPLAY_ADMITTED_VIEW: &str = "replay_admitted_mv";
+const REPLAY_EXCLUDED_VIEW: &str = "replay_excluded_mv";
+/// The ungranted view the definer replay projection joins.
+const ELIGIBLE_SESSIONS_VIEW: &str = "eligible_sessions";
+/// The private shared admission state. It lives outside `turmeric` so neither
+/// the reader nor shared-role enumeration can reach it.
+const REPLAY_SESSION_STATE: &str = "replay_session_state";
+
 /// How long a `person_pass` dictionary may serve a loaded value, in seconds.
 const PERSON_PASS_LIFETIME_MIN: u64 = 60;
 const PERSON_PASS_LIFETIME_MAX: u64 = 120;
@@ -169,6 +198,16 @@ pub struct RestrictedSources {
     pub events: String,
     /// The identity dictionary to resolve distinct ids through.
     pub identity: String,
+    /// The replay metadata projection: `<surface>.replay_index`.
+    ///
+    /// A project reader reads `turmeric.replay_index`. A restricted reader
+    /// reads the surface view, whose base-table row policy admits only
+    /// sessions whose complete event set is inside the mandatory data view.
+    /// `#[serde(default)]` lets a version-2 document written before this
+    /// source existed parse; such an entry never matches a fresh descriptor
+    /// because the expected source is nonempty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub replay: String,
 }
 
 /// The closed, nonsecret capability descriptor for one normalized restricted
@@ -431,6 +470,7 @@ impl Normalized {
         RestrictedSources {
             events: format!("{surface}.events"),
             identity: identity_dictionary_name(ch_project_id),
+            replay: format!("{surface}.replay_index"),
         }
     }
 }
@@ -651,6 +691,77 @@ fn person_pass_source(
         secret = literal(secret),
         project = literal(ch_project_id)
     ))
+}
+
+/// `SELECT` for one per-surface admission marker. `admitted` selects the
+/// surface event predicate, its complement selects the excluded marker. The
+/// materialized view runs with the provisioner's privileges and writes to the
+/// private state table, so the writer keeps only its existing event insert.
+fn replay_state_view_source(
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+    person_secret: Option<&str>,
+    admitted: bool,
+) -> Result<String> {
+    let policy = events_policy_using(ch_project_id, surface, normalized, person_secret)?;
+    let filter = if admitted {
+        format!("({policy})")
+    } else {
+        format!("NOT ({policy})")
+    };
+    let (yes, no) = if admitted {
+        ("toUInt8(1)", "toUInt8(0)")
+    } else {
+        ("toUInt8(0)", "toUInt8(1)")
+    };
+    Ok(format!(
+        "SELECT {surface} AS surface, project_id, session_id, \
+         maxState({yes}) AS admitted, maxState({no}) AS excluded \
+         FROM {DATABASE}.events \
+         WHERE project_id = {project} AND {filter} \
+         GROUP BY project_id, session_id",
+        surface = literal(surface),
+        project = literal(ch_project_id)
+    ))
+}
+
+/// The ungranted view the replay projection joins: the sessions with at least
+/// one admitted event and no excluded event ever recorded for this surface.
+/// The state rows are markers written by the materialized views, so an
+/// excluded event keeps the session mixed after the event itself expires.
+fn eligible_sessions_query(surface: &str, ch_project_id: &str) -> String {
+    format!(
+        "SELECT session_id FROM {INTERNAL_DATABASE}.{REPLAY_SESSION_STATE} \
+         WHERE surface = {surface} AND project_id = {project} \
+         GROUP BY session_id \
+         HAVING maxMerge(admitted) > 0 AND maxMerge(excluded) = 0",
+        surface = literal(surface),
+        project = literal(ch_project_id)
+    )
+}
+
+/// The definer projection of one session's replay metadata. It joins the raw
+/// index with the live eligibility view, returns only the trailing chunk
+/// segment instead of the session-bearing object key, and masks `session_id`
+/// when the policy hides the event column. The reader receives SELECT on this
+/// view only; the base table and the eligibility view stay ungranted.
+fn replay_view_query(surface: &str, ch_project_id: &str, normalized: &Normalized) -> String {
+    let session = if normalized.hidden(ColumnSelector::EventsSessionId) {
+        "CAST(NULL, 'Nullable(String)') AS session_id"
+    } else {
+        "r.session_id AS session_id"
+    };
+    format!(
+        "SELECT r.project_id AS project_id, {session}, r.seq AS seq, \
+         arrayElement(splitByChar('/', r.object_key), -1) AS chunk, \
+         r.asset_refs AS asset_refs \
+         FROM {DATABASE}.replay_index AS r \
+         INNER JOIN {surface}.{ELIGIBLE_SESSIONS_VIEW} AS e \
+         ON e.session_id = r.session_id \
+         WHERE r.project_id = {project}",
+        project = literal(ch_project_id)
+    )
 }
 
 /// The surface view's `SELECT` list: the canonical fourteen-column projection
@@ -916,6 +1027,14 @@ async fn ensure_internal_registry(admin: &Client) -> Result<()> {
              ENGINE = MergeTree ORDER BY (project_id, at) \
              TTL at + INTERVAL 1 DAY DELETE"
         ),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {INTERNAL_DATABASE}.{REPLAY_SESSION_STATE} \
+             (surface String, project_id String, session_id String, \
+              admitted AggregateFunction(max, UInt8), \
+              excluded AggregateFunction(max, UInt8)) \
+             ENGINE = AggregatingMergeTree \
+             ORDER BY (surface, project_id, session_id)"
+        ),
     ] {
         admin.query(&statement).execute().await?;
     }
@@ -1156,8 +1275,10 @@ async fn ensure_sanitizers(
     Ok(())
 }
 
-/// Creates or re-asserts the surface database and its event view. `CREATE OR
-/// REPLACE` deliberately rewrites a drifted definition on every provision.
+/// Creates or re-asserts the surface database and its data view. The replay
+/// projection is created by [`ensure_replay_state`] after the admission
+/// markers exist. `CREATE OR REPLACE` deliberately rewrites a drifted
+/// definition on every provision.
 async fn ensure_view(
     admin: &Client,
     ch_project_id: &str,
@@ -1175,6 +1296,84 @@ async fn ensure_view(
              FROM {DATABASE}.events WHERE project_id = {}",
             ident(surface),
             literal(ch_project_id)
+        ))
+        .execute()
+        .await?;
+    Ok(())
+}
+
+/// Creates or re-asserts the per-surface replay admission machinery: the two
+/// marker materialized views and their private state, the ungranted
+/// eligibility view, and the definer replay projection. The markers are
+/// populated before the projection is created and backfilled from the current
+/// events, so a fully permitted session's index is immediately visible while a
+/// mixed session stays denied.
+async fn ensure_replay_state(
+    admin: &Client,
+    project: &Project,
+    surface: &str,
+    normalized: &Normalized,
+    person_secret: Option<&str>,
+) -> Result<()> {
+    ensure_internal_registry(admin).await?;
+    let admitted = replay_state_view_source(
+        &project.ch_project_id,
+        surface,
+        normalized,
+        person_secret,
+        true,
+    )?;
+    let excluded = replay_state_view_source(
+        &project.ch_project_id,
+        surface,
+        normalized,
+        person_secret,
+        false,
+    )?;
+    for (name, query) in [
+        (REPLAY_ADMITTED_VIEW, &admitted),
+        (REPLAY_EXCLUDED_VIEW, &excluded),
+    ] {
+        admin
+            .query(&format!(
+                "CREATE MATERIALIZED VIEW IF NOT EXISTS {}.{} TO {INTERNAL_DATABASE}.{} AS {query}",
+                ident(surface),
+                ident(name),
+                REPLAY_SESSION_STATE
+            ))
+            .execute()
+            .await?;
+        admin
+            .query(&format!(
+                "ALTER TABLE {}.{} MODIFY QUERY {query}",
+                ident(surface),
+                ident(name)
+            ))
+            .execute()
+            .await?;
+    }
+    for query in [&admitted, &excluded] {
+        admin
+            .query(&format!(
+                "INSERT INTO {INTERNAL_DATABASE}.{REPLAY_SESSION_STATE} {query}"
+            ))
+            .execute()
+            .await?;
+    }
+    admin
+        .query(&format!(
+            "CREATE OR REPLACE VIEW {}.{} AS {}",
+            ident(surface),
+            ident(ELIGIBLE_SESSIONS_VIEW),
+            eligible_sessions_query(surface, &project.ch_project_id)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "CREATE OR REPLACE VIEW {}.replay_index SQL SECURITY DEFINER AS {}",
+            ident(surface),
+            replay_view_query(surface, &project.ch_project_id, normalized)
         ))
         .execute()
         .await?;
@@ -1274,7 +1473,10 @@ async fn ensure_person_pass(
 }
 
 /// Creates or re-asserts every row policy of the surface: the event policy
-/// carries the whole restriction, the mirror policies only the project guard.
+/// carries the whole restriction and the mirror policies only the project
+/// guard. The replay projection has no row policy: it is a definer view whose
+/// eligibility comes from the synchronous admission markers, not from a
+/// staleable per-session lookup.
 async fn ensure_policies(
     admin: &Client,
     ch_project_id: &str,
@@ -1375,6 +1577,8 @@ async fn apply_grants(
     let mut statements = vec![format!(
         "GRANT SELECT({columns}) ON {DATABASE}.events TO {user}"
     )];
+    // The raw replay index stays ungranted. The reader sees only the definer
+    // projection, whose eligibility is evaluated inside the view.
     for mirror in MIRRORS {
         statements.push(format!(
             "GRANT SELECT ON {DATABASE}.{} TO {user}",
@@ -1383,6 +1587,10 @@ async fn apply_grants(
     }
     statements.push(format!(
         "GRANT SELECT ON {}.events TO {user}",
+        ident(surface)
+    ));
+    statements.push(format!(
+        "GRANT SELECT ON {}.replay_index TO {user}",
         ident(surface)
     ));
     statements.push(format!(
@@ -1842,6 +2050,14 @@ async fn ensure_restricted_impl(
         ensure_view(admin, &project.ch_project_id, &surface, &normalized).await?;
         let person_secret =
             ensure_person_pass(admin, &project.ch_project_id, &surface, &normalized).await?;
+        ensure_replay_state(
+            admin,
+            project,
+            &surface,
+            &normalized,
+            person_secret.as_deref(),
+        )
+        .await?;
         match (created, bootstrap.as_deref()) {
             (true, Some(bootstrap)) => admin
                 .query(&format!(
@@ -1924,8 +2140,10 @@ async fn ensure_restricted_impl(
 type GrantKey = (String, Option<String>, Option<String>, Option<String>);
 
 /// The exactly closed explicit-grant set of a surface reader: column-level
-/// event reads, the five definition mirrors, the surface view, and only the
-/// two dictionary `dictGet` privileges its row policy and surface need.
+/// event reads, the five definition mirrors, the two surface views, and only
+/// the dictionary `dictGet` privileges its policies and views need. The raw
+/// replay index is not granted; the reader's only replay privilege is SELECT
+/// on the definer projection.
 fn expected_grants(
     ch_project_id: &str,
     surface: &str,
@@ -1952,6 +2170,12 @@ fn expected_grants(
         "SELECT".to_owned(),
         Some(surface.to_owned()),
         Some("events".to_owned()),
+        None,
+    ));
+    grants.insert((
+        "SELECT".to_owned(),
+        Some(surface.to_owned()),
+        Some("replay_index".to_owned()),
         None,
     ));
     grants.insert((
@@ -2008,6 +2232,7 @@ pub async fn restricted_descriptor(
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct ViewState {
         as_select: String,
+        create_table_query: String,
     }
     let expected_view = formatted_query(
         admin,
@@ -2020,7 +2245,7 @@ pub async fn restricted_descriptor(
     .await?;
     let view: Option<ViewState> = admin
         .query(
-            "SELECT as_select FROM system.tables \
+            "SELECT as_select, create_table_query FROM system.tables \
              WHERE database = ? AND name = 'events' AND engine = 'View'",
         )
         .bind(&surface)
@@ -2029,6 +2254,96 @@ pub async fn restricted_descriptor(
     match view {
         Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_view) => {}
         _ => not_ready!("view"),
+    }
+    let expected_replay_view = formatted_query(
+        admin,
+        &replay_view_query(&surface, &project.ch_project_id, &normalized),
+    )
+    .await?;
+    let replay_view: Option<ViewState> = admin
+        .query(
+            "SELECT as_select, create_table_query FROM system.tables \
+             WHERE database = ? AND name = 'replay_index' AND engine = 'View'",
+        )
+        .bind(&surface)
+        .fetch_optional()
+        .await?;
+    match replay_view {
+        Some(view)
+            if sql_tokens(&view.as_select) == sql_tokens(&expected_replay_view)
+                && view.create_table_query.contains("SQL SECURITY DEFINER") => {}
+        _ => not_ready!("replay view"),
+    }
+    let expected_eligible = formatted_query(
+        admin,
+        &eligible_sessions_query(&surface, &project.ch_project_id),
+    )
+    .await?;
+    let eligible: Option<ViewState> = admin
+        .query(
+            "SELECT as_select, create_table_query FROM system.tables \
+             WHERE database = ? AND name = ? AND engine = 'View'",
+        )
+        .bind(&surface)
+        .bind(ELIGIBLE_SESSIONS_VIEW)
+        .fetch_optional()
+        .await?;
+    match eligible {
+        Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_eligible) => {}
+        _ => not_ready!("eligible view"),
+    }
+    if count(
+        admin,
+        "SELECT count() AS rows FROM system.tables \
+         WHERE database = ? AND name = ? AND engine = 'AggregatingMergeTree'",
+        &[INTERNAL_DATABASE, REPLAY_SESSION_STATE],
+    )
+    .await?
+        == 0
+    {
+        not_ready!("replay state");
+    }
+    let marker_secret = if normalized.person_predicates().is_empty() {
+        None
+    } else {
+        let state: Option<SecretState> = admin
+            .query(&format!(
+                "SELECT secret FROM {}.{} LIMIT 1",
+                ident(&surface),
+                ident(PERSON_PASS_SECRET_ROWS)
+            ))
+            .fetch_optional()
+            .await?;
+        match state {
+            Some(state) => Some(state.secret),
+            None => not_ready!("person secret"),
+        }
+    };
+    for (name, admitted) in [(REPLAY_ADMITTED_VIEW, true), (REPLAY_EXCLUDED_VIEW, false)] {
+        let expected = formatted_query(
+            admin,
+            &replay_state_view_source(
+                &project.ch_project_id,
+                &surface,
+                &normalized,
+                marker_secret.as_deref(),
+                admitted,
+            )?,
+        )
+        .await?;
+        let marker: Option<ViewState> = admin
+            .query(
+                "SELECT as_select, create_table_query FROM system.tables \
+                 WHERE database = ? AND name = ? AND engine = 'MaterializedView'",
+            )
+            .bind(&surface)
+            .bind(name)
+            .fetch_optional()
+            .await?;
+        match marker {
+            Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected) => {}
+            _ => not_ready!("replay marker"),
+        }
     }
     if !normalized.event_keys().is_empty() || !normalized.person_keys().is_empty() {
         let dictionary: Option<DictionaryState> = admin
@@ -2093,29 +2408,13 @@ pub async fn restricted_descriptor(
             _ => not_ready!("sanitizer"),
         }
     }
-    let person_secret = if normalized.person_predicates().is_empty() {
-        None
-    } else {
-        let state: Option<SecretState> = admin
-            .query(&format!(
-                "SELECT secret FROM {}.{} LIMIT 1",
-                ident(&surface),
-                ident(PERSON_PASS_SECRET_ROWS)
-            ))
-            .fetch_optional()
-            .await?;
-        match state {
-            Some(state) => Some(state.secret),
-            None => not_ready!("person secret"),
-        }
-    };
     let events_filter = formatted_where(
         admin,
         &events_policy_using(
             &project.ch_project_id,
             &surface,
             &normalized,
-            person_secret.as_deref(),
+            marker_secret.as_deref(),
         )?,
     )
     .await?;
@@ -2169,7 +2468,7 @@ pub async fn restricted_descriptor(
             Some(state) if state.status == "LOADED" => {}
             _ => not_ready!("dictionary"),
         }
-        let secret = match person_secret.as_deref() {
+        let secret = match marker_secret.as_deref() {
             Some(secret) => secret,
             None => not_ready!("person secret"),
         };
@@ -2180,7 +2479,7 @@ pub async fn restricted_descriptor(
         .await?;
         let source_view: Option<ViewState> = admin
             .query(
-                "SELECT as_select FROM system.tables \
+                "SELECT as_select, create_table_query FROM system.tables \
                  WHERE database = ? AND name = ? AND engine = 'View'",
             )
             .bind(&surface)
@@ -2257,7 +2556,6 @@ pub async fn restricted_descriptor(
     {
         not_ready!("shared quota");
     }
-
     Ok(Some(RestrictedDescriptor {
         project: project.ch_project_id.clone(),
         project_id: project.id,
@@ -2268,6 +2566,58 @@ pub async fn restricted_descriptor(
         schema_revision: RESTRICTED_SCHEMA_REVISION,
         sources: normalized.sources(&surface, &project.ch_project_id),
     }))
+}
+
+/// Removes the private admission markers of one surface. The marker table is
+/// shared across surfaces, so dropping the surface database alone would leave
+/// rows that a later surface name could never legitimately reuse.
+async fn clear_replay_state(admin: &Client, surface: &str) -> Result<()> {
+    // The marker views reference the surface's person dictionary. Drop them
+    // before the caller removes that dictionary or deletes state rows: a
+    // metadata re-check of a live view would otherwise fail on the missing
+    // dictionary and leave the surface half retired.
+    //
+    // `SYNC` matters: both views read the shared `turmeric.events`, so each is
+    // a dependent view in that table's metadata. An asynchronous drop leaves
+    // the dependency edge behind while the view is already unresolvable, and a
+    // shared-table `ALTER` in that window fails with `UNKNOWN_TABLE` instead of
+    // doing its idempotent work. The views hold no data of their own, so
+    // waiting for the drop costs nothing.
+    let has_database = count(
+        admin,
+        "SELECT count() AS rows FROM system.databases WHERE name = ?",
+        &[surface],
+    )
+    .await?;
+    if has_database != 0 {
+        for view in [REPLAY_ADMITTED_VIEW, REPLAY_EXCLUDED_VIEW] {
+            admin
+                .query(&format!(
+                    "DROP TABLE IF EXISTS {}.{} SYNC",
+                    ident(surface),
+                    ident(view)
+                ))
+                .execute()
+                .await?;
+        }
+    }
+    let has_state = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
+        &[INTERNAL_DATABASE, REPLAY_SESSION_STATE],
+    )
+    .await?;
+    if has_state != 0 {
+        admin
+            .query(&format!(
+                "ALTER TABLE {INTERNAL_DATABASE}.{REPLAY_SESSION_STATE} \
+                 DELETE WHERE surface = {}",
+                literal(surface)
+            ))
+            .execute()
+            .await?;
+    }
+    Ok(())
 }
 
 /// Best-effort rollback for a surface that failed before it was published.
@@ -2288,6 +2638,10 @@ async fn cleanup_partial_surface(admin: &Client, surface: &str) -> Result<()> {
         .query(&format!("DROP USER IF EXISTS {}", ident(surface)))
         .execute()
         .await?;
+    // The marker views are dependent views of the shared events table: remove
+    // them synchronously before any shared-table `ALTER` below, so this
+    // rollback never resolves a view its own database drop made unreachable.
+    clear_replay_state(admin, surface).await?;
     for person in [false, true] {
         admin
             .query(&format!(
@@ -2385,6 +2739,7 @@ async fn deprovision_surface(admin: &Client, project: &Project, surface: &str) -
             .execute()
             .await?;
     }
+    clear_replay_state(admin, surface).await?;
     admin
         .query(&format!(
             "DROP DICTIONARY IF EXISTS {}.person_pass",

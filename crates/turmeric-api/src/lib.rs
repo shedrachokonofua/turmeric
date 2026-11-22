@@ -452,6 +452,17 @@ impl Problem {
         )
     }
 
+    /// The operation's output structure cannot be produced under the current
+    /// data-view restriction. The route fails closed instead of emitting a
+    /// masked or structurally ambiguous result.
+    pub fn restricted_operation() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "the operation cannot be performed under the current data-view restriction",
+        )
+    }
+
     pub fn unavailable() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,

@@ -285,8 +285,12 @@ build:ci:
     - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" || { tail -50 /tmp/clickhouse.log; exit 1; }
     - mkdir -p /tmp/minio && (MINIO_ROOT_USER=minio MINIO_ROOT_PASSWORD=minio-secret $service_pin minio server /tmp/minio --address 127.0.0.1:9002 --console-address 127.0.0.1:9001 >/tmp/minio.log 2>&1 &)
-    - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" && break || sleep 1; done
-    - curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" || { tail -50 /tmp/minio.log; exit 1; }
+    # MinIO answers /minio/health/live before it finishes initializing, and mc
+    # is refused until then ("Server not initialized yet", pipeline 12252). Wait
+    # for the readiness probe, then retry the alias until mc accepts it.
+    - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/ready" && break || sleep 1; done
+    - curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/ready" || { tail -50 /tmp/minio.log; exit 1; }
+    - for i in $(seq 1 30); do mc alias set ci "http://127.0.0.1:9002" minio minio-secret >/dev/null 2>&1 && break || sleep 1; done
     - mc alias set ci "http://127.0.0.1:9002" minio minio-secret >/dev/null
     - mc mb --ignore-existing ci/turmeric-ci
 

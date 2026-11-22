@@ -980,6 +980,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     prior.schema_revision = RESTRICTED_SCHEMA_REVISION - 1;
     prior.user = prior_user.clone();
     prior.sources.events = format!("{prior_user}.events");
+    prior.sources.replay = format!("{prior_user}.replay_index");
     deprovision_restricted_descriptor(&admin, &project_a, &current)
         .await
         .expect("drop member 0's current-layout surface");
@@ -1383,6 +1384,7 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     prior.schema_revision = RESTRICTED_SCHEMA_REVISION - 1;
     prior.user = prior_user.clone();
     prior.sources.events = format!("{prior_user}.events");
+    prior.sources.replay = format!("{prior_user}.replay_index");
     deprovision_restricted_descriptor(&admin, &project, &current)
         .await
         .expect("drop the current-layout surface");
@@ -1549,6 +1551,7 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
     for index in 0..10_000 {
         filler.user = format!("turmeric_r_{ch}f{index:05}");
         filler.sources.events = format!("{}.events", filler.user);
+        filler.sources.replay = format!("{}.replay_index", filler.user);
         filler.sources.identity = format!("person_identity_{ch}");
         document.retire_displaced(&filler).expect("retire filler");
         if document.to_bytes().is_err() {

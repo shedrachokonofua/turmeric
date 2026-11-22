@@ -252,13 +252,40 @@ presigned URL. Restoration happens in the API process.
 `GET /api/v1/projects/{project}/sessions/{session_id}/replay` requires the
 project bearer token. The path project must resolve inside the token's org and
 equal a pinned token's project; a missing role or scope is `403` and a tenant
-or pin mismatch is `404`. The handler lists `turmeric.replay_index` for that
-session ordered by `seq`, decrypts each chunk with
+or pin mismatch is `404`. The handler lists the capability's replay source for
+that session ordered by `seq`, decrypts each chunk with
 `turmeric_objects::replay::load_chunk` and re-inlines every asset that chunk's
-`asset_refs` name. The body is `application/x-ndjson`, one rrweb event per
-line, written one chunk at a time.
+`asset_refs` name. An unassigned subject reads `turmeric.replay_index` through
+the project reader, projecting only the trailing chunk segment. A subject with
+an access-policy assignment reads the definer surface view
+`<surface>.replay_index` through the restricted reader; the raw shared index
+is never granted. The view joins the live per-session admission state: a
+session is eligible only when at least one of its events is inside the
+mandatory data view and no event was ever excluded. The admission markers are
+written synchronously as events are inserted and survive event TTL, so a
+session that becomes mixed is denied at the next query. A session with no
+admitted rows is invisible. One visible event does not authorize a mixed
+session: its index, gap counts and assets stay closed, the same `404` as an
+empty index, without naming the hidden rows. A missing, stale or unready
+restricted surface is `503`, never a fallback to the project reader or the
+writer. The body is `application/x-ndjson`, one rrweb event per line, written
+one chunk at a time.
 
-The unwrapped DEK is dropped at the end of the chunk and is not cached.
+Authorization is re-resolved at the start of the request and again before each
+later page of index rows and before each chunk is decrypted, against the
+effective access current at that boundary: the route re-authenticates the
+request's own bearer token, re-resolves the project and effective access,
+compares the capability's descriptor and rechecks the row through the secured
+view. A policy change that excludes the session, a deleted actor or a revoked
+token stops the stream after the chunks already delivered; it does not rewrite
+them and it does not deliver the next unauthorized chunk. A fresh request uses
+the new authority from its first row, and a stopped stream is a closed boundary
+rather than a disablement: a later restriction that still admits every event of
+the session leaves its replay and referenced assets fully readable. When the
+policy hides the session id the replay projection cannot honour the row view and
+the route fails closed with `403`. The unwrapped DEK is dropped at the end of
+the chunk and is not cached, and no authorization result is cached past the
+boundary that read it.
 
 A missing sequence, from `0` through the highest stored `seq`, is listed in
 `X-Replay-Gaps` as comma-separated inclusive runs (`1`, `0-1,3-4`). The stream
@@ -277,12 +304,21 @@ the client must treat that replay as incomplete.
 
 `GET .../replay/assets/{hash}` returns the object at
 `assets/{project}/{hash}` only when some index row of this session lists that
-key in `asset_refs`, and only while the session key still unwraps. Anything
-else, including a hash the session never referenced, is `404`. The body is
+key in `asset_refs` on the same capability source, and only while the session
+key still unwraps. A mixed or excluded session therefore cannot serve an asset
+whose hash happens to exist, including one also referenced by a permitted
+session: the membership check is this session's authorized index. After the
+object bytes are read the route re-authenticates the request's token and
+re-resolves the project and authority; if they changed during the read the
+bytes are discarded with the same closed `404`. Anything else, including a
+hash the session never referenced, is `404`. The body is
 `application/octet-stream`. This route exists so a caller can fetch one asset
 without replaying the session; the event stream does not redirect to it.
 
-`DELETE .../replay` calls `turmeric_objects::replay::shred_session`: the
+`DELETE .../replay` keeps its existing role and `replay:shred` scope. A data
+view does not change it: a read restriction is not a shred, and shredding
+remains the privileged mutation it already is. It calls
+`turmeric_objects::replay::shred_session`: the
 tombstone is written first, then the wrapped DEK is deleted. A second delete
 is `204`. The route does not delete chunk objects or index rows.
 

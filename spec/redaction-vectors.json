@@ -20,7 +20,9 @@
     {"input": "{\"email\":\"ada%40example.com\"}", "output": "{\"email\":\"[REDACTED:email]\"}"},
     {"input": "no sensitive data here", "output": "no sensitive data here"},
     {"input": "[REDACTED:email]", "output": "[REDACTED:email]"},
-    {"input": "[REDACTED:digits] and [REDACTED:card]", "output": "[REDACTED:digits] and [REDACTED:card]"}
+    {"input": "[REDACTED:digits] and [REDACTED:card]", "output": "[REDACTED:digits] and [REDACTED:card]"},
+    {"input": "card é4539 1488 0343 6467 ok", "output": "card é[REDACTED:card] ok"},
+    {"input": "طلب ١٢٣٤٥٦٧٨٩ تم", "output": "طلب [REDACTED:digits] تم"}
   ],
   "url": [
     {"input": "https://app.example/cb?code=abc&state=xyz&page=2", "output": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]&page=2"},
@@ -67,7 +69,30 @@
     {"input": {"Cookie": "sid=abc", "Set-Cookie": "sid=abc", "Proxy-Authorization": "Basic abc", "X-Api-Key": "k"}, "output": {"Cookie": "[REDACTED:header]", "Proxy-Authorization": "[REDACTED:header]", "Set-Cookie": "[REDACTED:header]", "X-Api-Key": "[REDACTED:header]"}},
     {"input": {"X-Access-Token": "t", "X-Client-Secret": "s", "X-Session-Id": "1"}, "output": {"X-Access-Token": "[REDACTED:header]", "X-Client-Secret": "[REDACTED:header]", "X-Session-Id": "[REDACTED:header]"}},
     {"input": {"x-request-id": "abc", "Accept": "text/html"}, "output": {"Accept": "text/html", "x-request-id": "abc"}},
-    {"input": {"X-Token": "[REDACTED:header]"}, "output": {"X-Token": "[REDACTED:header]"}}
+    {"input": {"X-Token": "[REDACTED:header]"}, "output": {"X-Token": "[REDACTED:header]"}},
+    {"input": {"Location": "https://app.example/cb?code=AUTHCODE&state=xyz"}, "output": {"Location": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}},
+    {"input": {"Location": "https://user:pass@localhost/cb?code=AUTHCODE"}, "output": {"Location": "https://localhost/cb?code=[REDACTED:oauth]"}},
+    {"input": {"Location": "https://user:pass@app.example/cb?code=AUTHCODE"}, "output": {"Location": "https://app.example/cb?code=[REDACTED:oauth]"}},
+    {"input": {"Content-Location": "/cb?code=abc"}, "output": {"Content-Location": "/cb?code=[REDACTED:oauth]"}},
+    {"input": {"X-User-Email": "alice@example.com"}, "output": {"X-User-Email": "[REDACTED:email]"}},
+    {"input": {"X-Request-Id": "123456789"}, "output": {"X-Request-Id": "[REDACTED:digits]"}},
+    {"input": {"Location": "https://app.example?email=user@example.com"}, "output": {"Location": "https://app.example?email=[REDACTED:email]"}},
+    {"input": {"X-Debug": "{\"url\":\"https://api.example.com\",\"password\":\"p@ssw0rd\"}"}, "output": {"X-Debug": "{\"url\":\"https://api.example.com\",\"password\":\"[REDACTED:oauth]\"}"}},
+    {"input": {"X-Client-Context": "{\"origin\":\"https://app.example.com\",\"password\":\"correct@horse-battery-staple\"}"}, "output": {"X-Client-Context": "{\"origin\":\"https://app.example.com\",\"password\":\"[REDACTED:oauth]\"}"}},
+    {"input": {"X-Form": "redirect_uri=https://app.example.com&password=Tr0ub4dor@horse-staple&grant_type=password"}, "output": {"X-Form": "redirect_uri=https://[REDACTED:oauth]&grant_type=password"}},
+    {"input": {"X-Context": "{\"url\":\"https://api.example.com\",\"email\":\"ada@example.com\"}"}, "output": {"X-Context": "{\"url\":\"https://api.example.com\",\"email\":\"[REDACTED:email]\"}"}},
+    {"input": {"Location": "https://alice:s3cr3t:tail@example.com/"}, "output": {"Location": "https://example.com/"}},
+    {"input": {"X-Context": "{\"url\":\"https://api.example.com\",\"user\":\"alice@internal\"}"}, "output": {"X-Context": "{\"url\":\"https://api.example.com\",\"user\":\"alice@internal\"}"}},
+    {"input": {"X-Card": "é4539 1488 0343 6467"}, "output": {"X-Card": "é[REDACTED:card]"}},
+    {"input": {"Location": "https://user:p&ss@localhost/"}, "output": {"Location": "https://localhost/"}},
+    {"input": {"X-Context": "{\"a\":\"https://safe.test/?page=1\",\"b\":\"https://u:p@localhost/\"}"}, "output": {"X-Context": "{\"a\":\"https://safe.test/?page=1\",\"b\":\"https://localhost/\"}"}},
+    {"input": {"X-Context": "{\"url\":\"https://safe.test/?code=abc\",\"password\":\"secret\"}"}, "output": {"X-Context": "{\"url\":\"https://safe.test/?code=[REDACTED:oauth]\",\"password\":\"[REDACTED:oauth]\"}"}},
+    {"input": {"X-Debug": "{\"url\":\"https://api.example.com/?code=abc\",\"password\":\"prefix&SUPERSECRET\"}"}, "output": {"X-Debug": "{\"url\":\"https://api.example.com/?code=[REDACTED:oauth]\",\"password\":\"[REDACTED:oauth]\"}"}},
+    {"input": {"X-Request-Id": "١٢٣٤٥٦٧٨٩"}, "output": {"X-Request-Id": "[REDACTED:digits]"}},
+    {"input": {"X-User-Email": "ada%40example.com"}, "output": {"X-User-Email": "[REDACTED:email]"}},
+    {"input": {"X-Context": "{\"email\":\"ada%40example.com\"}"}, "output": {"X-Context": "{\"email\":\"[REDACTED:email]\"}"}},
+    {"input": {"Location": "https://alice:SECRET&code=OTHER@localhost/"}, "output": {"Location": "https://[REDACTED:oauth]"}},
+    {"input": {"Location": "https://TOKEN&state=x@host/"}, "output": {"Location": "https://[REDACTED:oauth]"}}
   ],
   "body": [
     {"input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}", "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"},
