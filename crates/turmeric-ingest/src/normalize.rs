@@ -916,8 +916,8 @@ mod tests {
                         "start": 12.0,
                         "duration": 40.0,
                         "timing": {"dns": 1.0, "connect": null, "tls": null, "request": null, "response": null},
-                        "request_headers": {"Authorization": "Bearer secret", "Content-Type": "application/json"},
-                        "response_headers": {"X-Request-Id": "abc"},
+                        "request_headers": {"Authorization": "Bearer secret", "Content-Type": "application/json", "Location": "https://app.example/cb?code=AUTHCODE&state=xyz", "X-User-Email": "alice@example.com"},
+                        "response_headers": {"X-Request-Id": "123456789"},
                         "request_body": {"body": "{\"email\":\"ada@example.com\"}", "truncated": false, "original_size": 28},
                         "response_body": null,
                         "trace_id": "0AF7651916CD43DD8448EB211C80319C",
@@ -957,7 +957,12 @@ mod tests {
         assert_eq!(record.url, "https://api.example/v1?token=[REDACTED:oauth]");
         assert_eq!(record.request_headers["Authorization"], "[REDACTED:header]");
         assert_eq!(record.request_headers["Content-Type"], "application/json");
-        assert_eq!(record.response_headers["X-Request-Id"], "abc");
+        assert_eq!(record.response_headers["X-Request-Id"], "[REDACTED:digits]");
+        assert_eq!(
+            record.request_headers["Location"],
+            "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"
+        );
+        assert_eq!(record.request_headers["X-User-Email"], "[REDACTED:email]");
         assert_eq!(
             record.request_body.as_ref().unwrap().body.as_deref(),
             Some(r#"{"email":"[REDACTED:email]"}"#)
