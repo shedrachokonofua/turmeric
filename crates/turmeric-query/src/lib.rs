@@ -19,13 +19,13 @@
 //! seconds, then by step index and UUID. Ordered funnels assign each
 //! sequential position a distinct physical occurrence, so a repeated or
 //! overlapping step needs another event; an occurrence fills every position
-//! it can extend, including its own entry. Strict uses `windowFunnel` with
-//! entry partitions and
-//! rejects repeated or overlapping steps because one occurrence could fill two
-//! positions. Unordered matches a step prefix inside one half-open conversion
-//! window and may reuse an occurrence. The winning attempt is the earliest
-//! completion of the farthest ordered chain, the farthest strict attempt
-//! partition, or the earliest end of the maximum unordered prefix. A stale
+//! it can extend, including its own entry. Strict matches a contiguous run of
+//! each person's canonical history, so a repeated or overlapping step needs
+//! the next row and one event fills one position. Unordered matches a step
+//! prefix inside one half-open conversion window and may reuse an occurrence.
+//! The winning attempt is the earliest completion of the farthest ordered
+//! chain, the farthest strict level (earliest entry on a tie), or the earliest
+//! end of the maximum unordered prefix. A stale
 //! entry supplies no entry time, held value, dimension or gap boundary. An
 //! exclusion drops the conversion across the winning gap it sits in. A held
 //! event property must be one typed value on every matched step. Event and
@@ -57,8 +57,13 @@
 //! funnels, retention, stickiness and lifecycle, including a negative dormant
 //! count) are multiplied by `1_000_000 / kept_slots`: Trends scales them in SQL,
 //! and funnel-style integer counts are scaled and rounded to the nearest integer.
-//! Distinct sessions and distinct property values are unscaled lower bounds.
-//! Averages, extrema, quantiles, conversion rates and conversion times stay
+//! Distinct sessions, distinct property values and Paths session counts are
+//! unscaled lower bounds: a session can span actors, so a Paths sample keeps a
+//! session only when every actor in it is kept, and reports that session count
+//! rather than dividing it by the factor. The path marks the source it already
+//! reads, derived properties included, and one window over that scan leaves out
+//! a session it saw a dropped actor in. Averages, extrema, quantiles,
+//! conversion rates and conversion times stay
 //! estimates computed on the sample. A formula is evaluated over its inputs as
 //! returned: additive inputs are already scaled, unscaled inputs are not. The
 //! result carries `sampling` with the requested factor, the effective factor
@@ -75,6 +80,7 @@ mod insight;
 mod materialized;
 mod policy;
 mod policy_sql;
+mod re2;
 mod resolve;
 mod result_budget;
 mod sampling;
@@ -82,13 +88,15 @@ mod source;
 mod validate;
 
 pub use compile::{
-    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,
-    CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
-    LifecycleInterval, LifecycleResult, Measured, QueryResult, RetentionCohort, RetentionResult,
-    RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
-    compile_with,
+    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledPaths,
+    CompiledRetention, CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming,
+    FunnelsResult, LifecycleInterval, LifecycleResult, Measured, PathEdge, PathNode, PathStep,
+    PathsResult, QueryResult, RetentionCohort, RetentionResult, RetentionValue, SeriesResult,
+    StickinessBucket, StickinessResult, TrendsResult, compile, compile_with,
 };
-pub use compile_common::{CompileContext, Parameter, is_lease_expired, is_result_too_large};
+pub use compile_common::{
+    CompileContext, Parameter, ReadLeaf, is_lease_expired, is_result_too_large,
+};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;

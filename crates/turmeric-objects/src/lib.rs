@@ -99,6 +99,13 @@ impl fmt::Debug for Storage {
     }
 }
 
+/// One page of a prefix listing. `next_continuation` is `None` on the last page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectPage {
+    pub entries: Vec<ObjectEntry>,
+    pub next_continuation: Option<String>,
+}
+
 /// A listed object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectEntry {
@@ -156,6 +163,8 @@ pub enum Error {
     Oversized { target: String, limit: usize },
     #[error("presigned URL expiry must be between 1 and {MAX_PRESIGN_SECS} seconds")]
     Expiry,
+    #[error("a list page must request between 1 and 1000 keys")]
+    PageSize,
     #[error("cannot parse the list of {prefix:?}: {message}")]
     List { prefix: String, message: String },
 }
@@ -443,34 +452,78 @@ impl Storage {
         let mut entries = Vec::new();
         let mut continuation = None::<String>;
         loop {
-            let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
-            action.with_prefix(prefix);
-            if let Some(token) = continuation.as_deref() {
-                action.with_continuation_token(token);
-            }
-            let target = format!("list {prefix:?}");
-            let response = self
-                .send(self.client.get(action.sign(REQUEST_EXPIRY)), &target)
+            let page = self
+                .list_page(prefix, 1000, continuation.as_deref())
                 .await?;
-            let response = self.check(response, &target).await?;
-            let body = response.text().await.map_err(|source| Error::Transport {
-                target: target.clone(),
-                source,
-            })?;
-            let page = ListObjectsV2::parse_response(&body).map_err(|error| Error::List {
-                prefix: prefix.to_owned(),
-                message: error.to_string(),
-            })?;
-            entries.extend(page.contents.into_iter().map(|object| ObjectEntry {
-                key: object.key,
-                size: object.size,
-            }));
-            match page.next_continuation_token {
+            entries.extend(page.entries);
+            match page.next_continuation {
                 Some(token) => continuation = Some(token),
                 None => break,
             }
         }
         Ok(entries)
+    }
+
+    /// Lists at most `max_keys` objects under `prefix`, starting after
+    /// `continuation` when it is `Some`.
+    ///
+    /// One request, never a second page. S3's page ceiling is 1000 keys, and
+    /// `max_keys` outside `1..=1000` is [`Error::PageSize`]. A continuation
+    /// token is an opaque value returned by an earlier page of the same
+    /// prefix; it does not change the prefix this call sends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PageSize`] for an out-of-range page size, plus any transport
+    /// or non-2xx response, or a response that is not a `ListBucketResult`.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        max_keys: usize,
+        continuation: Option<&str>,
+    ) -> Result<ObjectPage, Error> {
+        if !(1..=1000).contains(&max_keys) {
+            return Err(Error::PageSize);
+        }
+        let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
+        action.with_prefix(prefix);
+        action.with_max_keys(max_keys);
+        if let Some(token) = continuation {
+            action.with_continuation_token(token);
+        }
+        let target = format!("list {prefix:?}");
+        let response = self
+            .send(self.client.get(action.sign(REQUEST_EXPIRY)), &target)
+            .await?;
+        let response = self.check(response, &target).await?;
+        let body = response.text().await.map_err(|source| Error::Transport {
+            target: target.clone(),
+            source,
+        })?;
+        let parsed = ListObjectsV2::parse_response(&body).map_err(|error| Error::List {
+            prefix: prefix.to_owned(),
+            message: error.to_string(),
+        })?;
+        Ok(Self::page_from_list(parsed))
+    }
+
+    /// Keeps the continuation token exactly when the response carries one.
+    ///
+    /// Page length does not decide this. Ceph RGW returns a truncated page with
+    /// fewer keys than requested, and a final page can be exactly `max-keys` long
+    /// with no token.
+    fn page_from_list(page: rusty_s3::actions::ListObjectsV2Response) -> ObjectPage {
+        ObjectPage {
+            entries: page
+                .contents
+                .into_iter()
+                .map(|object| ObjectEntry {
+                    key: object.key,
+                    size: object.size,
+                })
+                .collect(),
+            next_continuation: page.next_continuation_token,
+        }
     }
 
     /// A browser-fetchable `GET` URL for `key` that stops working after
@@ -612,5 +665,54 @@ mod tests {
                 .presigned_get("assets/dev/hash", Duration::from_secs(MAX_PRESIGN_SECS))
                 .is_ok()
         );
+    }
+    #[test]
+    fn a_short_truncated_page_keeps_its_continuation_token() {
+        let page = ListObjectsV2::parse_response(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <KeyCount>1</KeyCount>
+                <MaxKeys>1000</MaxKeys>
+                <IsTruncated>true</IsTruncated>
+                <Contents>
+                    <Key>sourcemaps/p/r/a.js.map</Key>
+                    <LastModified>2020-12-01T20:43:11.794Z</LastModified>
+                    <ETag>"bfd537a51d15208163231b0711e0b1f3"</ETag>
+                    <Size>4</Size>
+                    <StorageClass>STANDARD</StorageClass>
+                </Contents>
+                <NextContinuationToken>opaque-more</NextContinuationToken>
+                <EncodingType>url</EncodingType>
+            </ListBucketResult>"#,
+        )
+        .expect("parses");
+        let page = Storage::page_from_list(page);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].key, "sourcemaps/p/r/a.js.map");
+        assert_eq!(page.next_continuation.as_deref(), Some("opaque-more"));
+    }
+
+    #[test]
+    fn a_full_page_without_a_token_is_the_end() {
+        let page = ListObjectsV2::parse_response(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <KeyCount>1</KeyCount>
+                <MaxKeys>1</MaxKeys>
+                <IsTruncated>false</IsTruncated>
+                <Contents>
+                    <Key>sourcemaps/p/r/a.js.map</Key>
+                    <LastModified>2020-12-01T20:43:11.794Z</LastModified>
+                    <ETag>"bfd537a51d15208163231b0711e0b1f3"</ETag>
+                    <Size>4</Size>
+                    <StorageClass>STANDARD</StorageClass>
+                </Contents>
+                <EncodingType>url</EncodingType>
+            </ListBucketResult>"#,
+        )
+        .expect("parses");
+        let page = Storage::page_from_list(page);
+        assert_eq!(page.entries.len(), 1);
+        assert!(page.next_continuation.is_none());
     }
 }

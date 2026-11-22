@@ -47,6 +47,8 @@ fn project(ch_project_id: &str) -> Project {
         slug: ch_project_id.to_owned(),
         name: ch_project_id.to_owned(),
         ch_project_id: ch_project_id.to_owned(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     }
 }
@@ -230,6 +232,7 @@ async fn seed(admin: &Client, project_id: &str, label: &str) {
         project_id: project_id.into(),
         records: vec![ReplayChunk {
             session_id: session.clone(),
+            distinct_id: String::new(),
             seq: 0,
             object_key: format!("replay/{project_id}/{session}/0"),
             first_ts: t,

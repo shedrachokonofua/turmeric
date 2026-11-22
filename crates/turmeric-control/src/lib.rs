@@ -19,6 +19,8 @@ mod definitions;
 pub use definitions::*;
 mod edge_credentials;
 pub use edge_credentials::*;
+mod iac;
+pub use iac::*;
 mod identity;
 
 pub use identity::*;
@@ -32,9 +34,10 @@ mod projects;
 pub use projects::*;
 mod query_jobs;
 pub use query_jobs::*;
+mod erasures;
+pub use erasures::*;
 pub use sqlx::postgres::PgListener;
 mod resources;
-pub use resources::*;
 mod retention_cache;
 pub use retention_cache::{Retention, RetentionCache};
 mod signing_keys;
@@ -58,6 +61,12 @@ pub enum Error {
     AccessUnavailable(String),
     #[error("the query lease is no longer held")]
     LeaseLost,
+    #[error("precondition failed: the resource changed since it was read")]
+    PreconditionFailed,
+    #[error("If-Match is required to change an existing resource")]
+    PreconditionRequired,
+    #[error("resource is managed by {0}")]
+    ManagedBy(String),
 }
 
 impl From<sqlx::Error> for Error {
@@ -137,7 +146,9 @@ pub(crate) fn conflict(error: sqlx::Error) -> Error {
     if let sqlx::Error::Database(database) = &error
         && database.code().as_deref() == Some("23505")
     {
-        return Error::Conflict(database.message().to_owned());
+        // The database message names the index, the columns and the values. A client
+        // sent the key, so a fixed sentence is actionable and leaks nothing.
+        return Error::Conflict("a resource with that key already exists".to_owned());
     }
     error.into()
 }

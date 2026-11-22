@@ -79,6 +79,16 @@ impl ResultBudget {
         self.fits()
     }
 
+    /// Starts the next list of the same result. `boundary` is the fixed
+    /// compact text from the previous list's `]` through this list's `[`: it
+    /// joins the open structure and the element separator count restarts, so
+    /// both lists stay on one account. A result with one list never calls it.
+    pub fn next_list(&mut self, boundary: usize) -> Result<(), BudgetError> {
+        self.open = self.open.saturating_add(boundary);
+        self.count = 0;
+        self.fits()
+    }
+
     /// Charges one compact array element. The caller adds it only after `Ok`.
     pub fn charge<T: Serialize>(&mut self, piece: &T) -> Result<(), BudgetError> {
         let len = json_len(piece)?;

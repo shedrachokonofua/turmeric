@@ -110,6 +110,83 @@ async fn put_get_head_list_and_delete_round_trip() {
         storage.delete(&key).await.unwrap();
     }
 }
+#[tokio::test]
+async fn list_page_stops_at_the_requested_size_and_continues_once() {
+    let Some(storage) = storage() else { return };
+    let project = project();
+    let mut keys = Vec::new();
+    for index in 0..5 {
+        let key = sourcemap_key(&project, "1.2.3", &format!("js/{index}.map")).unwrap();
+        storage
+            .put(&key, Bytes::from_static(b"{}"), None)
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+    let prefix = format!("sourcemaps/{project}/1.2.3/");
+    let first = storage.list_page(&prefix, 2, None).await.unwrap();
+    assert_eq!(first.entries.len(), 2);
+    let token = first.next_continuation.clone().expect("page continues");
+    let second = storage.list_page(&prefix, 2, Some(&token)).await.unwrap();
+    assert_eq!(second.entries.len(), 2);
+    let third = storage
+        .list_page(&prefix, 2, second.next_continuation.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(third.entries.len(), 1);
+    assert!(third.next_continuation.is_none());
+    let mut seen: Vec<String> = [first, second, third]
+        .into_iter()
+        .flat_map(|page| page.entries)
+        .map(|entry| entry.key)
+        .collect();
+    seen.sort();
+    let mut expected = keys.clone();
+    expected.sort();
+    assert_eq!(seen, expected);
+    assert!(matches!(
+        storage.list_page(&prefix, 1001, None).await.unwrap_err(),
+        Error::PageSize
+    ));
+    for key in keys {
+        storage.delete(&key).await.unwrap();
+    }
+}
+#[tokio::test]
+async fn a_full_final_page_does_not_continue() {
+    let Some(storage) = storage() else { return };
+    let project = project();
+    let mut keys = Vec::new();
+    for index in 0..4 {
+        let key = sourcemap_key(&project, "1.2.3", &format!("js/{index}.map")).unwrap();
+        storage
+            .put(&key, Bytes::from_static(b"{}"), None)
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+    let prefix = format!("sourcemaps/{project}/1.2.3/");
+    let first = storage.list_page(&prefix, 2, None).await.unwrap();
+    assert_eq!(first.entries.len(), 2);
+    let token = first.next_continuation.clone().expect("page continues");
+    let second = storage.list_page(&prefix, 2, Some(&token)).await.unwrap();
+    assert_eq!(second.entries.len(), 2);
+    assert!(
+        second.next_continuation.is_none(),
+        "an exactly full final page must not restart the listing: {second:?}"
+    );
+    let mut seen: Vec<String> = [first, second]
+        .into_iter()
+        .flat_map(|page| page.entries)
+        .map(|entry| entry.key)
+        .collect();
+    seen.sort();
+    keys.sort();
+    assert_eq!(seen, keys);
+    for key in keys {
+        storage.delete(&key).await.unwrap();
+    }
+}
 
 #[tokio::test]
 async fn conditional_put_of_an_existing_key_is_a_no_op_success() {

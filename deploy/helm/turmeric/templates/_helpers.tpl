@@ -8,10 +8,32 @@
 {{- end -}}
 
 {{- define "turmeric.config" -}}
+{{- if hasKey .Values.turmeric.nats "url" }}
+{{- fail "turmeric.nats.url is no longer accepted: store each role's NATS connection URL in the aether-owned Secret named by turmeric.nats.existingSecret (keys turmeric.nats.keys.ingest, .worker and .api). When the previous release published to an external broker, set turmeric.nats.cutoverUrl to that broker's credential-free URL; otherwise set turmeric.nats.cutover to in-chart" }}
+{{- end }}
+{{- $cutover := .Values.turmeric.nats.cutover | default "" }}
+{{- if and (ne $cutover "in-chart") (ne $cutover "external") }}
+{{- fail "turmeric.nats.cutover must be in-chart or external: in-chart keeps the in-chart service URL for a restarted pre-upgrade pod, and external requires cutoverUrl so that pod keeps publishing to the previous external broker instead of stranding accepted batches on the in-chart one" }}
+{{- end }}
+{{- $fallback := printf "nats://%s-nats:4222" .Release.Name }}
+{{- if eq $cutover "external" }}
+{{- with .Values.turmeric.nats.cutoverUrl }}
+{{- if not (regexMatch "^(nats|tls)://[^@/?#[:space:]]+$" .) }}
+{{- fail "turmeric.nats.cutoverUrl must be a credential-free nats:// or tls:// URL with no path, query or fragment" }}
+{{- end }}
+{{- $fallback = . }}
+{{- else }}
+{{- fail "turmeric.nats.cutoverUrl is required when turmeric.nats.cutover is external: a restarted pre-upgrade pod re-reads this ConfigMap and would otherwise publish to the in-chart broker while workers still consume the external one. If the old broker requires credentials, the nonsecret fallback cannot carry them; stop the old replicas before the upgrade instead" }}
+{{- end }}
+{{- else if .Values.turmeric.nats.cutoverUrl }}
+{{- fail "turmeric.nats.cutoverUrl is only used when turmeric.nats.cutover is external" }}
+{{- end }}
 [control]
 
 [nats]
-url = {{ default (printf "nats://%s-nats:4222" .Release.Name) .Values.turmeric.nats.url | toJson }}
+# Nonsecret fallback for pre-upgrade pods. New pods override it with
+# TURMERIC_NATS_URL from the aether-owned Secret.
+url = {{ $fallback | toJson }}
 stream_replicas = {{ .Values.turmeric.nats.streamReplicas }}
 
 [clickhouse]
@@ -67,6 +89,15 @@ listen = "0.0.0.0:8082"
         secretKeyRef:
           name: {{ . | quote }}
           key: "secret-access-key"
+  {{- end }}
+  {{- if ne .role "migrate" }}
+  {{- $natsSecret := required (printf "turmeric.nats.existingSecret is required for the %s role: create the aether-owned Secret holding one NATS connection URL per role" .role) .root.Values.turmeric.nats.existingSecret }}
+  {{- $natsKey := required (printf "turmeric.nats.keys.%s is required: name the Secret key holding the %s NATS connection URL" .role .role) (index .root.Values.turmeric.nats.keys .role) }}
+    - name: TURMERIC_NATS_URL
+      valueFrom:
+        secretKeyRef:
+          name: {{ $natsSecret | quote }}
+          key: {{ $natsKey | quote }}
   {{- end }}
   {{- if eq .role "api" }}
   {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}

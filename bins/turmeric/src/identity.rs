@@ -54,6 +54,9 @@ pub enum ApiTokenCommand {
         org: String,
         #[arg(long)]
         id: Uuid,
+        /// Owner marker when the token is managed by an IaC tool.
+        #[arg(long)]
+        managed_by: Option<String>,
     },
 }
 
@@ -151,10 +154,18 @@ pub async fn token(control: &Control, command: ApiTokenCommand) -> Result<()> {
             println!("prefix={}", created.prefix);
             println!("token={}", created.plaintext);
         }
-        ApiTokenCommand::Revoke { org, id } => {
+        ApiTokenCommand::Revoke {
+            org,
+            id,
+            managed_by,
+        } => {
             let org = control.org_by_slug(&org).await?;
+            let pre = match managed_by {
+                Some(owner) => turmeric_control::Precondition::unconditional().with_marker(&owner),
+                None => turmeric_control::Precondition::unconditional(),
+            };
             control
-                .revoke_api_token(org.id, id, &Actor::Platform)
+                .revoke_api_token(org.id, id, &pre, &Actor::Platform)
                 .await?;
             tracing::info!(
                 event = "bootstrap.api_token.revoked",

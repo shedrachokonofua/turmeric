@@ -75,13 +75,15 @@
 mod readers;
 mod restricted;
 pub use readers::{
-    MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, ReaderFactory, ReaderManifest,
+    MANIFEST_VERSION, MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, MAX_RESTRICTED_ENTRIES,
+    ReadCapability, ReaderFactory, ReaderManifest,
 };
 pub use restricted::{
     PROJECT_QUOTA_PREFIX, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor, RestrictedSources,
-    SURFACE_PREFIX, deprovision_restricted, ensure_restricted, ensure_restricted_with_limits,
-    project_quota_name, restricted_descriptor, restricted_restriction_digest,
-    restricted_surface_name,
+    SURFACE_PREFIX, deprovision_restricted, deprovision_restricted_descriptor, ensure_restricted,
+    ensure_restricted_with_limits, project_quota_name, release_test_materializations,
+    restricted_descriptor, restricted_restriction_digest, restricted_surface_name,
+    rotate_restricted, rotate_restricted_password,
 };
 
 use base64::Engine as _;
@@ -103,6 +105,15 @@ pub const DATABASE: &str = "turmeric";
 pub const MAX_EXECUTION_TIME_SECS: u64 = 120;
 /// `max_memory_usage` (bytes) in the `turmeric_ro` profile: 10 GiB.
 pub const MAX_MEMORY_USAGE_BYTES: u64 = 10_000_000_000;
+/// `max_bytes_before_external_group_by` (bytes) in the `turmeric_ro` profile:
+/// 2 GB. An aggregation past it spills to disk instead of growing toward
+/// `max_memory_usage`, so a query with many distinct group keys slows down
+/// rather than spending the shared server's memory against other projects.
+pub const MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY: u64 = 2_000_000_000;
+/// `max_bytes_before_external_sort` (bytes) in the `turmeric_ro` profile: 2 GB.
+/// The window stages sort by session before they stream; past this they spill
+/// to disk instead of growing toward `max_memory_usage`.
+pub const MAX_BYTES_BEFORE_EXTERNAL_SORT: u64 = 2_000_000_000;
 /// `max_rows_to_read` in the `turmeric_ro` profile.
 pub const MAX_ROWS_TO_READ: u64 = 1_000_000_000;
 /// `max_result_rows` in the `turmeric_ro` profile.
@@ -232,13 +243,21 @@ fn ident(value: &str) -> String {
     format!("`{}`", value.replace('\\', "\\\\").replace('`', "\\`"))
 }
 
+/// The exact length of [`generate_password`]'s base64url encoding.
+pub(crate) const GENERATED_PASSWORD_BYTES: usize = 43;
+
 /// 32 random bytes (two v4 UUIDs, the same construction `turmeric-control`
 /// uses for signing keys), base64url-encoded: 256 bits from a UUID's 122.
-fn generate_password() -> String {
+///
+/// Bootstrap publishes this password before it installs it, so a failed
+/// document write never retires a credential the mount still names.
+pub fn generate_password() -> String {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    BASE64_URL_SAFE_NO_PAD.encode(bytes)
+    let password = BASE64_URL_SAFE_NO_PAD.encode(bytes);
+    debug_assert_eq!(password.len(), GENERATED_PASSWORD_BYTES);
+    password
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -278,6 +297,8 @@ pub(crate) async fn ensure_profile(admin: &Client) -> Result<()> {
         "readonly = 1, \
          max_execution_time = {MAX_EXECUTION_TIME_SECS}, \
          max_memory_usage = {MAX_MEMORY_USAGE_BYTES}, \
+         max_bytes_before_external_group_by = {MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY}, \
+         max_bytes_before_external_sort = {MAX_BYTES_BEFORE_EXTERNAL_SORT}, \
          max_rows_to_read = {MAX_ROWS_TO_READ}, \
          max_result_rows = {MAX_RESULT_ROWS}, \
          result_overflow_mode = 'throw'"
@@ -308,13 +329,24 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
          MAX read_rows = {}, read_bytes = {}, query_selects = {}",
         limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
     );
-    for statement in [
-        format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
-        format!("ALTER QUOTA {QUOTA} {quota_limits}"),
-        format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
-    ] {
-        admin.query(&statement).execute().await?;
+    admin
+        .query(&format!(
+            "CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"
+        ))
+        .execute()
+        .await?;
+    // Rewriting an unchanged quota restarts its interval, which drops the
+    // counters a reader has already spent. A drift correction still applies.
+    if !quota_matches(admin, QUOTA, &limits).await? {
+        admin
+            .query(&format!("ALTER QUOTA {QUOTA} {quota_limits}"))
+            .execute()
+            .await?;
     }
+    admin
+        .query(&format!("CREATE ROLE IF NOT EXISTS {ROLE}"))
+        .execute()
+        .await?;
     // A broad `SELECT ON turmeric.*` grant would also cover dictionary tables
     // and the identity source. Revoke it only when it exists: an unconditional
     // revoke briefly removes the per-table grants and can fail a reader query
@@ -412,6 +444,50 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
             .await?;
     }
     Ok(())
+}
+
+/// Whether the stored quota already has this interval, these limits and the
+/// per-user key. A missing quota does not match, so the caller creates it and
+/// then rewrites. `system.quota_limits` stores the interval in seconds and one
+/// nullable max per resource, so the comparison does not depend on how
+/// ClickHouse prints the clause; `system.quotas.keys` carries the key list, which
+/// is what separates per-reader counters from one shared bucket. (This version
+/// has no `keyed_by` column.)
+async fn quota_matches(admin: &Client, name: &str, limits: &Limits) -> Result<bool> {
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Stored {
+        interval_seconds: u32,
+        max_read_rows: Option<u64>,
+        max_read_bytes: Option<u64>,
+        max_query_selects: Option<u64>,
+    }
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Keyed {
+        keys: Vec<String>,
+    }
+    let stored: Option<Stored> = admin
+        .query(
+            "SELECT duration AS interval_seconds, max_read_rows, max_read_bytes, \
+             max_query_selects FROM system.quota_limits WHERE quota_name = ?",
+        )
+        .bind(name)
+        .fetch_optional()
+        .await?;
+    let keyed: Option<Keyed> = admin
+        .query(
+            "SELECT arrayMap(key -> toString(key), keys) AS keys \
+             FROM system.quotas WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional()
+        .await?;
+    Ok(stored.is_some_and(|stored| {
+        keyed.is_some_and(|keyed| keyed.keys == ["user_name"])
+            && u64::from(stored.interval_seconds) == QUOTA_INTERVAL_SECS
+            && stored.max_read_rows == Some(limits.quota_max_read_rows)
+            && stored.max_read_bytes == Some(limits.quota_max_read_bytes)
+            && stored.max_query_selects == Some(limits.quota_max_query_selects)
+    }))
 }
 
 /// Binds the shared quota to exactly the project users that exist in
@@ -517,7 +593,7 @@ pub(crate) fn identity_dictionary_ddl(ch_project_id: &str) -> String {
 /// the user was created now; `None` means the caller must keep the password it
 /// already holds. Use [`ensure_project`] for an explicit rotation.
 pub async fn ensure_project_once(admin: &Client, project: &Project) -> Result<Option<Credentials>> {
-    ensure_project_impl(admin, project, Limits::default(), false).await
+    ensure_project_impl(admin, project, Limits::default(), false, None).await
 }
 
 /// Creates (or re-applies) the per-project user and its row policies, with a
@@ -529,6 +605,31 @@ pub async fn ensure_project(admin: &Client, project: &Project) -> Result<Credent
     ensure_project_with_limits(admin, project, Limits::default()).await
 }
 
+/// [`ensure_project`] installing `password` instead of generating one.
+///
+/// `clickhouse-sync --manifest` publishes the password first and calls this
+/// only after that write succeeds. The password is not printed again.
+pub async fn ensure_project_password(
+    admin: &Client,
+    project: &Project,
+    password: &str,
+) -> Result<Credentials> {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return Err(Error::Readers(
+            "reader password is empty or longer than the limit".into(),
+        ));
+    }
+    ensure_project_impl(
+        admin,
+        project,
+        Limits::default(),
+        true,
+        Some(password.to_owned()),
+    )
+    .await?
+    .ok_or_else(|| Error::Readers("project rotation produced no credential".into()))
+}
+
 /// [`ensure_project`] with explicit quota limits. Test-only in practice: the
 /// isolation suite provisions a tiny quota and asserts ClickHouse trips it,
 /// then re-provisions with the production limits.
@@ -537,18 +638,20 @@ pub async fn ensure_project_with_limits(
     project: &Project,
     limits: Limits,
 ) -> Result<Credentials> {
-    ensure_project_impl(admin, project, limits, true)
+    ensure_project_impl(admin, project, limits, true, None)
         .await
         .map(|credentials| credentials.expect("rotation always returns credentials"))
 }
 
 /// `rotate` unconditionally replaces the password; otherwise an existing user
-/// keeps it and no credentials are returned.
+/// keeps it and no credentials are returned. `password` overrides generation
+/// when the caller already published one.
 async fn ensure_project_impl(
     admin: &Client,
     project: &Project,
     limits: Limits,
     rotate: bool,
+    password: Option<String>,
 ) -> Result<Option<Credentials>> {
     let user = user_name(&project.ch_project_id)?;
     let sql_user = ident(&user);
@@ -558,7 +661,11 @@ async fn ensure_project_impl(
         .fetch_one()
         .await?;
     let created = existing == 0;
-    let password = (rotate || created).then(generate_password);
+    let password = if rotate || created {
+        Some(password.unwrap_or_else(generate_password))
+    } else {
+        None
+    };
     ensure_shared(admin, limits).await?;
     // A failure after CREATE USER would leave a user whose generated password
     // was never returned. Roll that user back so a routine retry provisions it

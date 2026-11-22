@@ -2136,6 +2136,7 @@ fn replay_chunk(
     AcceptedChunk {
         project_id: ch.into(),
         session_id: session.into(),
+        distinct_id: String::new(),
         seq: 0,
         chunk_id: id,
         raw_bytes: plaintext.len() as u64,

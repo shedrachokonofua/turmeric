@@ -69,7 +69,11 @@ async function problem(request: APIRequestContext, token: string, path: string):
 }
 
 test("second project is isolated from browser through Caddy, ingest, worker and API", async ({ browser, request }) => {
-  test.setTimeout(420_000);
+  // Three deliberate 65 s ingest-cache waits plus the bounded polls put this
+  // spec's worst case above the old 420 s cap. On a loaded runner that cap
+  // fired before a poll could report its own failure. This is a correctness
+  // test, not a latency budget; keep the backstop above the bounded waits.
+  test.setTimeout(720_000);
   const beforeA = Number((await clickhouse(`SELECT count() n FROM turmeric.events WHERE project_id='${PROJECT.slug}'`))[0]?.n ?? 0);
   const context = await browser.newContext();
   let session = "";
@@ -161,7 +165,7 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
     expect(await probe(retained, session)).toBe(200);
     expect(await probe(current, session)).toBe(200);
 
-    const revoke = await request.post(`${API}/api/v1/projects/${projectB}/signing-keys/${oldKid}/revoke`, { headers: { Authorization: `Bearer ${tokenB}` } });
+    const revoke = await request.post(`${API}/api/v1/projects/${projectB}/signing-keys/${oldKid}/revoke`, { headers: { Authorization: `Bearer ${tokenB}`, "If-Match": "*" } });
     expect(revoke.status()).toBe(204);
     await delay(INGEST_CACHE_TTL_MS + 5_000);
     expect(await probe(retained, session)).toBe(401);
@@ -173,10 +177,10 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
     expect(cap).toBeGreaterThan(0);
     detail.settings.max_events_per_day = cap;
     const patched = await request.patch(`${API}/api/v1/projects/${projectB}`, {
-      headers: { Authorization: `Bearer ${tokenB}` },
+      headers: { Authorization: `Bearer ${tokenB}`, "If-Match": "*" },
       data: { settings: detail.settings },
     });
-    expect(patched.status()).toBe(204);
+    expect(patched.status()).toBe(200);
     await delay(INGEST_CACHE_TTL_MS + 5_000);
 
     const projectA = Number((await clickhouse(`SELECT count() n FROM turmeric.events WHERE project_id='${PROJECT.slug}'`))[0]?.n ?? 0);

@@ -47,7 +47,7 @@ async fn project_retention_days(
     control.migrate().await.expect("migrates control");
     let org = control
         .create_org(
-            &Uuid::new_v4().simple().to_string(),
+            &format!("org-{}", Uuid::new_v4().simple()),
             "test",
             &Actor::Platform,
         )
@@ -673,6 +673,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
             retention.clone(),
         )),
         replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
+        batch_gate: Default::default(),
     };
     let warning = turmeric_ingest::warnings::decision(
         project.clone(),

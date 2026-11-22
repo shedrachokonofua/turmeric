@@ -219,6 +219,7 @@ async fn patch(control: &Control, project: Uuid, settings: ProjectSettings) {
                 settings: Some(settings),
                 ..ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -369,7 +370,7 @@ async fn batch_and_replay_share_project_day_accounting() {
     control.migrate().await.expect("control migrates");
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Adapters", &Actor::Platform)
+        .create_org(&format!("adapters-{suffix}"), "Adapters", &Actor::Platform)
         .await
         .expect("org created");
     let (project, ch) = create_project(
@@ -815,7 +816,7 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
     control.migrate().await.expect("control migrates");
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Day", &Actor::Platform)
+        .create_org(&format!("day-{suffix}"), "Day", &Actor::Platform)
         .await
         .expect("org created");
     let start = Utc::now()

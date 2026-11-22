@@ -32,6 +32,8 @@ fn project(id: &str) -> Project {
         slug: id.into(),
         name: id.into(),
         ch_project_id: id.into(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     }
 }
@@ -148,19 +150,20 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     seed(&admin, &b, "beta").await;
 
     let body = format!(
-        r#"{{"projects":{{"{a}":{{"password":"{}"}},"{b}":{{"password":"{}"}}}}}}"#,
+        r#"{{"version":2,"projects":{{"{a}":{{"password":"{}"}},"{b}":{{"password":"{}"}}}},"restricted":{{}}}}"#,
         cred_a.password, cred_b.password
     );
     let (dir, path) = write_manifest(&body);
     let loaded = ReaderManifest::load(&path).unwrap();
     assert!(!format!("{loaded:?}").contains(&cred_a.password));
     let factory = ReaderFactory::mounted(&url, path.as_path()).unwrap();
-    let reader_a = factory.reader(&a).unwrap();
-    let reader_b = factory.reader(&b).unwrap();
-    assert_eq!(names(&reader_a).await, vec!["alpha".to_owned()]);
-    assert_eq!(names(&reader_b).await, vec!["beta".to_owned()]);
+    let reader_a = factory.project_capability(&a).unwrap();
+    let reader_b = factory.project_capability(&b).unwrap();
+    assert_eq!(names(reader_a.client()).await, vec!["alpha".to_owned()]);
+    assert_eq!(names(reader_b.client()).await, vec!["beta".to_owned()]);
     assert!(
         reader_a
+            .client()
             .query("INSERT INTO turmeric.events (project_id, event) VALUES ('x', 'nope')")
             .execute()
             .await
@@ -172,30 +175,30 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     std::fs::write(
         &path,
         format!(
-            r#"{{"projects":{{"{b}":{{"password":"{}"}}}}}}"#,
+            r#"{{"version":2,"projects":{{"{b}":{{"password":"{}"}}}},"restricted":{{}}}}"#,
             cred_b.password
         ),
     )
     .unwrap();
-    let missing = factory.reader(&a).unwrap_err();
+    let missing = factory.project_capability(&a).unwrap_err();
     let rendered = format!("{missing} {missing:?}");
     assert!(!rendered.contains(&cred_a.password), "{rendered}");
     assert!(!rendered.contains(&sentinel), "{rendered}");
-    assert_eq!(
-        names(&factory.reader(&b).unwrap()).await,
-        vec!["beta".to_owned()]
-    );
+    let capability_b = factory.project_capability(&b).unwrap();
+    assert_eq!(names(capability_b.client()).await, vec!["beta".to_owned()]);
 
     // A wrong password is presented to ClickHouse, not retried with the
     // writer or any other credential.
     std::fs::write(
         &path,
-        format!(r#"{{"projects":{{"{a}":{{"password":"{sentinel}"}}}}}}"#),
+        format!(
+            r#"{{"version":2,"projects":{{"{a}":{{"password":"{sentinel}"}}}},"restricted":{{}}}}"#
+        ),
     )
     .unwrap();
-    let failed = factory
-        .reader(&a)
-        .unwrap()
+    let capability = factory.project_capability(&a).unwrap();
+    let failed = capability
+        .client()
         .query("SELECT event FROM turmeric.events")
         .fetch_all::<Name>()
         .await
@@ -205,7 +208,7 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     assert!(!rendered.contains(&cred_a.password), "{rendered}");
 
     std::fs::remove_file(&path).unwrap();
-    let err = factory.reader(&a).unwrap_err();
+    let err = factory.project_capability(&a).unwrap_err();
     let rendered = format!("{err} {err:?}");
     assert!(!rendered.contains(&sentinel), "{rendered}");
     assert!(!rendered.contains(&cred_a.password), "{rendered}");

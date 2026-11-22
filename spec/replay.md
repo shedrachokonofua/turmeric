@@ -74,6 +74,9 @@ stores one object and one index row.
 | JSON depth | `[ingest] max_json_depth` (32) | `413 json_too_deep` |
 | Body read | `[ingest] body_timeout_ms` (10 s) | `408` |
 
+The batch route's process-wide eight-request lifecycle gate does not apply to
+`POST /_turmeric/r`; a replay chunk is bounded by these caps only.
+
 `[replay]` in `turmeric.toml` sets `max_raw_bytes` (default `[ingest]
 max_raw_bytes`, 512 KiB), `max_decompressed_bytes` (default 8 MiB) and
 `asset_min_bytes` (default 256). The Helm values are `config.replay.maxRawBytes`,
@@ -99,6 +102,11 @@ After the checks, ingest:
    `replay/{project_id}/{session_id}/{seq:08}-{chunk_id}`.
 4. Publishes one `IngestedReplayIndex` (one record) to
    `turmeric.ingest.<project_id>.replay_index` with `Nats-Msg-Id` = `chunk_id`.
+
+The index record also carries `distinct_id`, the token user the chunk was
+authenticated as, and empty when the token names none. Ingest writes it to
+`turmeric.replay_index` so person erasure (§9) can find a session whose only
+record is a replay upload. It is not exposed by the replay read routes.
 
 `asset_refs` on the index record are the full project-scoped keys
 (`assets/{project_id}/{hash}`), not bare hashes. `key_ref` is

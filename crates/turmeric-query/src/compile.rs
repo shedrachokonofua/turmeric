@@ -14,8 +14,8 @@ use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
     Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FunnelOrder, FunnelStep,
-    Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, RetentionEvent, Series,
-    Trends,
+    Funnels, Insight, InsightError, InsightKind, Math, PathCleaning, PathDirection, PathPoint,
+    Paths, PropertyFilter, RetentionEvent, Series, Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
@@ -26,17 +26,19 @@ pub enum Compiled {
     Retention(CompiledRetention),
     Stickiness(CompiledStickiness),
     Lifecycle(CompiledLifecycle),
+    Paths(CompiledPaths),
 }
 
 /// Per-kind execution result. The wire shape has no envelope or kind tag:
 /// Trends returns `series`, Funnels returns `steps`, Retention returns
-/// `cohorts`, Stickiness returns `intervals` plus `buckets`, and Lifecycle
-/// returns `intervals`.
+/// `cohorts`, Stickiness returns `intervals` plus `buckets`, Lifecycle returns
+/// `intervals`, and Paths returns `nodes` and `edges`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum QueryResult {
     Trends(TrendsResult),
     Funnels(FunnelsResult),
+    Paths(PathsResult),
     Retention(RetentionResult),
     Stickiness(StickinessResult),
     Lifecycle(LifecycleResult),
@@ -56,6 +58,7 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.sql(),
             Self::Funnels(compiled) => compiled.sql(),
+            Self::Paths(compiled) => compiled.sql(),
             Self::Retention(compiled) => compiled.sql(),
             Self::Stickiness(compiled) => compiled.sql(),
             Self::Lifecycle(compiled) => compiled.sql(),
@@ -66,6 +69,7 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.parameters(),
             Self::Funnels(compiled) => compiled.parameters(),
+            Self::Paths(compiled) => compiled.parameters(),
             Self::Retention(compiled) => compiled.parameters(),
             Self::Stickiness(compiled) => compiled.parameters(),
             Self::Lifecycle(compiled) => compiled.parameters(),
@@ -132,6 +136,11 @@ impl Compiled {
                 let (result, read_rows) =
                     compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Funnels(result), read_rows)
+            }
+            Self::Paths(compiled) => {
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
+                (QueryResult::Paths(result), read_rows)
             }
             Self::Retention(compiled) => {
                 let (result, read_rows) =
@@ -616,6 +625,53 @@ impl Charge {
             budget.release(bytes);
         }
     }
+
+    /// A cursor for a result with two lists. `boundary` is the compact text
+    /// from the first list's `]` through the second list's `[`; it is counted
+    /// in the suffix until [`Charge::second_list`] moves it into the fixed
+    /// structure, so the running total never changes at the switch.
+    fn two_lists(budget: Option<ResultBudget>, prefix: &str, boundary: &str, suffix: &str) -> Self {
+        Self::new(budget, prefix, &format!("{boundary}{suffix}"))
+    }
+
+    /// Reserves an element of the result's second list before it is stored.
+    /// Second-list elements can arrive while the first list is still open, so
+    /// their separators are counted here instead of by [`Charge::charge`];
+    /// the same [`ResultBudget`] still holds both lists.
+    fn reserve_second<T: Serialize>(
+        &mut self,
+        element: &T,
+        first: bool,
+    ) -> Result<(), clickhouse::error::Error> {
+        let bytes =
+            crate::result_budget::json_len(element).map_err(budget_error)? + usize::from(!first);
+        self.reserve(bytes)
+    }
+
+    /// Closes the first list and starts the second, after the last first-list
+    /// element is charged. The boundary moves from the suffix into the open
+    /// structure and the second list's element separators start over.
+    fn second_list(
+        &mut self,
+        boundary: &str,
+        suffix: &str,
+    ) -> Result<(), clickhouse::error::Error> {
+        self.suffix = suffix.to_owned();
+        let Some(budget) = self.budget.as_mut() else {
+            return Ok(());
+        };
+        if !self.opened {
+            budget
+                .begin(&self.prefix, &format!("{boundary}{suffix}"))
+                .map_err(budget_error)?;
+            self.opened = true;
+        }
+        // Shrink the suffix before moving the boundary into the open
+        // structure: each step keeps the account exact, and the second step
+        // checks the complete result.
+        budget.set_suffix(suffix).map_err(budget_error)?;
+        budget.next_list(boundary.len()).map_err(budget_error)
+    }
 }
 
 fn budget_error(error: BudgetError) -> clickhouse::error::Error {
@@ -704,6 +760,34 @@ mod budget_tests {
                 }],
                 sampling: None,
             }),
+            QueryResult::Paths(PathsResult {
+                nodes: vec![
+                    PathNode {
+                        index: 0,
+                        label: "/".into(),
+                        sessions: 3,
+                        drop_off: 1,
+                    },
+                    PathNode {
+                        index: 1,
+                        label: "/a\"b".into(),
+                        sessions: 2,
+                        drop_off: 2,
+                    },
+                ],
+                edges: vec![PathEdge {
+                    source: PathStep {
+                        index: 0,
+                        label: "/".into(),
+                    },
+                    target: PathStep {
+                        index: 1,
+                        label: "/a\"b".into(),
+                    },
+                    sessions: 2,
+                }],
+                sampling: sampling.clone(),
+            }),
             QueryResult::Lifecycle(LifecycleResult {
                 intervals: vec![LifecycleInterval {
                     start_ms: 1,
@@ -720,6 +804,187 @@ mod budget_tests {
             assert_eq!(charge(&result, len).unwrap(), len);
             assert_eq!(charge(&result, len - 1), Err(BudgetError::ResultTooLarge));
         }
+    }
+
+    fn path_rows() -> Vec<PathRow> {
+        vec![
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: Some("/a".into()),
+                sessions: 2,
+            },
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: None,
+                sessions: 1,
+            },
+            PathRow {
+                step_index: 1,
+                label: "/a".into(),
+                target: None,
+                sessions: 2,
+            },
+        ]
+    }
+
+    fn fold(rows: &[PathRow], limit: usize) -> Result<PathsResult, clickhouse::error::Error> {
+        let mut fold = PathFold::new(Some(ResultBudget::new(limit)), &None, 3);
+        for row in rows {
+            fold.push(row.clone())?;
+        }
+        fold.finish()
+    }
+
+    #[test]
+    fn paths_fit_the_compact_length_exactly_and_refuse_one_byte_over() {
+        let rows = path_rows();
+        let expected = PathsResult {
+            nodes: vec![
+                PathNode {
+                    index: 0,
+                    label: "/".into(),
+                    sessions: 3,
+                    drop_off: 1,
+                },
+                PathNode {
+                    index: 1,
+                    label: "/a".into(),
+                    sessions: 2,
+                    drop_off: 2,
+                },
+            ],
+            edges: vec![PathEdge {
+                source: PathStep {
+                    index: 0,
+                    label: "/".into(),
+                },
+                target: PathStep {
+                    index: 1,
+                    label: "/a".into(),
+                },
+                sessions: 2,
+            }],
+            sampling: None,
+        };
+        let len = serde_json::to_vec(&expected).unwrap().len();
+        // The exact fit also proves the node shell reservation is released:
+        // the shell alone would put the account past this limit.
+        assert_eq!(fold(&rows, len).unwrap(), expected);
+        assert!(is_result_too_large(&fold(&rows, len - 1).unwrap_err()));
+    }
+
+    #[test]
+    fn paths_reserve_an_edge_before_keeping_it_and_stop_consuming_rows() {
+        let mut rows = vec![PathRow {
+            step_index: 0,
+            label: "/".into(),
+            target: Some("/t0000".into()),
+            sessions: 1,
+        }];
+        for index in 1..64 {
+            rows.push(PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: Some(format!("/t{index:04}")),
+                sessions: 1,
+            });
+        }
+        for limit in [80, 120, 200, 400] {
+            let mut fold = PathFold::new(Some(ResultBudget::new(limit)), &None, 3);
+            let mut accepted = 0;
+            let refused = rows
+                .iter()
+                .find_map(|row| match fold.push(row.clone()) {
+                    Ok(()) => {
+                        accepted += 1;
+                        None
+                    }
+                    Err(error) => Some(error),
+                })
+                .expect("an edge crosses the limit");
+            assert!(is_result_too_large(&refused));
+            assert_eq!(fold.edges.len(), accepted, "limit {limit}");
+            assert_eq!(
+                fold.edges.last().map(|edge| edge.target.label.as_str()),
+                (accepted > 0)
+                    .then(|| format!("/t{:04}", accepted - 1))
+                    .as_deref(),
+                "the offending edge was not retained at limit {limit}"
+            );
+        }
+    }
+    /// A node reserved with zero counts still has to cover the digits its
+    /// counters grow. Ten sessions make `sessions` and `drop_off` two digits,
+    /// two bytes past the shell, and the row that crosses that bound is
+    /// refused before the node keeps it and before the next row is read.
+    #[test]
+    fn a_node_counter_gaining_a_digit_is_refused_before_it_is_retained() {
+        let shell = PathNode {
+            index: 0,
+            label: "/".into(),
+            sessions: 0,
+            drop_off: 0,
+        };
+        let grown = PathNode {
+            sessions: 10,
+            drop_off: 10,
+            ..shell.clone()
+        };
+        let shell_result = PathsResult {
+            nodes: vec![shell],
+            edges: Vec::new(),
+            sampling: None,
+        };
+        let grown_result = PathsResult {
+            nodes: vec![grown.clone()],
+            edges: Vec::new(),
+            sampling: None,
+        };
+        let shell_len = serde_json::to_vec(&shell_result).unwrap().len();
+        let grown_len = serde_json::to_vec(&grown_result).unwrap().len();
+        assert_eq!(shell_len, 72, "the empty-count reservation fits 72 bytes");
+        assert_eq!(grown_len, 74, "ten sessions add two counter digits");
+        let rows = [
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: None,
+                sessions: 9,
+            },
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: None,
+                sessions: 1,
+            },
+            PathRow {
+                step_index: 1,
+                label: "/later".into(),
+                target: None,
+                sessions: 1,
+            },
+        ];
+        let mut fold = PathFold::new(Some(ResultBudget::new(shell_len)), &None, 3);
+        fold.push(rows[0].clone()).unwrap();
+        let refused = fold.push(rows[1].clone()).unwrap_err();
+        assert!(is_result_too_large(&refused));
+        assert_eq!(
+            fold.open.as_ref(),
+            Some(&PathNode {
+                sessions: 9,
+                drop_off: 9,
+                ..grown
+            })
+        );
+        assert!(
+            fold.nodes.is_empty(),
+            "the open node was not closed into the result"
+        );
+        // The crossing row stopped the read: the later node is never consumed.
+        assert!(fold.nodes.iter().all(|node| node.label != "/later"));
+        assert_eq!(fold.edges.len(), 0);
     }
 
     #[test]
@@ -996,6 +1261,7 @@ mod budget_tests {
 include!("compile_properties.rs");
 include!("compile_breakdown.rs");
 include!("compile_funnels.rs");
+include!("compile_paths.rs");
 include!("compile_retention.rs");
 #[path = "compile_formula.rs"]
 mod compile_formula;
@@ -1016,8 +1282,9 @@ pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compile
 }
 
 /// Validate even publicly constructed Insights, then compile the supported
-/// Trends, Funnels, Retention, Stickiness and Lifecycle insights against
-/// already-resolved `definitions`, including virtual-event and action events.
+/// Trends, Funnels, Retention, Stickiness, Lifecycle and Paths insights against
+/// already-resolved `definitions`, including event, virtual-event and action
+/// events.
 /// Unsupported semantics fail explicitly. Absolute bounds are instants;
 /// relative count N begins at the local calendar start of the current unit
 /// minus N-1 units, ending at `now` (weeks start Monday). `toStartOfInterval`
@@ -1043,6 +1310,10 @@ pub fn compile_with(
             compile_funnels(insight, funnels, context, identity, definitions, &plan)
                 .map(Compiled::Funnels)
         }
+        InsightKind::Paths(paths) => {
+            compile_paths(insight, paths, context, identity, definitions, &plan)
+                .map(Compiled::Paths)
+        }
         InsightKind::Retention(retention) => {
             compile_retention(insight, retention, context, identity, definitions, &plan)
                 .map(Compiled::Retention)
@@ -1055,7 +1326,6 @@ pub fn compile_with(
             compile_lifecycle(insight, lifecycle, context, identity, definitions, &plan)
                 .map(Compiled::Lifecycle)
         }
-        InsightKind::Paths(_) => Err(unsupported("paths insights")),
     }
 }
 
@@ -1127,11 +1397,17 @@ fn compile_trends(
     let estimate = crate::SamplingEstimate::from_request(insight.sampling.as_ref());
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let sampled = estimate.is_some();
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    let source = plan.source(
+        &identity,
+        &mut parameters,
+        insight.sampling.as_ref(),
+        &context.leaf,
+    )?;
     let filters = predicates(
         &insight.filters,
         &identity,
         insight.sampling.as_ref(),
+        &context.leaf,
         &mut parameters,
     )?;
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
@@ -1158,7 +1434,8 @@ fn compile_trends(
                             json,
                             property,
                             &bound,
-                            FilterSource::Event
+                            FilterSource::Event,
+                            context.leaf.stored(),
                         )
                     ),
                     true,
@@ -1202,7 +1479,13 @@ fn compile_trends(
                 aggregation
             };
         let event_predicate = if is_virtual {
-            derived::matcher_predicate(name, definitions, &identity, &mut parameters)?
+            derived::matcher_predicate(
+                name,
+                definitions,
+                &identity,
+                &context.leaf,
+                &mut parameters,
+            )?
         } else {
             parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
             format!("event = {{event_{index}:String}}")
@@ -1226,6 +1509,7 @@ fn compile_trends(
                         until,
                         filters: &filters,
                         bucket: &bucket,
+                        leaf: &context.leaf,
                     }
                     .render(&mut parameters)?,
                 );

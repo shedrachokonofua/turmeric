@@ -38,6 +38,8 @@ fn app(control: Control) -> Router {
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     })
 }
 
@@ -256,6 +258,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
         .revoke_edge_credential(
             a.project.id,
             a_credential.credential.id,
+            &turmeric_control::Precondition::unconditional(),
             &turmeric_control::Actor::Platform,
         )
         .await

@@ -114,6 +114,12 @@ pub async fn list(
     let project =
         crate::access::events_project(&state, principal.as_ref(), params.project.as_deref())
             .await?;
+    let principal = principal
+        .as_ref()
+        .ok_or_else(Problem::unauthorized)?
+        .0
+        .clone();
+    let reader = state.read_capability(&project, &principal).await?;
     let limit = parse_limit(params.limit)?;
     let cursor = params.cursor.as_deref().map(Cursor::decode).transpose()?;
     let since = params.since.as_deref().map(parse_time).transpose()?;
@@ -139,10 +145,10 @@ pub async fn list(
         filters.join(" AND "),
         limit + 1,
     );
-    let mut query = state
-        .project_reader(&project)?
+    let mut query = reader
+        .client()
         .query(&sql)
-        .bind(project.as_str());
+        .bind(project.ch_project_id.as_str());
     if let Some(event) = &params.event {
         query = query.bind(event.as_str());
     }
@@ -155,6 +161,10 @@ pub async fn list(
     if let Some(cursor) = cursor {
         query = query.bind(cursor.ts_millis).bind(cursor.uuid);
     }
+    // Execution and result delivery re-verify the issued capability (spec
+    // §10): a withdrawal or replacement between the read's start and its
+    // delivery must not deliver rows of the old access boundary.
+    state.revalidate_read(&project, &principal, &reader).await?;
     let mut rows: Vec<EventRow> = query.fetch_all().await.map_err(|err| {
         tracing::error!(error = %err, "api: events query failed");
         Problem::internal()
@@ -176,6 +186,7 @@ pub async fn list(
         .into_iter()
         .map(EventView::from_row)
         .collect::<Result<_, _>>()?;
+    state.revalidate_read(&project, &principal, &reader).await?;
     Ok(Json(EventsPage {
         events,
         next_cursor,
@@ -247,6 +258,12 @@ pub async fn counts(
     let project =
         crate::access::events_project(&state, principal.as_ref(), params.project.as_deref())
             .await?;
+    let principal = principal
+        .as_ref()
+        .ok_or_else(Problem::unauthorized)?
+        .0
+        .clone();
+    let reader = state.read_capability(&project, &principal).await?;
     let interval = Interval::parse(params.interval.as_deref())?;
     let to = match params.to.as_deref() {
         Some(raw) => parse_time(raw)?,
@@ -267,10 +284,11 @@ pub async fn counts(
          GROUP BY event, bucket ORDER BY event, bucket",
         bucket = interval.bucket_sql(),
     );
-    let rows: Vec<CountRow> = state
-        .project_reader(&project)?
+    state.revalidate_read(&project, &principal, &reader).await?;
+    let rows: Vec<CountRow> = reader
+        .client()
         .query(&sql)
-        .bind(project.as_str())
+        .bind(project.ch_project_id.as_str())
         .bind(from.timestamp_millis())
         .bind(to.timestamp_millis())
         .fetch_all()
@@ -280,6 +298,7 @@ pub async fn counts(
             Problem::internal()
         })?;
 
+    state.revalidate_read(&project, &principal, &reader).await?;
     Ok(Json(CountsResponse {
         interval,
         series: group_series(rows),

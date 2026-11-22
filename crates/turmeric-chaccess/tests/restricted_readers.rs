@@ -31,6 +31,10 @@ use uuid::Uuid;
 
 mod support;
 
+/// The tests in this binary provision users, policies and grants on the shared
+/// ClickHouse instance, so they run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const DAYS: u32 = 365;
 
 fn clickhouse_url() -> Option<String> {
@@ -53,6 +57,8 @@ fn project(ch_project_id: &str) -> Project {
         slug: ch_project_id.to_owned(),
         name: ch_project_id.to_owned(),
         ch_project_id: ch_project_id.to_owned(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     }
 }
@@ -177,9 +183,6 @@ async fn drop_sanitizer_columns(admin: &Client) {
     for user in users {
         exec(admin, &format!("DROP USER IF EXISTS `{}`", user.name)).await;
     }
-    exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
-    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows").await;
-    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal").await;
     let names: Vec<ColumnName> = admin
         .query(
             "SELECT name FROM system.columns \
@@ -199,6 +202,9 @@ async fn drop_sanitizer_columns(admin: &Client) {
         )
         .await;
     }
+    exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
+    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows").await;
+    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal").await;
     let databases: Vec<ColumnName> = admin
         .query("SELECT name FROM system.databases WHERE startsWith(name, 'turmeric_r_')")
         .fetch_all()
@@ -409,6 +415,7 @@ fn main_restrictions() -> Restrictions {
 
 #[tokio::test]
 async fn restricted_readers() {
+    let _serial = SERIAL.lock().await;
     let Some(url) = clickhouse_url() else {
         return;
     };
@@ -868,6 +875,40 @@ async fn restricted_readers() {
         4,
         "P AND Q population is nonempty and exact"
     );
+
+    // A Paths statement compiles against the surface view: the canonical
+    // projection with the sanitized `properties` and no stored property
+    // column, so the same statement runs on a surface that hides a JSON key
+    // (its sanitizer column substitutes for `properties`) and an event filter
+    // on `$pathname` stays on the JSON the view exposes, never `prop_*`.
+    let paths_insight: turmeric_query::Insight = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-10-20T00:00:00Z", "until": "2026-10-21T00:00:00Z"},
+        "interval": "day",
+        "filters": [{"source": "event", "key": "$pathname", "operator": "contains", "values": [{"type": "string", "value": "/"}]}],
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/"}, "max_steps": 2}
+    }))
+    .expect("paths insight");
+    for (surface, client) in [
+        (&main_surface, &main_client),
+        (&hiding_surface, &hiding_client),
+        (&rows_surface, &rows_client),
+    ] {
+        let paths = turmeric_query::compile(
+            &paths_insight,
+            turmeric_query::CompileContext {
+                project_id: &a.ch_project_id,
+                timezone: "UTC",
+                now: Utc::now(),
+                leaf: turmeric_query::ReadLeaf::surface(format!("`{surface}`.events")),
+            },
+        )
+        .expect("compile paths over the surface view");
+        paths
+            .execute(client)
+            .await
+            .expect("the surface view runs the paths statement");
+    }
     let expected = format!(
         "SELECT count() AS rows FROM turmeric.events WHERE project_id = '{}' \
          AND JSONHas(properties, 'env') AND JSONType(properties, 'env') = 'String' \
@@ -1449,6 +1490,7 @@ async fn restricted_readers() {
     assert_eq!(
         table_selects,
         vec![
+            "endpoint_patterns",
             "events",
             "lookup_rows",
             "lookup_tables",
@@ -1526,7 +1568,7 @@ async fn restricted_readers() {
             && grant.column.is_none())),
         "a table-wide events grant would bypass the column projection"
     );
-    assert_eq!(grants.len(), 18, "the exact closed grant set");
+    assert_eq!(grants.len(), 19, "the exact closed grant set");
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct RoleRow {
         granted_role_name: String,
@@ -1661,6 +1703,16 @@ async fn restricted_readers() {
         )
         .await,
         1
+    );
+    // Paths resolves the project's endpoint patterns through the same mirror,
+    // so a restricted reader must be able to read it under the project policy.
+    assert_eq!(
+        count(
+            &main_client,
+            "SELECT count() AS rows FROM turmeric.endpoint_patterns",
+        )
+        .await,
+        0
     );
     // The surface view exposes exactly the canonical projection; the alias is
     // not part of it.
@@ -2527,4 +2579,121 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
         denied,
         "{what} must be refused by authorization, got {error}: {sql}"
     );
+}
+
+/// A project already at the eight-surface ceiling fails closed: a ninth
+/// distinct surface and a same-authority replacement are both refused, because
+/// the ceiling counts the native users and databases that exist now and a
+/// withdrawn surface keeps its slot until it is deleted. Freeing the slot
+/// natively — what the staged `--withdraw-stale --prune` cutover does before
+/// the replacement run — is what lets the project move.
+///
+/// Every set here hides a different column, so no sanitizer column is needed:
+/// the shared materialization budget (four per project, sixteen globally) is
+/// not what this test is about.
+#[tokio::test]
+async fn a_project_at_the_surface_ceiling_fails_closed_until_a_slot_is_freed() {
+    let _serial = SERIAL.lock().await;
+    let Some(url) = clickhouse_url() else {
+        return;
+    };
+    let admin = turmeric_store::client(&url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("migrate schema");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let project = project(&format!("rsc-{suffix}"));
+    let hides = [
+        ColumnSelector::EventsUuid,
+        ColumnSelector::EventsEvent,
+        ColumnSelector::EventsDistinctId,
+        ColumnSelector::EventsSessionId,
+        ColumnSelector::EventsTs,
+        ColumnSelector::EventsClientTs,
+        ColumnSelector::EventsReceivedAt,
+        ColumnSelector::EventsRelease,
+        ColumnSelector::EventsTraceId,
+        ColumnSelector::EventsSpanId,
+    ];
+    let mut surfaces = Vec::new();
+    for (index, hidden) in hides[..8].iter().enumerate() {
+        let current = access(
+            &project,
+            Restrictions {
+                hidden_columns: vec![*hidden],
+                ..Restrictions::default()
+            },
+            &format!("sha256:ceiling-{index}"),
+            1,
+        );
+        ensure_restricted(&admin, &project, &current)
+            .await
+            .expect("provision a ceiling surface")
+            .expect("credentials");
+        surfaces.push(current);
+    }
+    let ninth = access(
+        &project,
+        Restrictions {
+            hidden_columns: vec![hides[8]],
+            ..Restrictions::default()
+        },
+        "sha256:ceiling-ninth",
+        1,
+    );
+    let error = ensure_restricted(&admin, &project, &ninth)
+        .await
+        .expect_err("a ninth surface is over the ceiling");
+    assert!(
+        matches!(error, turmeric_chaccess::Error::Capacity(_)),
+        "expected a capacity refusal, got {error}"
+    );
+    // A layout or enforcement revision gives the same authority a new
+    // username, but the old surface still holds its native slot, so the
+    // replacement is refused exactly like a ninth surface.
+    let replaced = access(
+        &project,
+        Restrictions {
+            hidden_columns: vec![hides[9]],
+            ..Restrictions::default()
+        },
+        "sha256:ceiling-replaced",
+        2,
+    );
+    let error = ensure_restricted(&admin, &project, &replaced)
+        .await
+        .expect_err("a replacement also needs a free slot");
+    assert!(
+        matches!(error, turmeric_chaccess::Error::Capacity(_)),
+        "expected a capacity refusal for the replacement, got {error}"
+    );
+    // Deleting the withdrawn surface frees the slot; the replacement then
+    // provisions. This is the native half of the staged cutover.
+    let EffectiveScope::Restricted(withdrawn) = &surfaces[0].scope else {
+        unreachable!("every ceiling surface is restricted");
+    };
+    deprovision_restricted(&admin, &project, withdrawn)
+        .await
+        .expect("free the withdrawn surface's slot");
+    ensure_restricted(&admin, &project, &replaced)
+        .await
+        .expect("the freed slot fits the replacement")
+        .expect("the replacement is a new user");
+    for current in &surfaces[1..] {
+        let EffectiveScope::Restricted(restrictions) = &current.scope else {
+            unreachable!("every ceiling surface is restricted");
+        };
+        deprovision_restricted(&admin, &project, restrictions)
+            .await
+            .expect("deprovision a ceiling surface");
+    }
+    let EffectiveScope::Restricted(restrictions) = &replaced.scope else {
+        unreachable!("the replacement is restricted");
+    };
+    deprovision_restricted(&admin, &project, restrictions)
+        .await
+        .expect("deprovision the replacement");
 }

@@ -158,3 +158,32 @@ fn documents_round_trip_as_typed_json() {
         })
     );
 }
+
+#[test]
+fn an_owner_claim_is_three_valued_and_absent_stays_absent() {
+    let document = json!({
+        "definition": {"source": {"source": "group", "group_type": "account", "key": "plan"}, "value_type": "bool"},
+        "rows": {}
+    });
+
+    // Absent keeps the stored owner and must not come back as an explicit release.
+    let absent = parse(document.clone());
+    assert_eq!(absent.managed_by, None);
+    let stored = serde_json::to_value(&absent).unwrap();
+    assert!(stored.get("managed_by").is_none(), "{stored}");
+    assert_eq!(stored, document);
+
+    // `null` is a release and survives a round trip as one.
+    let mut release = document.clone();
+    release["managed_by"] = Value::Null;
+    let released = parse(release.clone());
+    assert_eq!(released.managed_by, Some(None));
+    assert_eq!(serde_json::to_value(&released).unwrap(), release);
+
+    // A string is a claim.
+    let mut claim = document;
+    claim["managed_by"] = json!("opentofu");
+    let claimed = parse(claim.clone());
+    assert_eq!(claimed.managed_by, Some(Some("opentofu".to_owned())));
+    assert_eq!(serde_json::to_value(&claimed).unwrap(), claim);
+}

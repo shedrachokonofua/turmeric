@@ -7,10 +7,37 @@ use crate::{DateRange, InsightError, RangeUnit};
 /// Trusted request context, never taken from the insight document. `project_id`
 /// is the authenticated project's ch_project_id, `timezone` its stored setting.
 /// `now` is captured once by the caller and makes relative windows reproducible.
+/// `leaf` is the events leaf the compiled statement reads: the base table for
+/// the project reader, the surface view of a restricted reader.
 pub struct CompileContext<'a> {
     pub project_id: &'a str,
     pub timezone: &'a str,
     pub now: DateTime<Utc>,
+    pub leaf: ReadLeaf,
+}
+
+/// The events leaf a compiled statement reads. The project reader reads the
+/// base table with the compiler-owned stored property columns; a restricted
+/// reader is granted neither, and reads its surface view, which exposes the
+/// sanitized `properties` under the canonical name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadLeaf {
+    /// The qualified surface view, quoted for SQL, of a restricted reader.
+    pub surface: Option<String>,
+}
+
+impl ReadLeaf {
+    /// The leaf of a restricted reader whose surface view is `view`.
+    pub fn surface(view: String) -> Self {
+        Self {
+            surface: Some(view),
+        }
+    }
+
+    /// Whether the leaf carries the stored property columns.
+    pub(crate) fn stored(&self) -> bool {
+        self.surface.is_none()
+    }
 }
 
 /// Typed named parameters. Timestamps are epoch milliseconds, not SQL literals.
