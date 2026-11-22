@@ -75,8 +75,12 @@ function redactJsonOAuth(s: string): string {
 // still encoded, and EMAIL's class accepts a raw `%` and would swallow it),
 // then JWTs, cards and digit runs.
 export function redactText(input: string): string {
-  const masked = redactJsonOAuth(input);
-  return applyTextRules(applyEdits(masked, oauthEdits(masked, true, isJson(masked))));
+  return textFloor(redactJsonOAuth(input));
+}
+// The text floor over a JSON-masked value: the OAuth value spans, then the
+// text rules.
+function textFloor(s: string): string {
+  return applyTextRules(applyEdits(s, oauthEdits(s, true, isJson(s))));
 }
 function applyTextRules(s: string): string {
   return redactEncoded(s).replace(EMAIL, "[REDACTED:email]").replace(JWT, "[REDACTED:jwt]")
@@ -94,7 +98,7 @@ function applyTextRules(s: string): string {
 export function redactUrl(input: string): string {
   const masked = redactJsonOAuth(input);
   const json = isJson(masked);
-  return applyTextRules(applyEdits(masked, [...userinfoEdits(masked, false, json), ...oauthEdits(masked, false, json)]));
+  return applyTextRules(applyEdits(masked, oauthEdits(masked, false, json, userinfoEdits(masked, false, json))));
 }
 
 // `%40` is an encoded `@`, and a raw `@` whose domain contains an encoded byte
@@ -162,7 +166,7 @@ function userinfoEdits(s: string, header: boolean, json: boolean): Edit[] {
     let end = slashes + 2;
     for (; end < s.length; end++) {
       const c = s[end] ?? "";
-      if ((c === "/" || c === "?" || c <= " " || header && (c === '"' || c === "#") || json && c === '"') && !(json && c === '"' && oddSlash(s, end))) break;
+      if (c === "/" || c === "?" || c <= " " || (c === '"' && (header || json) && !(json && oddSlash(s, end))) || (c === "#" && header)) break;
     }
     const at = s.lastIndexOf("@", end - 1);
     if (at > slashes + 1) edits.push([slashes + 2, at + 1, false]);
@@ -185,18 +189,14 @@ function opens(s: string, slashes: number): boolean {
 function isJson(s: string): boolean {
   try { JSON.parse(s); return true; } catch { return false; }
 }
-// The end of a JSON object field that follows a comma at `from`, or zero. A
-// value followed by such a field ends before it, so a later field is not
-// consumed; a raw URL value runs to `&` or `#` instead, so a comma and an
-// object inside it stay covered.
-function jsonField(s: string, from: number): number {
-  if (s[from] !== ",") return 0;
-  let i = space(s, from + 1);
-  if (s[i] !== "{") return 0;
-  i = space(s, i + 1);
-  const keyEnd = closeQuote(s, i);
-  if (!keyEnd) return 0;
-  return s[space(s, keyEnd)] === ":" ? keyEnd : 0;
+// A JSON object field (`{"key":`) starting at the comma. A value followed by
+// such a field ends before it, so a later field is not consumed; a raw URL
+// value runs to `&` or `#` instead, so a comma and an object inside it stay
+// covered.
+const JSON_FIELD = /,[ \t\n\r]*\{[ \t\n\r]*"(?:[^"\\]|\\.)*"[ \t\n\r]*:/y;
+function jsonField(s: string, at: number): boolean {
+  JSON_FIELD.lastIndex = at;
+  return JSON_FIELD.test(s);
 }
 
 // The OAuth value spans in the query and fragment. A key may start the input,
@@ -209,8 +209,7 @@ function jsonField(s: string, from: number): number {
 // is not consumed; inside a JSON value an unescaped `"` ends it too. An empty
 // value is a span of zero width, so `code=&page=2` redacts the value and keeps
 // the rest.
-function oauthEdits(s: string, text: boolean, json: boolean): Edit[] {
-  const edits: Edit[] = [];
+function oauthEdits(s: string, text: boolean, json: boolean, edits: Edit[] = []): Edit[] {
   let copied = 0;
   const atKey = (start: number): void => {
     if (start < copied || start >= s.length) return;
@@ -222,9 +221,8 @@ function oauthEdits(s: string, text: boolean, json: boolean): Edit[] {
     for (let at = value; at < s.length; ) {
       const c = s[at] ?? "";
       if (c === "&" || c === "#" || text && WS.includes(c) || json && c === '"' && !oddSlash(s, at)) { end = at; break; }
-      const gap = text || json ? jsonField(s, at) : 0;
-      if (gap > at) { end = at; break; }
-      at = gap || at + 1;
+      if ((text || json) && jsonField(s, at)) { end = at; break; }
+      at++;
     }
     edits.push([value, end, true]);
     copied = end;
@@ -304,8 +302,8 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
     if (DENIED_HEADERS.test(name)) { out[name] = "[REDACTED:header]"; continue; }
     const masked = redactJsonOAuth(value);
     const json = isJson(masked);
-    const unioned = applyEdits(masked, [...userinfoEdits(masked, true, json), ...oauthEdits(masked, false, true)]);
-    out[name] = applyTextRules(applyEdits(unioned, oauthEdits(unioned, true, isJson(unioned))));
+    const unioned = applyEdits(masked, oauthEdits(masked, false, true, userinfoEdits(masked, true, json)));
+    out[name] = textFloor(unioned);
   }
   return out;
 }

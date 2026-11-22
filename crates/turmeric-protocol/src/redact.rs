@@ -405,49 +405,39 @@ fn escaped(input: &str, at: usize) -> bool {
     slashes % 2 == 1
 }
 
-/// The end of a JSON object field that follows a comma at `rest`, or zero.
-/// Used only while scanning a recognized JSON value: a raw URL value runs to
-/// `&` or `#`, so a comma and an object inside it stay covered.
-fn json_gap(rest: &str) -> usize {
-    let bytes = rest.as_bytes();
-    if bytes.first() != Some(&b',') {
-        return 0;
+/// A JSON object field (`{"key":`) starting at the comma at `rest`. A value
+/// followed by such a field ends before it, so a later field is not consumed;
+/// a raw URL value runs to `&` or `#` instead, so a comma and an object
+/// inside it stay covered.
+fn json_field(rest: &str) -> bool {
+    let b = rest.as_bytes();
+    let ws = |mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    if b.first() != Some(&b',') {
+        return false;
     }
-    let mut i = 1;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
+    let mut i = ws(1);
+    if b.get(i) != Some(&b'{') {
+        return false;
     }
-    if bytes.get(i) != Some(&b'{') {
-        return 0;
+    i = ws(i + 1);
+    if b.get(i) != Some(&b'"') {
+        return false;
     }
     i += 1;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'"') {
-        return 0;
-    }
-    i += 1;
-    while i < bytes.len() {
-        match bytes[i] {
+    while i < b.len() {
+        match b[i] {
             b'\\' => i += 2,
             b'"' => break,
             _ => i += 1,
         }
     }
-    if i >= bytes.len() {
-        return 0;
-    }
-    let key_end = i + 1;
-    i = key_end;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b':') {
-        key_end
-    } else {
-        0
-    }
+    i += 1;
+    b.get(ws(i)) == Some(&b':')
 }
 
 /// A complete JSON value. Only those are bounded at a quote, so a quote inside
@@ -532,16 +522,11 @@ fn oauth_span_at(
             value_end = value_start + off;
             break;
         }
-        if text || json {
-            let gap = json_gap(&rest[off..]);
-            if gap > 0 && rest.as_bytes().get(off + gap - 1) == Some(&b'"') {
-                value_end = value_start + off;
-                break;
-            }
-            off += gap.max(c.len_utf8()).max(1);
-        } else {
-            off += c.len_utf8().max(1);
+        if (text || json) && json_field(&rest[off..]) {
+            value_end = value_start + off;
+            break;
         }
+        off += c.len_utf8().max(1);
     }
     edits.push(Edit {
         start: value_start,
