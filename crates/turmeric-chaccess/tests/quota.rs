@@ -35,6 +35,8 @@ fn project(ch_project_id: &str) -> Project {
         slug: ch_project_id.to_owned(),
         name: ch_project_id.to_owned(),
         ch_project_id: ch_project_id.to_owned(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     }
 }
@@ -72,6 +74,35 @@ async fn exhausted_project_budget_does_not_fail_another_project() {
         .expect("migrate schema");
 
     let suffix = Uuid::new_v4().simple().to_string();
+    // A quota created before the keyed repair has the same limits but no key.
+    // The fast path must compare the key too and rewrite it, or every reader
+    // shares one bucket.
+    let seed = project(&format!("quo-{suffix}-seed"));
+    turmeric_chaccess::ensure_project(&admin, &seed)
+        .await
+        .expect("create the shared quota");
+    admin
+        .query("ALTER QUOTA turmeric_ro NOT KEYED")
+        .execute()
+        .await
+        .expect("unkey the shared quota");
+    turmeric_chaccess::ensure_project(&admin, &seed)
+        .await
+        .expect("repair the shared quota");
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Keyed {
+        keys: Vec<String>,
+    }
+    let repaired: Keyed = admin
+        .query(
+            "SELECT arrayMap(key -> toString(key), keys) AS keys \
+             FROM system.quotas WHERE name = 'turmeric_ro'",
+        )
+        .fetch_one()
+        .await
+        .expect("read the shared quota key");
+    assert_eq!(repaired.keys, ["user_name"]);
+
     let a = project(&format!("quo-{suffix}a"));
     let b = project(&format!("quo-{suffix}b"));
     // Three queries per interval for each reader. Row and byte limits keep

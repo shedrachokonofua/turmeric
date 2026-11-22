@@ -110,10 +110,12 @@ pub async fn put(
         to_bytes(request.into_body(), MAX_MAP_BYTES),
     )
     .await
-    .map_err(|_| Problem {
-        status: StatusCode::REQUEST_TIMEOUT,
-        title: "Request Timeout",
-        detail: "sourcemap upload timed out".into(),
+    .map_err(|_| {
+        Problem::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "Request Timeout",
+            "sourcemap upload timed out",
+        )
     })?
     .map_err(|error| {
         use std::error::Error as _;
@@ -121,11 +123,11 @@ pub async fn put(
             .source()
             .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
         {
-            Problem {
-                status: StatusCode::PAYLOAD_TOO_LARGE,
-                title: "Content Too Large",
-                detail: format!("sourcemap exceeds {MAX_MAP_BYTES} bytes"),
-            }
+            Problem::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Content Too Large",
+                format!("sourcemap exceeds {MAX_MAP_BYTES} bytes"),
+            )
         } else {
             Problem::bad_request("cannot read sourcemap upload")
         }

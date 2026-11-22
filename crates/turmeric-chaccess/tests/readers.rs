@@ -32,6 +32,8 @@ fn project(id: &str) -> Project {
         slug: id.into(),
         name: id.into(),
         ch_project_id: id.into(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     }
 }

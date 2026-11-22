@@ -891,6 +891,8 @@ async fn provision_salt(
         slug: id.clone(),
         name: id.clone(),
         ch_project_id: id.clone(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     };
     let credentials = turmeric_chaccess::ensure_project(admin, &project)
@@ -2069,6 +2071,8 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             slug: other.clone(),
             name: other.clone(),
             ch_project_id: other.clone(),
+            version: 1,
+            managed_by: None,
             created_at: Utc::now(),
         };
         turmeric_chaccess::ensure_project(&admin, &record)

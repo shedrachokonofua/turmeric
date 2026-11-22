@@ -4,7 +4,8 @@
 
 use serde_json::{Value, json};
 use turmeric_control::{
-    Actor, Control, Error, NewApiToken, NewProject, Principal, ProjectSettings, Role, Scope,
+    Actor, Control, Error, NewApiToken, NewProject, Precondition, Principal, ProjectSettings, Role,
+    Scope,
 };
 use turmeric_query::{AccessSubject, ColumnSelector, EffectiveScope, KeySelector};
 use uuid::Uuid;
@@ -1302,7 +1303,13 @@ async fn removing_a_member_keeps_history_but_cannot_resolve_it() {
         .await
         .expect("assign policy");
     f.control
-        .remove_member(f.org, f.second_member, &Actor::Platform)
+        .remove_member(
+            f.org,
+            f.second_member,
+            &Precondition::unconditional(),
+            false,
+            &Actor::Platform,
+        )
         .await
         .expect("remove member with binding history");
     assert!(f.control.authenticate(&token.plaintext).await.is_err());
@@ -1326,6 +1333,26 @@ async fn removing_a_member_keeps_history_but_cannot_resolve_it() {
         f.control.resolve_effective_access(&orphan, f.project).await,
         Err(Error::NotFound("member"))
     ));
+    assert!(
+        matches!(
+            f.control
+                .assign_access_policy(
+                    f.project,
+                    AccessSubject::Member(f.second_member),
+                    created.id,
+                    &Actor::Platform,
+                )
+                .await,
+            Err(Error::NotFound("member"))
+        ),
+        "a removed member must not accept a new assignment"
+    );
+    let bindings = f
+        .control
+        .access_policy_bindings(f.project, AccessSubject::Member(f.second_member))
+        .await
+        .expect("binding history is unchanged");
+    assert_eq!(bindings.len(), 1);
 }
 
 #[tokio::test]

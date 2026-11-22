@@ -1469,6 +1469,8 @@ mod tests {
             slug: "acme".into(),
             name: "Acme".into(),
             ch_project_id: "acme-web".into(),
+            version: 1,
+            managed_by: None,
             created_at: chrono::Utc::now(),
         }
     }

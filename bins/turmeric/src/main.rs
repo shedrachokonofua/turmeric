@@ -244,6 +244,9 @@ struct SigningKeyRotateArgs {
     /// Project UUID.
     #[arg(long)]
     project: Uuid,
+    /// Owner marker when the project or its active key is managed by an IaC tool.
+    #[arg(long)]
+    managed_by: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -433,8 +436,14 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                 BootstrapCommand::SigningKey {
                     command: SigningKeyCommand::Rotate(args),
                 } => {
+                    let pre = match args.managed_by {
+                        Some(owner) => {
+                            turmeric_control::Precondition::unconditional().with_marker(&owner)
+                        }
+                        None => turmeric_control::Precondition::unconditional(),
+                    };
                     let key = control
-                        .rotate_signing_key(args.project, &Actor::Platform)
+                        .rotate_signing_key(args.project, None, &pre, &Actor::Platform)
                         .await?;
                     tracing::info!(
                         event = "bootstrap.signing_key.rotated",

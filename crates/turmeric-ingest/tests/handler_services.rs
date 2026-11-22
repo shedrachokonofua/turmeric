@@ -809,6 +809,7 @@ async fn a_removed_origin_is_403_while_the_gate_is_full() {
                 origins: Some(vec!["https://moved.test".into()]),
                 ..Default::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &turmeric_control::Actor::Platform,
         )
         .await

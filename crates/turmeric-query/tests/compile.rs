@@ -96,6 +96,8 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         slug: a.clone(),
         name: a.clone(),
         ch_project_id: a.clone(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     };
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)

@@ -165,7 +165,7 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
     expect(await probe(retained, session)).toBe(200);
     expect(await probe(current, session)).toBe(200);
 
-    const revoke = await request.post(`${API}/api/v1/projects/${projectB}/signing-keys/${oldKid}/revoke`, { headers: { Authorization: `Bearer ${tokenB}` } });
+    const revoke = await request.post(`${API}/api/v1/projects/${projectB}/signing-keys/${oldKid}/revoke`, { headers: { Authorization: `Bearer ${tokenB}`, "If-Match": "*" } });
     expect(revoke.status()).toBe(204);
     await delay(INGEST_CACHE_TTL_MS + 5_000);
     expect(await probe(retained, session)).toBe(401);
@@ -177,10 +177,10 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
     expect(cap).toBeGreaterThan(0);
     detail.settings.max_events_per_day = cap;
     const patched = await request.patch(`${API}/api/v1/projects/${projectB}`, {
-      headers: { Authorization: `Bearer ${tokenB}` },
+      headers: { Authorization: `Bearer ${tokenB}`, "If-Match": "*" },
       data: { settings: detail.settings },
     });
-    expect(patched.status()).toBe(204);
+    expect(patched.status()).toBe(200);
     await delay(INGEST_CACHE_TTL_MS + 5_000);
 
     const projectA = Number((await clickhouse(`SELECT count() n FROM turmeric.events WHERE project_id='${PROJECT.slug}'`))[0]?.n ?? 0);
