@@ -214,6 +214,17 @@ impl RetiredEntry {
         }
     }
 
+    fn from_descriptor(descriptor: &RestrictedDescriptor) -> Self {
+        Self {
+            project_id: descriptor.project_id,
+            user: descriptor.user.clone(),
+            authority_revision: descriptor.authority_revision,
+            restriction_digest: descriptor.restriction_digest.clone(),
+            schema_revision: descriptor.schema_revision,
+            sources: descriptor.sources.clone(),
+        }
+    }
+
     fn descriptor(&self, project: &str, authority_id: &str) -> RestrictedDescriptor {
         RestrictedDescriptor {
             project: project.to_owned(),
@@ -563,11 +574,24 @@ impl ReaderManifest {
     /// Checks that publishing all of `descriptors` with one generated
     /// password can still fit the document, without mutating this manifest or
     /// minting a credential. The check is cumulative: several authorities of
-    /// one surface must fit together, not one at a time.
+    /// one surface must fit together, not one at a time. The trial carries
+    /// both sides of a replacement: a live entry for the same project and
+    /// authority whose username differs is retired before the new descriptor
+    /// is set, exactly as `sync_project` publishes it.
     pub fn ensure_room_for_restricted(&self, descriptors: &[RestrictedDescriptor]) -> Result<()> {
         let mut trial = self.duplicate();
         let password = "x".repeat(crate::GENERATED_PASSWORD_BYTES);
         for descriptor in descriptors {
+            if let Some(previous) = trial
+                .restricted_descriptors(&descriptor.project)
+                .into_iter()
+                .find(|previous| {
+                    previous.authority_id == descriptor.authority_id
+                        && previous.user != descriptor.user
+                })
+            {
+                trial.retire_displaced(&previous)?;
+            }
             trial.set_restricted(descriptor, &password)?;
         }
         trial.to_bytes().map(|_| ())
@@ -738,10 +762,88 @@ impl ReaderManifest {
         let Some(entries) = self.retired.get_mut(&descriptor.project) else {
             return;
         };
+        // A displaced surface is keyed by its username; one removed with its
+        // authority is keyed by that authority id.
         entries.remove(&descriptor.authority_id);
+        entries.remove(&descriptor.user);
         if entries.is_empty() {
             self.retired.remove(&descriptor.project);
         }
+    }
+
+    /// Records the surface a replacement displaces, so `--prune` can drop it.
+    ///
+    /// A schema-revision change keeps the authority id and gives the
+    /// restriction a new username. The live entry is then overwritten by that
+    /// id, which would lose the old username. The retired queue keeps it under
+    /// the username, the identity prune drops, rather than the authority id it
+    /// shares with the replacement.
+    pub fn retire_displaced(&mut self, descriptor: &RestrictedDescriptor) -> Result<()> {
+        let existing = self.restricted_len() + self.retired_len();
+        let retired = self.retired.entry(descriptor.project.clone()).or_default();
+        if !retired.contains_key(&descriptor.user) && existing >= MAX_RESTRICTED_ENTRIES {
+            return Err(Error::Readers(format!(
+                "reader manifest already has {MAX_RESTRICTED_ENTRIES} restricted and retired \
+                 descriptors"
+            )));
+        }
+        retired.insert(
+            descriptor.user.clone(),
+            RetiredEntry::from_descriptor(descriptor),
+        );
+        self.check_total_bound()
+    }
+
+    /// Withdraws one published surface: its credential stops being served and
+    /// the surface moves to the retired queue, keyed by its username.
+    ///
+    /// This is the controlled first stage of replacing a surface the running
+    /// provisioner no longer builds — a layout or enforcement revision change
+    /// gives the same authority a new username. The native objects are left
+    /// alone, so the surface still occupies its capacity slot until `--prune`
+    /// deletes it; nothing here frees capacity or deletes a credential that is
+    /// still published. The bound is checked before the live entry is removed,
+    /// so a full document changes nothing. `None` means no published entry had
+    /// that username.
+    pub fn withdraw_surface(
+        &mut self,
+        ch_project_id: &str,
+        user: &str,
+    ) -> Result<Option<RestrictedDescriptor>> {
+        let found = self.restricted.get(ch_project_id).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(_, entry)| entry.user == user)
+                .map(|(authority_id, entry)| (authority_id.clone(), entry.clone()))
+        });
+        let Some((authority_id, entry)) = found else {
+            return Ok(None);
+        };
+        let descriptor = entry.descriptor(ch_project_id, &authority_id);
+        let already_retired = self
+            .retired
+            .get(ch_project_id)
+            .is_some_and(|entries| entries.contains_key(user));
+        if !already_retired && self.restricted_len() + self.retired_len() >= MAX_RESTRICTED_ENTRIES
+        {
+            return Err(Error::Readers(format!(
+                "reader manifest already has {MAX_RESTRICTED_ENTRIES} restricted and retired \
+                 descriptors"
+            )));
+        }
+        let entries = self
+            .restricted
+            .get_mut(ch_project_id)
+            .expect("the project map was present");
+        entries.remove(&authority_id);
+        if entries.is_empty() {
+            self.restricted.remove(ch_project_id);
+        }
+        self.retired
+            .entry(ch_project_id.to_owned())
+            .or_default()
+            .insert(user.to_owned(), RetiredEntry::from_entry(&entry));
+        Ok(Some(descriptor))
     }
 
     /// The nonsecret descriptor bootstrap published for this exact access
@@ -1245,6 +1347,14 @@ impl ReadCapability {
         &self.project
     }
 
+    /// The event view a restricted reader compiles against, or `None` for the
+    /// project reader's base-table leaf.
+    pub fn events_view(&self) -> Option<String> {
+        self.descriptor
+            .as_ref()
+            .map(|descriptor| descriptor.events_view())
+    }
+
     /// The authorized control-plane project id when the capability was issued
     /// through [`ReaderFactory::capability`].
     pub fn project_id(&self) -> Option<Uuid> {
@@ -1569,6 +1679,58 @@ mod tests {
         assert!(byte_full.ensure_room_for_restricted(&[descriptor]).is_err());
     }
 
+    /// A same-authority replacement publishes the retired entry as well as the
+    /// new one. The preflight must count both: a document where the
+    /// replacement alone still fits, but the replacement plus the retired
+    /// entry does not, has to refuse before any native surface is created.
+    #[test]
+    fn replacement_preflight_counts_the_retired_entry_it_publishes() {
+        let project_id = Uuid::new_v4();
+        let effective = access(project_id, 3);
+        let replacement = descriptor(project_id, &effective);
+        let mut displaced = replacement.clone();
+        displaced.schema_revision = crate::RESTRICTED_SCHEMA_REVISION - 1;
+        displaced.user = "turmeric_r_previous".into();
+        displaced.sources.events = "turmeric_r_previous.events".into();
+        assert_ne!(displaced.user, replacement.user);
+        assert_eq!(displaced.authority_id, replacement.authority_id);
+
+        // The retired entry a replacement adds is small, so project-password
+        // padding (one entry per project) cannot land inside its width. The
+        // digest is serialized verbatim and is not re-checked on the way out,
+        // so lengthening it places the document a few bytes under the limit:
+        // the replacement, which overwrites the displaced entry, still fits,
+        // and the retired copy of that entry pushes it over.
+        let mut manifest = ReaderManifest::empty();
+        manifest
+            .set_restricted(&displaced, "secret")
+            .expect("the displaced entry fits on its own");
+        let room = MAX_MANIFEST_BYTES - manifest.to_bytes().expect("baseline").len();
+        displaced
+            .restriction_digest
+            .push_str(&"ab".repeat(room / 2));
+        let mut manifest = ReaderManifest::empty();
+        manifest
+            .set_restricted(&displaced, "secret")
+            .expect("the padded displaced entry fits");
+        let slack = MAX_MANIFEST_BYTES - manifest.to_bytes().expect("padded").len();
+        assert!(
+            slack < 64,
+            "the padding should leave only a few spare bytes, left {slack}"
+        );
+
+        let replacement_only = ReaderManifest::empty();
+        replacement_only
+            .ensure_room_for_restricted(std::slice::from_ref(&replacement))
+            .expect("the replacement alone still fits");
+        let error = manifest
+            .ensure_room_for_restricted(std::slice::from_ref(&replacement))
+            .expect_err("the replacement plus its retired entry does not fit")
+            .to_string();
+        assert!(error.contains("limit"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
     #[test]
     fn selection_requires_a_ready_matching_descriptor_and_never_falls_back() {
         let project_id = Uuid::new_v4();
@@ -1738,5 +1900,47 @@ mod tests {
         assert_eq!(loaded.project_password("acme-web"), Some("project-secret"));
         assert!(ReaderManifest::load(Path::new("/no/such/readers.json")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A schema-revision change keeps the authority id and changes the
+    /// username. Publishing the new descriptor must keep the old username in
+    /// the retired queue, keyed so `--prune` can drop that surface.
+    #[test]
+    fn a_revision_bump_retires_the_displaced_surface() {
+        let project_id = Uuid::new_v4();
+        let effective = access(project_id, 3);
+        let mut previous = descriptor(project_id, &effective);
+        previous.schema_revision = crate::RESTRICTED_SCHEMA_REVISION - 1;
+        previous.user = "turmeric_r_previous".into();
+        previous.sources.events = "turmeric_r_previous.events".into();
+        let current = descriptor(project_id, &effective);
+        assert_ne!(
+            previous.user, current.user,
+            "the revision changes the username"
+        );
+        assert_eq!(previous.authority_id, current.authority_id);
+
+        let mut manifest = ReaderManifest::empty();
+        manifest.set_restricted(&previous, "old-secret").unwrap();
+        manifest.retire_displaced(&previous).unwrap();
+        manifest.set_restricted(&current, "new-secret").unwrap();
+
+        let retired = manifest.retired_descriptors();
+        assert!(
+            retired
+                .iter()
+                .any(|descriptor| descriptor.user == "turmeric_r_previous"),
+            "the displaced surface stays recorded: {retired:?}"
+        );
+        let live = manifest.restricted_descriptors("acme-web");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].user, current.user);
+        manifest.forget_retired(&previous);
+        assert!(
+            manifest
+                .retired_descriptors()
+                .iter()
+                .all(|descriptor| descriptor.user != "turmeric_r_previous")
+        );
     }
 }

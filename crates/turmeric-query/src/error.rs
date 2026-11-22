@@ -84,6 +84,41 @@ pub enum InsightError {
         "event name {name:?} uses the reserved `virtual:` prefix; use a virtual_event or action series"
     )]
     ReservedEventName { name: String },
+    #[error(
+        "path cleaning rule {index} pattern {pattern:?} is not a valid RE2-compatible regex: {detail}"
+    )]
+    PathPattern {
+        index: usize,
+        pattern: String,
+        detail: String,
+    },
+    #[error(
+        "path cleaning rule {index} alias {alias:?} is not a valid replacement: a backslash must be followed by a digit 1 to 9 or another backslash"
+    )]
+    PathAlias { index: usize, alias: String },
+    #[error("path max_steps must be between 1 and {max}, found {max_steps}")]
+    PathSteps { max_steps: u32, max: u32 },
+    #[error("a path takes at most {max} {list}, found {found}")]
+    PathRules {
+        list: &'static str,
+        found: usize,
+        max: usize,
+    },
+    /// A project saves more live endpoint patterns than a path query applies.
+    #[error("a project keeps at most {max} saved endpoint patterns, found {found}")]
+    SavedPatternLimit { found: usize, max: usize },
+    /// The cleaning rules together could multiply a page label past the limit.
+    #[error("path cleaning rules could expand a label {expansion} times; at most {max} is allowed")]
+    PathExpansion { expansion: u64, max: u64 },
+    /// A path point names a value longer than a stored step label can be, so
+    /// no step could ever match it and the anchor would silently select
+    /// nothing.
+    #[error("path {point} value is {found} bytes; a step label is at most {max}")]
+    PathPointLabel {
+        point: &'static str,
+        found: usize,
+        max: usize,
+    },
 }
 
 impl From<serde_json::Error> for InsightError {
@@ -112,6 +147,13 @@ impl InsightError {
             Self::ExclusionStep { .. } => "exclusion-step",
             Self::RetentionBrackets { .. } => "retention-brackets",
             Self::PathAnchor => "path-anchor",
+            Self::PathPattern { .. } => "path-pattern",
+            Self::PathAlias { .. } => "path-alias",
+            Self::PathSteps { .. } => "path-steps",
+            Self::PathRules { .. } => "path-rules",
+            Self::SavedPatternLimit { .. } => "saved-pattern-limit",
+            Self::PathExpansion { .. } => "path-expansion",
+            Self::PathPointLabel { .. } => "path-point-label",
             Self::PathAliasGroup { .. } => "path-alias-group",
             Self::SamplingFactor { .. } => "sampling-factor",
             Self::TopLimit { .. } => "top-limit",
@@ -144,6 +186,20 @@ impl InsightError {
             Self::ExclusionStep { .. } => vec!["/insight/exclusions"],
             Self::RetentionBrackets { .. } => vec!["/insight/brackets"],
             Self::PathAnchor => vec!["/insight"],
+            Self::PathPattern { .. } | Self::PathAlias { .. } => vec!["/insight/cleaning"],
+            Self::PathSteps { .. } => vec!["/insight/max_steps"],
+            Self::PathRules { list, .. } => vec![if *list == "cleaning rules" {
+                "/insight/cleaning"
+            } else {
+                "/insight/endpoint_patterns"
+            }],
+            Self::SavedPatternLimit { .. } => vec!["/insight"],
+            Self::PathExpansion { .. } => vec!["/insight/cleaning"],
+            Self::PathPointLabel { point, .. } => vec![if *point == "start" {
+                "/insight/start"
+            } else {
+                "/insight/end"
+            }],
             Self::PathAliasGroup { index, .. } => {
                 // The index is carried in the detail; the pointer stays the list.
                 let _ = index;

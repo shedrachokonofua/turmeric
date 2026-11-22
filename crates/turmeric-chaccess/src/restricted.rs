@@ -54,7 +54,7 @@
 //!   the `events` view plus ungranted support objects (`person_pass_source`,
 //!   `person_pass` and `person_pass_secret` when needed). The reader is
 //!   granted column-level `SELECT` on the canonical fourteen-column
-//!   event projection, full `SELECT` on the four definition mirrors it needs to
+//!   event projection, full `SELECT` on the five definition mirrors it needs to
 //!   resolve definitions under the same project policies, `SELECT` on the
 //!   surface view, and `dictGet` on the project identity dictionary plus the
 //!   surface person dictionary. The unrestricted shared role is never granted.
@@ -132,7 +132,7 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
@@ -148,11 +148,12 @@ pub const PROJECT_QUOTA_PREFIX: &str = "turmeric_rq_";
 
 /// Definition mirrors the compiler reads for definitions; they carry no
 /// restricted values, only the project guard applies.
-const MIRRORS: [&str; 4] = [
+const MIRRORS: [&str; 5] = [
     "virtual_events",
     "property_rules",
     "lookup_tables",
     "lookup_rows",
+    "endpoint_patterns",
 ];
 
 /// How long a `person_pass` dictionary may serve a loaded value, in seconds.
@@ -201,6 +202,13 @@ impl RestrictedDescriptor {
     /// The surface database name (also the user and row-policy name).
     pub fn surface(&self) -> &str {
         &self.user
+    }
+
+    /// The qualified, quoted name of the surface's event view: the canonical
+    /// projection a restricted reader compiles against, with the sanitized
+    /// `properties` and no stored property column.
+    pub fn events_view(&self) -> String {
+        format!("{}.events", ident(self.surface()))
     }
 
     /// Whether this descriptor still describes `access` for `ch_project_id`:
@@ -546,6 +554,7 @@ fn person_terms(predicates: &[&PropertyFilter], json: &str) -> Result<Vec<String
             &effective.key,
             &effective,
             FilterSource::Person,
+            true,
             &mut literal_parameter,
         )?;
         terms.push(if negated {
@@ -577,6 +586,7 @@ fn events_policy_using(
             &filter.key,
             filter,
             FilterSource::Event,
+            true,
             &mut literal_parameter,
         )?;
         parts.push(format!("({predicate})"));
@@ -1030,12 +1040,27 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     if dictionary == 0 {
         return Ok(());
     }
-    admin
+    // A deprovision running concurrently with another provisioner's
+    // `CREATE OR REPLACE DICTIONARY` can observe the dictionary between the
+    // drop and the recreate. Reloading a dictionary that no longer exists is
+    // not this surface's failure: the next provision recreates it.
+    if let Err(error) = admin
         .query(&format!(
             "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
         ))
         .execute()
-        .await?;
+        .await
+    {
+        let message = error.to_string();
+        if !message.contains("not found") {
+            return Err(Error::ClickHouse(error));
+        }
+        tracing::info!(
+            event = "chaccess.restricted.hidden_keys.reload_skipped",
+            surface = %surface,
+            "hidden-key dictionary disappeared before reload; leaving it for the next provision"
+        );
+    }
     Ok(())
 }
 
@@ -1506,6 +1531,12 @@ pub async fn ensure_restricted(
 
 /// Refuses a new surface before any shared-table DDL when the hard global or
 /// per-project ceiling is reached. Existing surfaces may always be re-asserted.
+///
+/// The counts are of native objects that exist now, so a surface that is
+/// retired in the document but not yet pruned still occupies its slot: the cap
+/// bounds ClickHouse users and databases, not credentials. A replacement that
+/// would cross it has to free the slot first, by withdrawing and pruning the
+/// surface it replaces.
 async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &str) -> Result<()> {
     let total = count(
         admin,
@@ -1893,7 +1924,7 @@ async fn ensure_restricted_impl(
 type GrantKey = (String, Option<String>, Option<String>, Option<String>);
 
 /// The exactly closed explicit-grant set of a surface reader: column-level
-/// event reads, the four definition mirrors, the surface view, and only the
+/// event reads, the five definition mirrors, the surface view, and only the
 /// two dictionary `dictGet` privileges its row policy and surface need.
 fn expected_grants(
     ch_project_id: &str,
@@ -2318,7 +2349,28 @@ pub async fn deprovision_restricted_descriptor(
     deprovision_surface(admin, project, &descriptor.user).await
 }
 
+/// Test seam: `TURMERIC_TEST_FAIL_DEPROVISION=1` makes the next
+/// `deprovision_surface` fail before it drops anything. The real CLI cannot be
+/// made to fail a prune partway through, and the retry contract needs that
+/// failure, so the lifecycle test sets it for one invocation. It is consumed
+/// on first use so a later prune in the same process is real.
+fn fail_deprovision_once() -> bool {
+    static ARMED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("TURMERIC_TEST_FAIL_DEPROVISION").is_ok());
+    if !*ARMED {
+        return false;
+    }
+    static CONSUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !CONSUMED.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn deprovision_surface(admin: &Client, project: &Project, surface: &str) -> Result<()> {
+    if fail_deprovision_once() {
+        return Err(Error::Readers(
+            "test seam: deprovision interrupted before any object was dropped".to_owned(),
+        ));
+    }
+
     admin
         .query(&format!("DROP USER IF EXISTS {}", ident(surface)))
         .execute()

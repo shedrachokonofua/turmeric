@@ -131,6 +131,43 @@ impl AppState {
             })
     }
 
+    /// Re-verify an issued capability against the current mount and the
+    /// principal's current effective access. Execution and result-delivery
+    /// owners call it before executing and before delivering (spec §10), so an
+    /// already-issued client cannot return rows across a later withdrawal,
+    /// replacement or revocation.
+    pub async fn revalidate_read(
+        &self,
+        project: &turmeric_control::Project,
+        principal: &turmeric_control::Principal,
+        reader: &turmeric_chaccess::ReadCapability,
+    ) -> Result<(), Problem> {
+        if principal.actor.access_subject().is_none() {
+            return reader.check_current().map_err(|error| {
+                tracing::warn!(error = %error, "api: project read credential no longer current");
+                Problem::read_credential_changed()
+            });
+        }
+        let access = match self
+            .control
+            .resolve_effective_access(principal, project.id)
+            .await
+        {
+            Ok(access) => access,
+            Err(turmeric_control::Error::AccessUnavailable(_)) => {
+                return Err(Problem::restricted_reader_unavailable());
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "api: revalidation access resolution failed");
+                return Err(Problem::internal());
+            }
+        };
+        reader.check(&access).map_err(|error| {
+            tracing::warn!(error = %error, "api: read credential no longer current");
+            Problem::read_credential_changed()
+        })
+    }
+
     /// The explicit no-policy project path for a call site that cannot name a
     /// principal. A restricted subject must use [`Self::read_capability`].
     pub fn project_reader(
@@ -369,6 +406,14 @@ impl Problem {
             status: StatusCode::SERVICE_UNAVAILABLE,
             title: "Restricted reader unavailable",
             detail: "the project's restricted read surface is not ready".into(),
+        }
+    }
+
+    pub fn read_credential_changed() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            title: "Reader unavailable",
+            detail: "the read credential changed or was revoked".into(),
         }
     }
 

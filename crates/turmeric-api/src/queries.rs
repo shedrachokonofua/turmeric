@@ -57,6 +57,10 @@ async fn submit(
         project_id: &project.ch_project_id,
         timezone: &details.settings.timezone,
         now: Utc::now(),
+        leaf: reader
+            .events_view()
+            .map(turmeric_query::ReadLeaf::surface)
+            .unwrap_or_default(),
     };
     if let Err(error) = compile_resolved(reader.client(), &insight, context).await {
         return match error {

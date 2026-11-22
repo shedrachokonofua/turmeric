@@ -1030,6 +1030,8 @@ scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
 
+A project keeps at most 32 live endpoint patterns (`MAX_ENDPOINT_PATTERNS` in `turmeric-protocol`), at most 128 distinct names over its lifetime, live plus tombstones (`MAX_ENDPOINT_PATTERN_HISTORY`), and one name is at most 1024 bytes (`MAX_ENDPOINT_PATTERN_BYTES`). A PUT that would add a live name beyond the live count, add a name the project does not already hold beyond the history count, or whose name is longer than the byte cap, is refused with status 400. A name the project already holds is updated or resurrected even when the project is past the history count, which is the state an upgrade finds; reusing a live or deleted name updates that row instead of adding one. A tombstone frees its live slot but keeps its name. Every Paths query applies all live patterns and reads the project's endpoints mirror with `FINAL`; the live and history caps bound that scan, and the live cap bounds the applied set. The query side refuses a project over the live cap too, for patterns stored before these rules.
+
 ClickHouse migration `006_definitions.sql` creates versioned mirror tables, including `lookup_rows`. Mirror workers must retain deleted rows, select the latest version before filtering tombstones, and use Postgres as the source of truth. Project-row locking serializes mutation commits; timestamps advance monotonically within each project. Poll each project in a fresh READ COMMITTED snapshot with an inclusive timestamp boundary and version deduplication (not a transaction-start timestamp or a cross-project timestamp cursor). Lookup row removals retain their keys and the parent mutation version; the parent timestamp is their polling watermark. Query-time resolution of the mirrors is specified in §11 ("Query-time definition resolution").
 
 The worker polls immediately at startup and every 60 seconds while telemetry consumers continue independently. Pages contain at most 128 parents and a coherent snapshot of each parent's retained lookup keys, under the same project lock as mutations. A `(updated_at, id)` cursor orders each scan; the next poll replays the last timestamp inclusively. Watermarks advance only after the parent and every lookup row have been acknowledged by ClickHouse. Failed or partially acknowledged inserts retry with the same PG versions; a worker restart rebuilds from retained PG state. ReplacingMergeTree versions make this replay idempotent. Mirror reads are eventually consistent, not read-your-writes: HTTP reads use PG, and ClickHouse readers must use `FINAL` (or equivalent latest-version aggregation) before testing `deleted = 0`. Parent and lookup tables are not atomically published together. Lookup replacement tombstones omitted keys at the new parent version, and deletion tombstones every retained key; recreation never resets versions. No `ALTER DELETE` or telemetry expiry is used. Bootstrap ClickHouse sync enumerates `system.tables` after migrations on every provision/re-provision, including `lookup_rows`; no definition table list controls row-policy coverage. Definitions and lookup values must not enter worker logs.
@@ -1269,7 +1271,25 @@ so the next `--prune` retries it. In aether, publish the document first and
 run `--prune` in a later invocation. Removing an entry stops the API from
 selecting its credential at the next reload immediately; the native user,
 policies and database remain until that prune, and a removed credential is
-never silently reused. A routine sync that changes nothing does not rewrite
+never silently reused.
+A restricted layout or enforcement revision changes the surface name of an
+authority that stays assigned, and the surface being replaced keeps its native
+user and database until prune deletes them, so it holds one of the project's
+eight surface slots; the routine sync then fails closed with a capacity
+refusal instead of creating a ninth user. Replacing such a surface is the
+staged cutover: quiesce the readers of the old credential; run
+`clickhouse-sync --withdraw-stale --manifest PATH`, which unpublishes exactly
+the published surfaces this provisioner no longer builds and writes that
+withdrawal; publish that document into the aether-owned Secret the readers
+mount, so the withdrawn credential stops being served; then run
+`clickhouse-sync --prune --manifest PATH`, which deletes the withdrawn native
+objects and frees their slots; run a routine sync, which provisions the new
+layout and publishes it; publish that document into the same Secret; let the
+API reload, and reads resume on the new credential. `--prune` never runs
+before the withdrawal is published. `--withdraw-stale` provisions nothing and
+conflicts with `--rotate`; restricted reads of a withdrawn authority fail
+closed between the withdrawal and the replacement run.
+A routine sync that changes nothing does not rewrite
 the mounted file. `rotate_password`, `rotate_restricted` and
 `deprovision_restricted_descriptor` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
@@ -1354,7 +1374,8 @@ Secret. Ingest, worker, and migrate keep the writer password and do not mount
 the file. `Debug`, logs, API responses, and the ConfigMap omit the passwords.
 
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
-memory, one billion scanned rows, ten million result rows and overflow=throw.
+memory, group-by state and sorts spilling to disk past 2 GB, one billion
+scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
 query_selects (100,000) per project reader. The quota is keyed by user name, so
 each project's reader has its own counters: one project's exhausted budget does
@@ -1442,7 +1463,7 @@ Enforcement is native, split by what ClickHouse enforces:
   its value.
 - **Everything else is denied by privilege.** The reader holds column-level
   SELECT on the canonical fourteen-column event projection, full SELECT on the
-  four definition mirrors under project row policies, SELECT on the surface
+  five definition mirrors under project row policies, SELECT on the surface
   view, and `dictGet` on the project identity dictionary and (when the
   restriction has person predicates) the surface membership dictionary. It
   never receives the shared `turmeric_ro` role. `sessions`, `usage_daily` and
@@ -1771,7 +1792,7 @@ All document objects reject unknown fields, including raw SQL fields. Action is 
 
 Property-rule and lookup-table names are derived event-property names, referenced by `derived:<name>` in event-source insight filters, breakdowns and numeric/unique math keys. Raw keys remain unprefixed, including `$` reserved properties. Names are exact, case-sensitive, nonempty strings; the prefix is stripped exactly once. A name shared by a rule and lookup is ambiguous and must be rejected by compilation, not resolved by precedence. Derived references in person/group positions are invalid. Definition expression sources and virtual-event filters accept only raw properties, so derived dependencies and cycles are not permitted. Virtual events and actions are referenced by `virtual_event` and `action` series sources naming the definition; matcher event names remain raw, and a raw `event` series whose name starts with the reserved `virtual:` prefix is rejected with a typed error rather than counted as a raw event. Unknown, deleted, or ambiguous references are compiler errors, never silently treated as raw events/properties or null; deleting a definition does not rewrite saved insights. PUT permits forward/unknown consumers because it validates documents, not saved queries.
 
-**Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, and `lookup_rows` inside derived-property expansion) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
+**Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, `lookup_rows` inside derived-property expansion, and `endpoint_patterns` for Paths) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
 
 Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
 
@@ -1820,7 +1841,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   table carries it and the policy is evaluated before the surface mask.
 
   Sampling is opt-in and lives on the shared guarded event source, so every
-  compiled kind uses it and Paths will when it compiles. Absence and
+  compiled kind uses it. Absence and
   `sampling.factor = 1` are exact: no predicate and no sampling metadata.
   An explicit factor in `(0, 1)` keeps an actor, and therefore all of that
   actor's events, when `cityHash64(project_id, actor) % 1000000` is below
@@ -1846,7 +1867,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   rounded to the nearest integer, halves up. Distinct sessions and distinct
   property values are not additive over actors (a session can span actors; a
   value can be held by several), so their sample counts are unscaled and are
-  lower bounds. Averages, extrema, quantiles, funnel conversion rates and
+  lower bounds. Paths counts sessions, which are not additive over actors either,
+  so a sampled path keeps a session only when every actor in it is kept and
+  reports that session count unscaled: dividing it by `p`, or dropping one
+  actor's events and closing the sequence across the gap, would invent an edge.
+  Averages, extrema, quantiles, funnel conversion rates and
   conversion times are computed on the kept actors and are not multiplied.
   A formula is evaluated over its inputs as the query returns them: an additive
   input is already scaled and an unscaled input is its sample count. So `A + B`
@@ -1862,10 +1887,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
   persons/sessions, numeric sum/avg/min/max/median/percentile and exact unique
   property values, `Compiled::Funnels(CompiledFunnels)` supports Funnels with
-  event, virtual-event and action steps, and
+  event, virtual-event and action steps, exclusions, a held property,
+  event/person breakdowns and conversion timing,
   `Compiled::Retention`/`Compiled::Stickiness`/`Compiled::Lifecycle` support
-  those three charts for event, virtual-event and action actors. Paths remains
-  explicitly Unsupported.
+  those three charts for event, virtual-event and action actors, and
+  `Compiled::Paths(CompiledPaths)` supports Paths (below).
   Context validation, typed parameter binding and absolute/relative date-window
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
@@ -2185,6 +2211,158 @@ no native surface yet; a native descriptor never weakens or widens it.
   mean and median timing, virtual-event/action steps with derived properties,
   identity merge after a dictionary reload, project isolation, zero entrants,
   guarded physical sources, and hostile event names, keys and filter values.
+
+- **Paths** (M5-10). `Paths` (`kind: paths`) is a session-scoped path: each session
+  is one sequence, so no person resolution is involved and no identity dictionary
+  is read. Its steps are the session's guarded events in `(ts, uuid)` order. A
+  `$pageview` with a string `$pathname` is that path, and any other event is its
+  name, including the SDK's own `$` events. A pageview without a path is not a
+  step. Consecutive equal labels form one run, so repeated rows of one page
+  collapse. The first endpoint pattern whose segments match the raw path names
+  the pageview (`*` or `:name` matches one non-empty segment, other segments
+  match literally; more literal segments win over fewer, then the pattern text),
+  and the cleaning rules then run over that label in order: each replaces every
+  match of its RE2 pattern with its alias, on page paths and on endpoint labels
+  alike. Patterns and aliases are bound parameters, and `\1`..`\9` name capturing
+  groups the pattern defines. A rule's growth factor is what its replacement can
+  multiply a label by, counted as ClickHouse's replacement emitter writes it:
+  `\\` is an escaped backslash that writes both bytes, while `\1`..`\9` names a
+  capture whose copy costs a full input length per match; the group-validity
+  scan reads `\\1` as group 1 regardless, so validity and output size are
+  counted separately, and `\\0` is three literal bytes with no reference.
+  Literal alias bytes cost one output byte per match. A pattern whose matches
+  need at least m bytes makes at most len/m matches in a label of len bytes, so
+  its factor is the literal bytes divided by m (rounded up), plus the
+  references, plus one; a pattern that can match the empty string instead
+  emits its literal output at each of the label's len+1 gaps, so its factor is
+  twice its literal bytes plus its references plus one. (An empty label is
+  one empty match, so an accepted empty-capable rule writes at most its literal
+  bytes there.)
+  That minimum length is RE2's, not the regex
+  crate's: `\d`, `\w` and `\s` are ASCII there, so a class Rust's Unicode `\s`
+  would call a four-byte match is one byte, and the factor uses the larger
+  number. A zero-width assertion (`^`, `$`, `\b`, `\B`) consumes nothing, so a
+  run of them before one byte still matches one byte. The product of the rules'
+  factors must be at most 64, or the insight is refused as `path-expansion`
+  before any query runs.
+  At query time every Paths statement reads at most 1024 bytes of each event's
+  `$pathname`, not only a pageview's: the page scan caps the extracted path at
+  that bound and matches the endpoint patterns against the capped prefix for
+  every event, then projects the label the window stages keep, so the raw path,
+  the substituted base and the event name never ride a window and an over-long
+  stored path costs no more matching than a capped one.
+  The path is `JSONExtractString` of the bound `$pathname` key, not the stored
+  `prop_pathname` column: a restricted reader is granted no `prop_*` alias, so
+  the statement never names one, and a surface granted the raw JSON column runs
+  the same statement. Admitted rows read the same text either way, because a
+  pageview is a step only when the JSON value is a string and the stored `''`
+  is not presence.
+  A path or an event name longer than 1024 bytes is not a label: the scan
+  replaces it with an empty one and keeps a flag, so no window stage holds the
+  raw value. The flag travels to the step the label would have been, and the
+  query fails only when the requested path actually carries that step — a step
+  past `max_steps`, a session the anchor never reaches, and every other
+  analysis are unaffected. An endpoint pattern that substitutes a short label
+  for a long raw path does not escape the cap. Nothing is dropped silently.
+  A session with more
+  than 1000 steps in the window fails the query: the scan feeds a streaming
+  rank and the cap, every window above the cap holds at most 1000 rows of a
+  session, and any event sender can fill a session id of its choosing, so an
+  uncapped session would hold the query's memory. In a sampled path the cap
+  applies before the completeness decision, so a dropped actor's steps still
+  count toward it and a session past the cap fails loudly instead of being
+  discarded by that decision.
+  The label budget is a running total over the grouped rows, streamed, so a query
+  fails as soon as the result passes it, before any row is returned.
+  Validation (`validate`, before any query) refuses an empty pattern and any pattern
+  outside the RE2 subset in `crates/turmeric-query/src/re2.rs`: the `x`, `u` and `R`
+  flags; `\u` and `\U` escapes; `\<` and `\>`, which RE2 reads as literal `<` and `>`;
+  `\b{..}` and `\B{..}` bounds; Unicode property classes (`\p`, `\P`); class set
+  operators, and a class nested in a class, which RE2 reads as literals; a counted
+  repetition that is not canonical decimal (`{1, 6}`, `{01}`), which RE2 reads as
+  literal text; a capture name outside ASCII letters, digits and `_`; a repetition
+  of a repetition; a count above 1000; and nested counts whose product exceeds 1000.
+  It also refuses a backslash other than `\0`..`\9` or `\\` in an alias — a
+  trailing backslash, or a pair before anything but a digit, included — an alias
+  group the pattern does not define (groups are counted in the parsed pattern,
+  named groups included), `max_steps` outside 1..=20, and more than 32 cleaning
+  rules or endpoint patterns. A group reference is found the way the engine
+  scans a replacement: every byte, so a backslash before a digit names that
+  group even after another backslash (`\\1` names group 1, `\\0` the whole
+  match). The pattern must also parse as Rust regex syntax, so the accepted
+  set is narrower than RE2's (for example `\Q..\E` is refused). Matching is RE2's
+  (`\d`, `\w`, `\s` and `\b` are ASCII there). The check is syntactic: RE2's
+  compiled-size cap is not modelled, so a very large pattern can still fail the
+  query. The live test in `tests/paths.rs` compiles every accepted pattern in
+  ClickHouse.
+  Anchors: a forward path starts at the first run matching `start`; a reverse path
+  starts at the last run matching `end` and reads backwards. The anchor matches the
+  raw path or event name, not the cleaned label. A `PathPoint::Event` names the
+  raw event, so a stored name beginning with `virtual:` anchors a path; the
+  prefix is reserved only where a point type can name a virtual event, and a
+  path point has no such variant. A URL or event point longer than 1024 bytes
+  is `path-point-label`: no step can carry a longer label, so the point would
+  match nothing. The optional opposite point stops
+  the path inclusively at its nearest match after the anchor in path direction; a
+  session that never reaches it runs to its end. A session with no anchor match
+  contributes nothing. Positions are relative to the anchor run, which is position
+  zero, and run to `max_steps`. An endpoint point names a saved definition, read
+  from `turmeric.endpoint_patterns` FINAL, guarded by the project, through the
+  shared `References` / `resolve` path; a tombstoned anchor is `deleted-definition`
+  and an unknown one is `unknown-definition`. The statement never names the table.
+  Definitions: the statement applies every live pattern the project saved, read
+  from the same mirror (latest version with `FINAL`, tombstones excluded, project
+  guarded), whether or not the insight lists it. A project keeps at most 32 live
+  saved patterns (§8); a project over that is refused with `saved-pattern-limit`,
+  and its mirror read returns at most one row past the limit. Each entry of
+  `endpoint_patterns` is also read: a tombstoned latest version retires the name
+  and applies nothing; a name with no row at all is its own pattern text and
+  applies as written. A saved name applies as its own text whether or not it
+  starts with `/`. A name the insight lists, or an endpoint anchor, must be an
+  absolute path, and any other name is `invalid-definition`.
+  Filters, the date range, the project timezone and the structural guard are the
+  shared helpers. A derived event filter reads the shared derived source, and
+  sampling marks that source rather than replacing it, so the filter's column
+  is still there. A person filter's profile is the unsampled leaf: sampling it
+  would drop one actor's events before the completeness check saw them. The
+  page scan itself is read once. It carries each row's sampling decision and
+  its insight-filter match as data; the completeness window runs over the
+  scan's unfiltered step rows and flags a session any dropped actor touches,
+  and only after that decision are both matches applied, so a person filter
+  cannot remove a dropped actor's rows before the window has seen them. A
+  path is one sequence per session,
+  so the sample keeps a session only when every actor in it is kept: dropping
+  one actor's events would remove an intermediate step and invent the edge
+  across it. Session counts are not additive over actors, so the node, edge
+  and drop-off counts stay the sample's own counts and are not divided by the
+  factor; the result still carries the sampling estimate so the UI can label
+  them as a lower bound. Absence and `factor = 1` are exact and omit it.
+  Top-N, bot and test-account filtering are Unsupported.
+  Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
+  `{"nodes": [...], "edges": [...]}`. A node is `{index, label, sessions, drop_off}`:
+  `sessions` is the sessions whose path includes that position, and `drop_off` is
+  those whose path ends there (no next position). A session that continues past
+  `max_steps` is in neither count. An edge is `{source: {index, label}, target:
+  {index, label}, sessions}`, one per (source position, source label, next label)
+  with at least one session, emitted only from positions below `max_steps`. Nodes
+  sort by position then label; edges by source position, source label, then target
+  label. Below `max_steps` the statement returns one row per (position, label,
+  next label); at `max_steps` it returns a label's drop-offs and continuations
+  as two counted rows, never one row per continuation, so a wide tail cannot
+  grow the result and every session that reached the position is counted. The
+  edge counts and drop-offs are computed in ClickHouse and Rust only folds
+  them; a result above 100,000 rows fails with a query error, as funnels do. A
+  result above 256 KiB of decoded labels fails with a query error too: the
+  statement totals the labels of the whole result and names the budget in its
+  error, so no rows are returned. Real-service acceptance is
+  `crates/turmeric-query/tests/paths.rs`: golden forward and reverse SQL, exact
+  nodes and edges for forward, reverse, end and start stops, cleaning that
+  merges two user URLs, a live saved pattern applied whether listed or not, a
+  tombstoned one ignored beside an inline pattern with no saved row, a saved
+  endpoint anchor, cleaning of an endpoint label, `max_steps` truncation counting
+  every session that reached the last position, duplicate collapse, a hostile path
+  value, an empty anchor, the label-budget refusal, project B isolation including its
+  endpoint rows, guard inspection, and validation of hostile regexes and aliases.
 
 - **Query execution** (M5-13b). The API role's `turmeric api` process runs the
   executor beside the HTTP server. A separate role was rejected: the worker
@@ -2768,6 +2946,15 @@ on additionally proves cache misses and hits. The small fixture warms a parsed
 map, not a full 8 MiB cache. After worker inserts complete, ten `/proc` RSS samples
 at 500 ms intervals gate each role's maximum at under 100 MiB. This measures
 warmed idle, not peak RSS or a long-running soak.
+
+Both error-row counts — the mapped-frame check before timing and the row count
+after both channels are PubAcked — wait up to `drainTimeoutMs` (180s). The error
+consumer symbolicates on its own pull, and a failed insert is redelivered with
+`nak_delay` starting at 1s and doubling through 2, 4, 8, 16, 32 and 60s, so the
+30s `pollTimeoutMs` used for the other readiness and exporter polls can expire
+while the backlog is still landing. `ACK_WAIT` is 30s; that is not the first
+NAK. Neither wait is part of the latency measurement, and neither changes the
+p99 target, the RSS cap or the workload.
 
 Observed passing `ci_exec` head `36dfa52409cb0d3f0e35bd39fe4a634484c0012e`:
 

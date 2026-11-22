@@ -158,6 +158,21 @@ enum BootstrapCommand {
         /// mounted credential immediately but leaves the native objects.
         #[arg(long, requires = "manifest")]
         prune: bool,
+        /// Withdraw and stop serving the credentials of restricted surfaces
+        /// this provisioner no longer builds — a layout or enforcement revision
+        /// change gives the same authority a new username — without
+        /// provisioning their replacements. Publishes that withdrawal, and with
+        /// `--prune` deletes the withdrawn native surfaces, which frees their
+        /// capacity slots. Provisioning and publishing the new layout is a
+        /// later run, after the readers that used the withdrawn credential are
+        /// quiesced. Restricted reads of a withdrawn authority fail closed
+        /// until then, so this is the explicit incompatible-layout cutover of
+        /// the runbook, not a routine sync. It conflicts with `--cutover`:
+        /// that flag replaces an unreadable or obsolete document with an empty
+        /// one, so the withdrawal would publish nothing and provision nothing,
+        /// dropping every mounted credential.
+        #[arg(long, requires = "manifest", conflicts_with_all = ["rotate", "cutover"])]
+        withdraw_stale: bool,
     },
 }
 
@@ -434,21 +449,35 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     manifest,
                     cutover,
                     prune,
+                    withdraw_stale,
                 } => {
                     clickhouse_sync(
                         config,
                         &control,
-                        rotate,
                         project.as_deref(),
                         manifest.as_deref(),
-                        cutover,
-                        prune,
+                        SyncMode {
+                            rotate,
+                            cutover,
+                            prune,
+                            withdraw_stale,
+                        },
                     )
                     .await?;
                 }
             }
             Ok(())
         })
+}
+
+/// The mode flags of one `clickhouse-sync` invocation: which of the mutually
+/// constrained behaviours the run performs.
+#[derive(Clone, Copy)]
+struct SyncMode {
+    rotate: bool,
+    cutover: bool,
+    prune: bool,
+    withdraw_stale: bool,
 }
 
 /// Applies the ClickHouse schema, then ensures each selected project's
@@ -463,19 +492,22 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
 /// bounded. `--manifest` writes the versioned document the API mounts; without
 /// it, newly created or rotated credentials are printed once as `key=value`
 /// lines.
+///
+/// `--withdraw-stale` is the first stage of an incompatible restricted-layout
+/// cutover and provisions nothing: it unpublishes the surfaces this
+/// provisioner no longer builds, publishes that withdrawal and, with `--prune`,
+/// deletes their native objects so their capacity slots are actually free.
 async fn clickhouse_sync(
     config: &Config,
     control: &Control,
-    rotate: bool,
     only: Option<&str>,
     manifest: Option<&Path>,
-    cutover: bool,
-    prune: bool,
+    mode: SyncMode,
 ) -> Result<()> {
-    if rotate && only.is_none() {
+    if mode.rotate && only.is_none() {
         bail!("clickhouse-sync --rotate requires --project <ch_project_id>");
     }
-    if cutover && only.is_some() {
+    if mode.cutover && only.is_some() {
         bail!("clickhouse-sync --cutover replaces the whole document; omit --project");
     }
     let client = clickhouse_client(config);
@@ -496,7 +528,7 @@ async fn clickhouse_sync(
     let mut document = match manifest {
         Some(path) if path.exists() => match ReaderManifest::load(path) {
             Ok(document) => document,
-            Err(error) if cutover => {
+            Err(error) if mode.cutover => {
                 eprintln!(
                     "replacing the existing reader document because --cutover was requested: \
                      {error}"
@@ -511,7 +543,7 @@ async fn clickhouse_sync(
         },
         _ => ReaderManifest::empty(),
     };
-    let replace = rotate || cutover;
+    let replace = mode.rotate || mode.cutover;
     let published = manifest.is_some();
     // `before` is the document last written, so an unchanged run does not
     // rewrite the mount. Each project is published as soon as its own
@@ -524,7 +556,41 @@ async fn clickhouse_sync(
     let mut wrote = false;
     let mut failures = Vec::new();
     let mut restricted_total = 0usize;
+    // The staged withdrawal of an incompatible restricted layout. A layout or
+    // enforcement revision change gives the same authority a new surface name,
+    // and the withdrawn surface keeps its native capacity slot until it is
+    // deleted, so a project at the ceiling cannot provision the replacement
+    // first. This stage unpublishes the credentials of the surfaces this
+    // provisioner no longer builds and records them for pruning. Publication
+    // happens before any native deletion below, so a still-published surface is
+    // never dropped; the replacement is provisioned and published by a later
+    // run, once the readers of the withdrawn credential are quiesced.
+    if mode.withdraw_stale {
+        let path = manifest.expect("--withdraw-stale requires --manifest");
+        for project in &selected {
+            let current = current_surface_names(control, project).await?;
+            for descriptor in document.restricted_descriptors(&project.ch_project_id) {
+                if current.contains(&descriptor.user) {
+                    continue;
+                }
+                let withdrawn = document
+                    .withdraw_surface(&project.ch_project_id, &descriptor.user)?
+                    .expect("the descriptor was just read from this document");
+                eprintln!(
+                    "withdrew restricted surface {} of project {} (authority {})",
+                    withdrawn.user, project.ch_project_id, withdrawn.authority_id
+                );
+            }
+        }
+        publish_document(path, &document, &mut before, &mut wrote)?;
+    }
     for project in &selected {
+        if mode.withdraw_stale {
+            // The withdrawal stage provisions nothing: a replacement published
+            // here would serve a credential the withdrawn readers still hold,
+            // and at the ceiling there is no free slot yet.
+            break;
+        }
         let mut state = DocumentState {
             manifest,
             document: &mut document,
@@ -548,7 +614,7 @@ async fn clickhouse_sync(
             }
         }
     }
-    if prune {
+    if mode.prune {
         let kept: BTreeSet<(String, String)> = document
             .retired_descriptors()
             .iter()
@@ -560,9 +626,44 @@ async fn clickhouse_sync(
             })
             .map(|descriptor| (descriptor.project.clone(), descriptor.user.clone()))
             .collect();
+        // The mounted file, not the in-memory document, decides what a reader
+        // can still use. `ReaderManifest::write` is atomic, so a publication
+        // that failed inside `sync_project` left the previous document in
+        // place, and the in-memory copy may already have unpublished a
+        // credential that file still serves. Prune re-reads it and refuses to
+        // delete a surface whose user that published document still carries.
+        let published = manifest.and_then(|path| path.exists().then(|| ReaderManifest::load(path)));
+        let published = match published {
+            Some(Ok(document)) => Some(document),
+            Some(Err(error)) => {
+                bail!(
+                    "clickhouse-sync --prune refused to deprovision: the published reader \
+                     document could not be read ({error})"
+                );
+            }
+            None => None,
+        };
         let pending = document.retired_descriptors();
         for descriptor in pending {
             if kept.contains(&(descriptor.project.clone(), descriptor.user.clone())) {
+                continue;
+            }
+            if published.as_ref().is_some_and(|published| {
+                published
+                    .restricted_descriptors(&descriptor.project)
+                    .iter()
+                    .any(|live| live.user == descriptor.user)
+            }) {
+                eprintln!(
+                    "retiring restricted surface {}: the published document still carries the \
+                     credential; the replacement must be published first",
+                    descriptor.user
+                );
+                failures.push(format!(
+                    "retiring restricted surface {}: the published document still carries the \
+                     credential; the replacement must be published first",
+                    descriptor.user
+                ));
                 continue;
             }
             let project = selected
@@ -698,6 +799,31 @@ async fn ready_restricted_descriptors(
         descriptors.push(descriptor);
     }
     Ok(descriptors)
+}
+
+/// The surface names this provisioner builds for one project's current access
+/// contexts. A published surface whose username is absent was built by an older
+/// layout, or for an authority that no longer exists; `--withdraw-stale`
+/// unpublishes exactly those.
+async fn current_surface_names(control: &Control, project: &Project) -> Result<BTreeSet<String>> {
+    let contexts = control
+        .project_access_contexts(project.id)
+        .await
+        .with_context(|| {
+            format!(
+                "resolving effective access contexts for project {}",
+                project.ch_project_id
+            )
+        })?;
+    let mut names = BTreeSet::new();
+    for access in &contexts {
+        let EffectiveScope::Restricted(restrictions) = &access.scope else {
+            continue;
+        };
+        let (surface, _) = restricted_surface_name(&project.ch_project_id, restrictions)?;
+        names.insert(surface);
+    }
+    Ok(names)
 }
 
 /// Provisions one project's reader and every distinct restricted surface in
@@ -849,6 +975,11 @@ async fn sync_project(
 
     let mut keep = BTreeSet::new();
     let mut restricted_count = 0usize;
+    // Surfaces this run no longer provisions are retired after provisioning,
+    // by authority. A layout change that keeps the authority but changes the
+    // username is not retired here: it needs the staged `--withdraw-stale`
+    // cutover, because the old surface still holds its native capacity slot
+    // until prune deletes it.
     for (surface, accesses) in groups {
         let representative = accesses[0];
         let (descriptors, password, new_credentials) = if replace {
@@ -891,6 +1022,31 @@ async fn sync_project(
                 Some(credentials) => {
                     let descriptors =
                         ready_restricted_descriptors(admin, project, &surface, &accesses).await?;
+                    // A new surface is native now and only recoverable through
+                    // the document, so the publication must be known to fit
+                    // before anything else depends on it. A refusal here drops
+                    // the surface this run just created; one that cannot be
+                    // dropped fails the run naming it, rather than leaving it
+                    // outside the retirement queue prune reads.
+                    if let Err(error) = document.ensure_room_for_restricted(&descriptors) {
+                        for descriptor in &descriptors {
+                            if let Err(dropped) =
+                                turmeric_chaccess::deprovision_restricted_descriptor(
+                                    admin, project, descriptor,
+                                )
+                                .await
+                            {
+                                return Err(dropped).with_context(|| {
+                                    format!(
+                                        "the manifest cannot carry surface {surface}, and dropping it failed: {error}"
+                                    )
+                                });
+                            }
+                        }
+                        return Err(error).with_context(|| {
+                            format!("the manifest cannot carry surface {surface}; it was dropped")
+                        });
+                    }
                     (descriptors, credentials.password.clone(), Some(credentials))
                 }
                 None => {
@@ -947,6 +1103,19 @@ async fn sync_project(
             }
         };
         for descriptor in &descriptors {
+            // A replacement under the same authority with a different username
+            // displaces the published surface. Record it before the overwrite,
+            // or `--prune` never learns the username it has to drop.
+            if let Some(previous) = document
+                .restricted_descriptors(&project.ch_project_id)
+                .into_iter()
+                .find(|previous| {
+                    previous.authority_id == descriptor.authority_id
+                        && previous.user != descriptor.user
+                })
+            {
+                document.retire_displaced(&previous)?;
+            }
             document.set_restricted(descriptor, &password)?;
             keep.insert(descriptor.authority_id.clone());
             if manifest.is_none()

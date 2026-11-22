@@ -469,7 +469,7 @@ fn compile_funnels(
             Parameter::String(context.timezone.to_owned()),
         ));
     }
-    let steps = step_queries(&funnels.steps, definitions, &identity, &mut parameters)?;
+    let steps = step_queries(&funnels.steps, definitions, &identity, &context.leaf, &mut parameters)?;
     // Repeated labels are a temporary Ordered restriction. Strict matches
     // them: one physical event still fills only one sequential position, and
     // a later entry starts the next attempt rather than continuing the one
@@ -502,7 +502,7 @@ fn compile_funnels(
             "funnel steps whose predicates can match one occurrence",
         ));
     }
-    let exclusions = exclusion_queries(funnels, definitions, &identity, &mut parameters)?;
+    let exclusions = exclusion_queries(funnels, definitions, &identity, &context.leaf, &mut parameters)?;
     // An exclusion is accepted only when each of its matchers is provably
     // disjoint from every step matcher on the same raw event (see
     // `filter_overlap`). Any other pair could share one occurrence, so the
@@ -531,8 +531,8 @@ fn compile_funnels(
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, context.now, false, &mut parameters)?;
     bind_sampling(&mut parameters, insight.sampling.as_ref());
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     // windowFunnel includes its upper bound. Passing one second less makes
     // the documented half-open [entry, entry + W) exact at whole seconds.
     // The unordered matcher compares with its own exclusive bound.
@@ -548,11 +548,11 @@ fn compile_funnels(
     let held = funnels
         .hold_constant
         .as_ref()
-        .map(|held| hold_columns(held, &mut parameters))
+        .map(|held| hold_columns(held, &mut parameters, context.leaf.stored()))
         .transpose()?;
     let event_dimension = match &funnels.breakdown {
         Some(crate::Breakdown::Event { key }) => {
-            Some(json_dimension(FilterSource::Event, key, &mut parameters)?)
+            Some(json_dimension(FilterSource::Event, key, &mut parameters, context.leaf.stored())?)
         }
         _ => None,
     };
@@ -575,6 +575,7 @@ fn compile_funnels(
             insight.limit.as_ref(),
             insight.sampling.as_ref(),
             &mut parameters,
+            &context.leaf,
         )?
     } else {
         fast_sql(funnels, &steps, &identity, &source, &since, &until, &filters)
@@ -593,11 +594,12 @@ fn step_queries(
     steps: &[FunnelStep],
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<Vec<StepQuery>, InsightError> {
     steps
         .iter()
-        .map(|step| named_predicate(step, definitions, identity, parameters))
+        .map(|step| named_predicate(step, definitions, identity, leaf, parameters))
         .collect()
 }
 
@@ -605,6 +607,7 @@ fn exclusion_queries(
     funnels: &Funnels,
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<Vec<ExclusionQuery>, InsightError> {
     funnels
@@ -615,7 +618,7 @@ fn exclusion_queries(
                 predicate,
                 matchers,
                 ..
-            } = named_predicate(&exclusion.step, definitions, identity, parameters)?;
+            } = named_predicate(&exclusion.step, definitions, identity, leaf, parameters)?;
             Ok(ExclusionQuery {
                 predicate,
                 matchers,
@@ -629,6 +632,7 @@ fn named_predicate(
     step: &FunnelStep,
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<StepQuery, InsightError> {
     Ok(match step {
@@ -651,7 +655,7 @@ fn named_predicate(
         FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => {
             let matchers = definition_matchers(name, definitions)?;
             StepQuery {
-                predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
+                predicate: derived::matcher_predicate(name, definitions, identity, leaf, parameters)?,
                 label: name.clone(),
                 events: matchers.iter().map(|matcher| matcher.event.clone()).collect(),
                 matchers,
@@ -704,12 +708,13 @@ fn can_share_occurrence(left: &[MatcherConstraint], right: &[MatcherConstraint])
 fn hold_columns(
     held: &crate::PropertyRef,
     parameters: &mut Vec<(String, Parameter)>,
+    stored: bool,
 ) -> Result<String, InsightError> {
     let (json, name) = property_ref(held.source, &held.key)?;
     let key = bind(parameters, Parameter::String(name.to_owned()));
     let kind = format!("JSONType({json}, {key})");
     let number = format!("JSONExtractFloat({json}, {key})");
-    let raw = crate::materialized::present_raw_expr(json, name, &key, held.source);
+    let raw = crate::materialized::present_raw_expr(json, name, &key, held.source, stored);
     let columns = [
         format!(
             "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), {raw}), NULL) AS held_text"
@@ -738,10 +743,11 @@ fn json_dimension(
     source: FilterSource,
     key: &str,
     parameters: &mut Vec<(String, Parameter)>,
+    stored: bool,
 ) -> Result<String, InsightError> {
     let (json, name) = property_ref(source, key)?;
     let bound = bind(parameters, Parameter::String(name.to_owned()));
-    let raw = crate::materialized::present_raw_expr(json, name, &bound, source);
+    let raw = crate::materialized::present_raw_expr(json, name, &bound, source, stored);
     Ok(format!(
         "if(JSONHas({json}, {bound}), concat('v', {raw}), 'm')"
     ))
@@ -857,6 +863,7 @@ fn detailed_sql(
     limit: Option<&crate::TopLimit>,
     sampling: Option<&crate::Sampling>,
     parameters: &mut Vec<(String, Parameter)>,
+    leaf: &crate::ReadLeaf,
 ) -> Result<String, InsightError> {
     // Ordered compares step matches by whole second and, inside one second,
     // in step order: native windowFunnel does the same, so the projected
@@ -942,7 +949,7 @@ fn detailed_sql(
             &scan,
         ),
     };
-    let attributed = attribute(funnels, identity, sampling, &rows, parameters)?;
+    let attributed = attribute(funnels, identity, sampling, &rows, parameters, leaf.clone())?;
     Ok(aggregate(&attributed, funnels, limit, parameters))
 }
 
@@ -1514,6 +1521,7 @@ fn attribute(
     sampling: Option<&crate::Sampling>,
     rows: &PersonRows,
     parameters: &mut Vec<(String, Parameter)>,
+    leaf: crate::ReadLeaf,
 ) -> Result<String, InsightError> {
     // Each cut is evaluated against the original level and the smallest one
     // wins. An array keeps the SQL linear in the step count; nesting the
@@ -1553,7 +1561,7 @@ fn attribute(
         return Ok(format!(
             "SELECT a.person AS person, a.level AS level, a.entry_ts AS entry_ts, a.step_at AS step_at, {dimension} AS dimension\nFROM (\nSELECT person, {level} AS level, step_at, entry_ts\nFROM (\n{sql}\n)\nWHERE level > 0\n) AS a\nLEFT JOIN {snapshot} AS s ON a.person = s.breakdown_person",
             sql = rows.sql,
-            snapshot = person_snapshot(identity, sampling),
+            snapshot = person_snapshot(identity, sampling, &leaf),
         ));
     }
     let dimension = match &funnels.breakdown {
@@ -1571,8 +1579,8 @@ fn attribute(
 
 /// The latest nonempty person profile per resolved identity, the same
 /// snapshot Trends reads.
-fn person_snapshot(identity: &str, sampling: Option<&crate::Sampling>) -> String {
-    let events = Source::sampled_events(sampling, identity).render();
+fn person_snapshot(identity: &str, sampling: Option<&crate::Sampling>, leaf: &crate::ReadLeaf) -> String {
+    let events = Source::sampled_events(leaf, sampling, identity).render();
     format!(
         "(SELECT {identity} AS breakdown_person, argMax(person_properties, tuple(ts, uuid)) AS breakdown_properties FROM {events} WHERE person_properties != '{{}}' GROUP BY breakdown_person)"
     )

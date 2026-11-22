@@ -29,6 +29,7 @@ fn context<'a>(project_id: &'a str, timezone: &'a str, now: &'a str) -> CompileC
         project_id,
         timezone,
         now: now.parse().unwrap(),
+        leaf: Default::default(),
     }
 }
 

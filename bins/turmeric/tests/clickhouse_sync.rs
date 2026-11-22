@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::Connection as _;
 use turmeric_chaccess::{
-    MAX_MANIFEST_BYTES, ReaderFactory, ReaderManifest, RestrictedDescriptor,
-    deprovision_restricted_descriptor, release_test_materializations, restricted_descriptor,
+    MAX_MANIFEST_BYTES, RESTRICTED_SCHEMA_REVISION, ReaderFactory, ReaderManifest,
+    RestrictedDescriptor, deprovision_restricted_descriptor, release_test_materializations,
+    restricted_descriptor,
 };
 use turmeric_control::{
     Actor, Control, NewProject, Principal, Project, ProjectSettings, Role, Scope,
@@ -139,10 +140,10 @@ fn batch(project: &str, event: &str, environment: &str, release: &str) -> Ingest
     }
 }
 
-fn policy_value(environment: &str, hidden: &[&str]) -> serde_json::Value {
+fn policy_value(environment: &str, hidden: &[&str], columns: &[&str]) -> serde_json::Value {
     json!({
         "version": 1,
-        "hidden_columns": ["events.release"],
+        "hidden_columns": columns,
         "hidden_keys": hidden,
         "data_view": [{
             "source": "event",
@@ -169,10 +170,32 @@ struct Release {
 }
 
 #[derive(Row, Deserialize)]
+struct GrantedRelease {
+    release: String,
+}
+
+#[derive(Row, Deserialize)]
 struct Who {
     user: String,
 }
 
+fn cli_with(config: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_turmeric"));
+    command
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .env_remove("TURMERIC_CONFIG")
+        .env_remove("TURMERIC_DATABASE_URL")
+        .env_remove("TURMERIC_CLICKHOUSE_URL")
+        .env_remove("TURMERIC_CLICKHOUSE_USER")
+        .env_remove("TURMERIC_CLICKHOUSE_PASSWORD")
+        .env_remove("TURMERIC_CLICKHOUSE_READERS");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
 async fn restricted_count(capability: &turmeric_chaccess::ReadCapability, source: &str) -> u64 {
     capability
         .client()
@@ -315,7 +338,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     let policy = control
         .create_access_policy(
             project_a.id,
-            policy_value("production", &["event.secret-key"]),
+            policy_value("production", &["event.secret-key"], &["events.release"]),
             &Actor::Platform,
         )
         .await
@@ -447,7 +470,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         .update_access_policy(
             project_a.id,
             policy.id,
-            policy_value("staging", &["event.secret-key"]),
+            policy_value("staging", &["event.secret-key"], &["events.release"]),
             &Actor::Platform,
         )
         .await
@@ -721,6 +744,935 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     release_test_materializations(&admin, &cutover_descriptor.user)
         .await
         .expect("refund the lifecycle ledger");
+}
+
+/// At the eight-surface ceiling a same-authority schema-revision change cannot
+/// provision its replacement: the surface being replaced still holds its
+/// native slot, so the routine sync fails closed with a capacity refusal and
+/// creates no ninth user. The prior-layout surface is staged by the test
+/// because only a previous release's provisioner can build one; its manifest
+/// entry carries the same authority with the previous `schema_revision`.
+/// `--withdraw-stale` unpublishes that surface and records it for pruning;
+/// `--prune` then deletes its native objects, after which the next routine run
+/// provisions and publishes the new layout and its credential serves exactly
+/// the permitted rows.
+#[tokio::test]
+async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
+    let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!("twdw_{}", &suffix[..24]);
+    let mut connector = sqlx::PgConnection::connect(&db_url)
+        .await
+        .expect("postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut connector)
+        .await
+        .expect("create database");
+    let mut isolated = url::Url::parse(&db_url).expect("database url");
+    isolated.set_path(&name);
+    let db_url = isolated.to_string();
+    let control = Control::connect(&db_url).await.expect("control");
+    control.migrate().await.expect("control migrations");
+    let admin = turmeric_store::client(&ch_url, "default", "");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("clickhouse schema");
+    let config = config(&db_url, &ch_url);
+    let dir = TempDir(std::env::temp_dir().join(format!("turmeric-withdraw-{suffix}")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let manifest = dir.0.join("readers.json");
+
+    let org = control
+        .create_org(&format!("withdraw-{suffix}"), "Withdraw", &Actor::Platform)
+        .await
+        .expect("org");
+    let ch_a = format!("synw{}", &suffix[..16]);
+    let project_a = project(&control, org.id, "withdraw-a", &ch_a).await;
+    // A second project in the same org, synced on its own, proves the ceiling
+    // refusal and the staged cutover churn nothing outside project A.
+    let ch_b = format!("synx{}", &suffix[..16]);
+    let project_b = project(&control, org.id, "withdraw-b", &ch_b).await;
+    let member_b = control
+        .add_member(
+            org.id,
+            &format!("member-{suffix}-b"),
+            "b@withdraw.test",
+            Role::Member,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
+    let policy_b = control
+        .create_access_policy(
+            project_b.id,
+            policy_value("env0", &[], &[]),
+            &Actor::Platform,
+        )
+        .await
+        .expect("policy");
+    control
+        .assign_access_policy(
+            project_b.id,
+            AccessSubject::Member(member_b.id),
+            policy_b.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+    // Eight restricted contexts fill project A's surface ceiling. Each filters
+    // a distinct environment and hides nothing, so no sanitizer materialization
+    // is involved: what is under test is the count of native surfaces.
+    let mut members = Vec::new();
+    for index in 0..8u32 {
+        let member = control
+            .add_member(
+                org.id,
+                &format!("member-{suffix}-{index}"),
+                &format!("m{index}@withdraw.test"),
+                Role::Member,
+                &Actor::Platform,
+            )
+            .await
+            .expect("member");
+        let policy = control
+            .create_access_policy(
+                project_a.id,
+                policy_value(&format!("env{index}"), &[], &[]),
+                &Actor::Platform,
+            )
+            .await
+            .expect("policy");
+        control
+            .assign_access_policy(
+                project_a.id,
+                AccessSubject::Member(member.id),
+                policy.id,
+                &Actor::Platform,
+            )
+            .await
+            .expect("assign");
+        members.push(member.id);
+    }
+    // `batch` stamps a fixed 2026-11-01 ts and insert_batch's fourth argument
+    // is retention days, so a short retention TTL-expires the rows before any
+    // read; 30 days is what the lifecycle test uses.
+    for copy in 0..3u32 {
+        turmeric_store::insert_batch(
+            &admin,
+            &batch(&ch_a, "pageview", "env0", "1.0.0"),
+            &format!("w-{suffix}-{copy}"),
+            30,
+        )
+        .await
+        .expect("env0 events");
+    }
+
+    // Project B first, so its published credential is the one the ceiling
+    // refusal and the staged cutover must leave untouched.
+    succeeded(&cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch_b,
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+    ));
+    let mut cleanup_b = LifecycleCleanup {
+        ch_url: ch_url.clone(),
+        project: project_b.clone(),
+        surfaces: Vec::new(),
+    };
+    cleanup_b.track(&document_surfaces(&manifest, &ch_b));
+    let b_descriptor =
+        restricted_descriptor_present(&control, &admin, &project_b, member_b.id).await;
+    let b_password = ReaderManifest::load(&manifest)
+        .expect("project B document")
+        .restricted_password_for_surface(&ch_b, &b_descriptor.user)
+        .expect("project B's restricted credential")
+        .to_owned();
+
+    let ch = ch_a.as_str();
+    let routine = [
+        "bootstrap",
+        "clickhouse-sync",
+        "--project",
+        ch,
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ];
+    succeeded(&cli(&config.0, &routine));
+    let mut cleanup = LifecycleCleanup {
+        ch_url: ch_url.clone(),
+        project: project_a.clone(),
+        surfaces: Vec::new(),
+    };
+    let published = document_surfaces(&manifest, ch);
+    assert_eq!(published.len(), 8, "every context gets its own surface");
+    cleanup.track(&published);
+    let published_names: Vec<&str> = published
+        .iter()
+        .map(|descriptor| descriptor.user.as_str())
+        .collect();
+    assert_eq!(
+        native_count(&admin, "system.users", &published_names).await,
+        8,
+        "the routine sync published eight native users"
+    );
+    assert_eq!(
+        native_count(&admin, "system.databases", &published_names).await,
+        8,
+        "the routine sync published eight native databases"
+    );
+    // Member 0's current-layout surface. The document is keyed by authority,
+    // so its first entry is not necessarily this member's.
+    let access = control
+        .resolve_subject_access(project_a.id, AccessSubject::Member(members[0]))
+        .await
+        .expect("effective access");
+    let current = published
+        .iter()
+        .find(|descriptor| descriptor.authority_id == access.authority.id)
+        .expect("member 0's surface is published")
+        .clone();
+    assert_eq!(current.schema_revision, RESTRICTED_SCHEMA_REVISION);
+    let prior_password = ReaderManifest::load(&manifest)
+        .expect("published document")
+        .restricted_password_for_surface(ch, &current.user)
+        .expect("member 0's credential is published")
+        .to_owned();
+    let others: Vec<String> = published
+        .iter()
+        .filter(|descriptor| descriptor.user != current.user)
+        .map(|descriptor| descriptor.user.clone())
+        .collect();
+    assert_eq!(others.len(), 7);
+    let other_passwords: Vec<String> = {
+        let document = ReaderManifest::load(&manifest).expect("published document");
+        others
+            .iter()
+            .map(|user| {
+                document
+                    .restricted_password_for_surface(ch, user)
+                    .expect("the other seven credentials are published")
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    // The prior layout, staged without touching the policy: the same authority
+    // at the previous schema revision under a different username. The ceiling
+    // counts native users and databases whose name starts with `turmeric_r_`
+    // plus this project's prefix, so the prior username keeps another surface
+    // of this project's stem and replaces only the trailing identity suffix.
+    let stem_len = current.user.len() - 12;
+    let prior_user = format!("{}priorlayout1", &current.user[..stem_len]);
+    let mut prior = current.clone();
+    prior.schema_revision = RESTRICTED_SCHEMA_REVISION - 1;
+    prior.user = prior_user.clone();
+    prior.sources.events = format!("{prior_user}.events");
+    deprovision_restricted_descriptor(&admin, &project_a, &current)
+        .await
+        .expect("drop member 0's current-layout surface");
+    admin
+        .query(&format!("CREATE USER {prior_user}"))
+        .execute()
+        .await
+        .expect("stage the prior-layout user");
+    admin
+        .query(&format!("CREATE DATABASE {prior_user}"))
+        .execute()
+        .await
+        .expect("stage the prior-layout database");
+    let mut staged = ReaderManifest::load(&manifest).expect("published document");
+    staged
+        .set_restricted(&prior, &prior_password)
+        .expect("publish the prior layout over the same authority");
+    staged.write(&manifest).expect("write the staged document");
+    cleanup.track(std::slice::from_ref(&prior));
+    let staged_surfaces = document_surfaces(&manifest, ch);
+    assert!(
+        staged_surfaces.iter().any(|descriptor| {
+            descriptor.user == prior_user
+                && descriptor.authority_id == access.authority.id
+                && descriptor.schema_revision == RESTRICTED_SCHEMA_REVISION - 1
+        }),
+        "the manifest publishes the prior layout for member 0's authority: {staged_surfaces:?}"
+    );
+    assert!(
+        !user_exists(&admin, &current.user).await,
+        "member 0's current-layout user was dropped"
+    );
+    let staged_names: Vec<&str> = staged_surfaces
+        .iter()
+        .map(|descriptor| descriptor.user.as_str())
+        .collect();
+    assert_eq!(
+        native_count(&admin, "system.users", &staged_names).await,
+        8,
+        "staging replaced a surface instead of adding one"
+    );
+    assert_eq!(
+        native_count(&admin, "system.databases", &staged_names).await,
+        8
+    );
+
+    // The routine run refuses: the prior-layout surface still holds its slot,
+    // and the ceiling counts native objects, not credentials.
+    let refused = cli(&config.0, &routine);
+    assert!(
+        !refused.status.success(),
+        "a project at the ceiling must refuse the replacement"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("ceiling") || stderr.contains("capacity"),
+        "{stderr}"
+    );
+    assert_eq!(
+        native_count(&admin, "system.users", &staged_names).await,
+        8,
+        "the refusal created no ninth native user"
+    );
+    assert_eq!(
+        native_count(&admin, "system.databases", &staged_names).await,
+        8,
+        "the refusal created no ninth native database"
+    );
+    assert!(
+        document_surfaces(&manifest, ch)
+            .iter()
+            .any(|descriptor| descriptor.user == prior_user),
+        "the failed run left the prior-layout credential published"
+    );
+    let unchanged = ReaderManifest::load(&manifest).expect("refused document");
+    for (user, password) in others.iter().zip(&other_passwords) {
+        assert_eq!(
+            unchanged.restricted_password_for_surface(ch, user),
+            Some(password.as_str()),
+            "the refusal changed {user}'s credential"
+        );
+    }
+    assert_eq!(
+        unchanged.restricted_password_for_surface(&ch_b, &b_descriptor.user),
+        Some(b_password.as_str()),
+        "the refusal changed project B's credential"
+    );
+
+    // The withdrawal unpublishes the prior layout and retires it, deleting
+    // nothing: all eight native objects survive, so the slot stays held until
+    // the prune frees it.
+    succeeded(&cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--withdraw-stale",
+        ],
+    ));
+    assert!(
+        !document_surfaces(&manifest, ch)
+            .iter()
+            .any(|descriptor| descriptor.user == prior_user),
+        "the withdrawal unpublished the prior layout"
+    );
+    let withdrawn = ReaderManifest::load(&manifest).expect("published withdrawal");
+    let retired = withdrawn.retired_descriptors();
+    assert!(
+        retired.iter().any(|descriptor| {
+            descriptor.user == prior_user
+                && descriptor.authority_revision == access.authority.revision
+                && descriptor.restriction_digest.len() == 64
+        }),
+        "the retired queue keeps the prior surface, keyed by its username: {retired:?}"
+    );
+    assert!(
+        !std::fs::read_to_string(&manifest)
+            .expect("manifest text")
+            .contains(&prior_password),
+        "the withdrawn document no longer carries the prior password"
+    );
+    assert_eq!(
+        native_count(&admin, "system.users", &staged_names).await,
+        8,
+        "the withdrawal deleted no native user"
+    );
+    assert_eq!(
+        native_count(&admin, "system.databases", &staged_names).await,
+        8,
+        "the withdrawal deleted no native database"
+    );
+
+    // An interrupted prune leaves that state untouched and retryable.
+    let interrupted = cli_with(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--prune",
+        ],
+        &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
+    );
+    assert!(!interrupted.status.success(), "the armed prune must fail");
+    assert!(
+        ReaderManifest::load(&manifest)
+            .expect("interrupted document")
+            .retired_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.user == prior_user),
+        "the failed prune kept the retired entry"
+    );
+    assert!(
+        !std::fs::read_to_string(&manifest)
+            .expect("manifest text")
+            .contains(&prior_password),
+        "the withdrawn document no longer carries the prior password"
+    );
+    assert_eq!(
+        native_count(&admin, "system.users", &staged_names).await,
+        8,
+        "the withdrawal deleted no native user"
+    );
+    assert_eq!(
+        native_count(&admin, "system.databases", &staged_names).await,
+        8,
+        "the withdrawal deleted no native database"
+    );
+
+    // The retry still provisions before it prunes, and member 0's
+    // replacement cannot fit until the prune frees the prior slot, so the
+    // run reports that refusal and frees the slot in the same invocation.
+    let freed = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--prune",
+        ],
+    );
+    assert!(
+        !freed.status.success(),
+        "the retrying run still cannot provision into the held slot"
+    );
+    assert!(
+        ReaderManifest::load(&manifest)
+            .expect("pruned document")
+            .retired_descriptors()
+            .iter()
+            .all(|descriptor| descriptor.user != prior_user),
+        "the retried prune removed the retired entry"
+    );
+    assert!(
+        !user_exists(&admin, &prior_user).await,
+        "prune deleted the prior-layout user"
+    );
+    assert_eq!(
+        native_count(
+            &admin,
+            "system.databases",
+            std::slice::from_ref(&prior_user.as_str())
+        )
+        .await,
+        0,
+        "prune deleted the prior-layout database"
+    );
+    let survivors: Vec<&str> = others.iter().map(String::as_str).collect();
+    assert_eq!(native_count(&admin, "system.users", &survivors).await, 7);
+    assert_eq!(
+        native_count(&admin, "system.databases", &survivors).await,
+        7
+    );
+    for (user, password) in others.iter().zip(&other_passwords) {
+        assert!(user_exists(&admin, user).await, "{user} was pruned");
+        assert_eq!(
+            ReaderManifest::load(&manifest)
+                .expect("pruned document")
+                .restricted_password_for_surface(ch, user),
+            Some(password.as_str()),
+            "the prune changed {user}'s credential"
+        );
+    }
+
+    // The routine run provisions and publishes the current layout.
+    succeeded(&cli(&config.0, &routine));
+    cleanup.track(&document_surfaces(&manifest, ch));
+    let descriptor = restricted_descriptor_present(&control, &admin, &project_a, members[0]).await;
+    assert!(user_exists(&admin, &descriptor.user).await);
+    assert_eq!(descriptor.schema_revision, RESTRICTED_SCHEMA_REVISION);
+    assert!(
+        document_surfaces(&manifest, ch)
+            .iter()
+            .any(|published| published == &descriptor),
+        "the published document carries the exact ready descriptor"
+    );
+    let mut after = survivors.to_vec();
+    after.push(descriptor.user.as_str());
+    assert_eq!(
+        native_count(&admin, "system.users", &after).await,
+        8,
+        "the replacement fills the freed slot and no more"
+    );
+    assert_eq!(native_count(&admin, "system.databases", &after).await, 8);
+    let replaced = ReaderManifest::load(&manifest).expect("replacement document");
+    for user in &others {
+        assert!(
+            replaced
+                .restricted_password_for_surface(ch, user)
+                .is_some_and(|password| password != prior_password),
+            "{user}'s credential was lost or reused the withdrawn password"
+        );
+    }
+    assert_eq!(
+        replaced.restricted_password_for_surface(&ch_b, &b_descriptor.user),
+        Some(b_password.as_str()),
+        "the cutover changed project B's credential"
+    );
+
+    // The published credential serves exactly its rows.
+    let factory = ReaderFactory::mounted(&ch_url, &manifest).expect("mounted factory");
+    let capability = factory
+        .capability(&project_a, &access, Some(&descriptor))
+        .expect("restricted capability");
+    assert_eq!(
+        restricted_count(&capability, &descriptor.sources.events).await,
+        3
+    );
+    let docs: Vec<Doc> = capability
+        .client()
+        .query(&format!(
+            "SELECT toString(properties) AS properties FROM {}",
+            descriptor.sources.events
+        ))
+        .fetch_all()
+        .await
+        .expect("properties");
+    assert_eq!(docs.len(), 3);
+    let releases: Vec<GrantedRelease> = capability
+        .client()
+        .query(&format!(
+            "SELECT release FROM {}",
+            descriptor.sources.events
+        ))
+        .fetch_all()
+        .await
+        .expect("release column");
+    assert_eq!(releases.len(), 3);
+    assert!(releases.iter().all(|row| row.release == "1.0.0"));
+    let who: Who = capability
+        .client()
+        .query("SELECT currentUser() AS user")
+        .fetch_one()
+        .await
+        .expect("reader identity");
+    assert_eq!(who.user, descriptor.user);
+}
+
+/// A failed publication leaves the previous document mounted. `--prune` must
+/// read that document, not the in-memory one, and refuse to delete a surface
+/// whose credential it still publishes.
+#[tokio::test]
+async fn prune_refuses_a_surface_the_published_document_still_carries() {
+    let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!("tpru_{}", &suffix[..24]);
+    let mut connector = sqlx::PgConnection::connect(&db_url)
+        .await
+        .expect("postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut connector)
+        .await
+        .expect("create database");
+    let mut isolated = url::Url::parse(&db_url).expect("database url");
+    isolated.set_path(&name);
+    let db_url = isolated.to_string();
+    let control = Control::connect(&db_url).await.expect("control");
+    control.migrate().await.expect("control migrations");
+    let admin = turmeric_store::client(&ch_url, "default", "");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("clickhouse schema");
+    let config = config(&db_url, &ch_url);
+    let dir = TempDir(std::env::temp_dir().join(format!("turmeric-prune-{suffix}")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let manifest = dir.0.join("readers.json");
+
+    let org = control
+        .create_org(&format!("prune-{suffix}"), "Prune", &Actor::Platform)
+        .await
+        .expect("org");
+    let ch = format!("synp{}", &suffix[..16]);
+    let project = project(&control, org.id, "prune-a", &ch).await;
+    let member = control
+        .add_member(
+            org.id,
+            &format!("member-{suffix}"),
+            "m@prune.test",
+            Role::Member,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
+    let policy = control
+        .create_access_policy(
+            project.id,
+            policy_value("env0", &[], &["events.release"]),
+            &Actor::Platform,
+        )
+        .await
+        .expect("policy");
+    control
+        .assign_access_policy(
+            project.id,
+            AccessSubject::Member(member.id),
+            policy.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+
+    let routine = [
+        "bootstrap",
+        "clickhouse-sync",
+        "--project",
+        ch.as_str(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ];
+    succeeded(&cli(&config.0, &routine));
+    let mut cleanup = LifecycleCleanup {
+        ch_url: ch_url.clone(),
+        project: project.clone(),
+        surfaces: Vec::new(),
+    };
+    cleanup.track(&document_surfaces(&manifest, &ch));
+    let published = document_surfaces(&manifest, &ch);
+    assert_eq!(published.len(), 1);
+
+    // Stage the prior layout for the same authority, as the withdrawal test
+    // does: the published descriptor carries the previous schema revision
+    // under a different username, and its native objects exist.
+    let current = published[0].clone();
+    let prior_user = format!("{}priorlayout1", &current.user[..current.user.len() - 12]);
+    let mut prior = current.clone();
+    prior.schema_revision = RESTRICTED_SCHEMA_REVISION - 1;
+    prior.user = prior_user.clone();
+    prior.sources.events = format!("{prior_user}.events");
+    deprovision_restricted_descriptor(&admin, &project, &current)
+        .await
+        .expect("drop the current-layout surface");
+    admin
+        .query(&format!("CREATE USER {prior_user}"))
+        .execute()
+        .await
+        .expect("stage the prior-layout user");
+    admin
+        .query(&format!("CREATE DATABASE {prior_user}"))
+        .execute()
+        .await
+        .expect("stage the prior-layout database");
+    cleanup.track(std::slice::from_ref(&prior));
+    let mut staged = ReaderManifest::load(&manifest).expect("published document");
+    staged
+        .set_restricted(&prior, "prior-secret")
+        .expect("publish the prior layout");
+    staged.write(&manifest).expect("write the staged document");
+
+    // A run whose publication fails: the manifest directory is read-only, so
+    // the atomic write inside the sync fails after the displaced surface was
+    // already retired in memory. The mount still serves the prior credential,
+    // and prune must refuse to delete what that document still publishes.
+    let set_mode = |mode: u32| {
+        let mut permissions = std::fs::metadata(&dir.0)
+            .expect("manifest directory")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, mode);
+        std::fs::set_permissions(&dir.0, permissions).expect("set the directory mode");
+    };
+    set_mode(0o500);
+    // A root test process writes through the mode, so the publication would
+    // succeed and the scenario under test would never happen.
+    let blocked = ReaderManifest::load(&manifest)
+        .expect("readable mount")
+        .write(&manifest)
+        .is_err();
+    let refused = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--prune",
+        ],
+    );
+    set_mode(0o700);
+    if !blocked {
+        eprintln!("skipping: this process can write a read-only directory");
+        return;
+    }
+    assert!(
+        !refused.status.success(),
+        "prune must refuse a surface the published document still carries"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("published document still carries the credential"),
+        "{stderr}"
+    );
+    assert!(
+        user_exists(&admin, &prior_user).await,
+        "the still-published surface was deleted"
+    );
+    assert!(
+        document_surfaces(&manifest, &ch)
+            .iter()
+            .any(|descriptor| descriptor.user == prior_user),
+        "the failed publication left the mount serving the prior credential"
+    );
+}
+
+/// A new surface whose publication cannot fit the manifest bound is dropped
+/// again: the run fails naming it, and no native user or database it created
+/// survives outside the document prune reads.
+#[tokio::test]
+async fn a_surface_the_manifest_cannot_carry_is_dropped() {
+    let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!("troo_{}", &suffix[..24]);
+    let mut connector = sqlx::PgConnection::connect(&db_url)
+        .await
+        .expect("postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut connector)
+        .await
+        .expect("create database");
+    let mut isolated = url::Url::parse(&db_url).expect("database url");
+    isolated.set_path(&name);
+    let db_url = isolated.to_string();
+    let control = Control::connect(&db_url).await.expect("control");
+    control.migrate().await.expect("control migrations");
+    let admin = turmeric_store::client(&ch_url, "default", "");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("clickhouse schema");
+    let config = config(&db_url, &ch_url);
+    let dir = TempDir(std::env::temp_dir().join(format!("turmeric-room-{suffix}")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let manifest = dir.0.join("readers.json");
+    let org = control
+        .create_org(&format!("room-{suffix}"), "Room", &Actor::Platform)
+        .await
+        .expect("org");
+    let ch = format!("synr{}", &suffix[..16]);
+    let project = project(&control, org.id, "room-a", &ch).await;
+    let member = control
+        .add_member(
+            org.id,
+            &format!("member-{suffix}"),
+            "m@room.test",
+            Role::Member,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
+    let policy = control
+        .create_access_policy(project.id, policy_value("prod", &[], &[]), &Actor::Platform)
+        .await
+        .expect("policy");
+    control
+        .assign_access_policy(
+            project.id,
+            AccessSubject::Member(member.id),
+            policy.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+    succeeded(&cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+    ));
+    let published = document_surfaces(&manifest, &ch);
+    assert_eq!(published.len(), 1);
+    let mut cleanup = LifecycleCleanup {
+        ch_url: ch_url.clone(),
+        project: project.clone(),
+        surfaces: published.clone(),
+    };
+    // The document is filled with retired entries up to the byte bound, so
+    // the next surface's publication cannot fit: the refusal under test.
+    let mut document = ReaderManifest::load(&manifest).expect("published document");
+    let mut filler = published[0].clone();
+    filler.authority_id = "x".repeat(128);
+    filler.restriction_digest = "d".repeat(64);
+    let mut added = 0usize;
+    for index in 0..10_000 {
+        filler.user = format!("turmeric_r_{ch}f{index:05}");
+        filler.sources.events = format!("{}.events", filler.user);
+        filler.sources.identity = format!("person_identity_{ch}");
+        document.retire_displaced(&filler).expect("retire filler");
+        if document.to_bytes().is_err() {
+            document.forget_retired(&filler);
+            break;
+        }
+        added += 1;
+    }
+    assert!(added > 0, "the document accepted no filler");
+    document
+        .write(&manifest)
+        .expect("write the filled document");
+    let member_b = control
+        .add_member(
+            org.id,
+            &format!("member-b-{suffix}"),
+            "b@room.test",
+            Role::Member,
+            &Actor::Platform,
+        )
+        .await
+        .expect("second member");
+    let policy_b = control
+        .create_access_policy(
+            project.id,
+            policy_value("staging", &[], &[]),
+            &Actor::Platform,
+        )
+        .await
+        .expect("second policy");
+    control
+        .assign_access_policy(
+            project.id,
+            AccessSubject::Member(member_b.id),
+            policy_b.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign second");
+    let refused = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "a surface the manifest cannot carry must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("cannot carry surface") && stderr.contains("it was dropped"),
+        "{stderr}"
+    );
+    assert!(
+        user_exists(&admin, &published[0].user).await,
+        "the existing surface was deleted"
+    );
+    let prefix = published[0].user[..published[0].user.len() - 12].to_owned();
+    let users = admin
+        .query("SELECT count() AS n FROM system.users WHERE startsWith(name, ?)")
+        .bind(&prefix)
+        .fetch_one::<Count>()
+        .await
+        .expect("surface users")
+        .n;
+    assert_eq!(users, 1, "the refused surface left a native user behind");
+    cleanup.track(&document_surfaces(&manifest, &ch));
+}
+
+/// `--withdraw-stale` with `--cutover` would publish the empty document a
+/// cutover builds from an unreadable manifest and provision nothing.
+#[test]
+fn withdraw_stale_conflicts_with_cutover() {
+    let config = config("postgres://unused", "http://unused");
+    let manifest = std::env::temp_dir().join(format!("turmeric-flags-{}.json", Uuid::new_v4()));
+    let output = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--cutover",
+            "--withdraw-stale",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "the flags must conflict before any connection"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("conflicts with"),
+        "{stderr}"
+    );
+}
+
+async fn user_exists(admin: &Client, user: &str) -> bool {
+    admin
+        .query("SELECT count() AS n FROM system.users WHERE name = ?")
+        .bind(user)
+        .fetch_one::<Count>()
+        .await
+        .expect("user count")
+        .n
+        == 1
+}
+
+async fn native_count(admin: &Client, table: &str, names: &[&str]) -> u64 {
+    let mut total = 0;
+    for name in names {
+        total += admin
+            .query(&format!("SELECT count() AS n FROM {table} WHERE name = ?"))
+            .bind(name)
+            .fetch_one::<Count>()
+            .await
+            .expect("native count")
+            .n;
+    }
+    total
 }
 
 /// Retires every surface this test provisioned and refunds its ledger rows,

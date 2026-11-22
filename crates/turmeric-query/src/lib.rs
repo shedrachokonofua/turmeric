@@ -52,8 +52,13 @@
 //! funnels, retention, stickiness and lifecycle, including a negative dormant
 //! count) are multiplied by `1_000_000 / kept_slots`: Trends scales them in SQL,
 //! and funnel-style integer counts are scaled and rounded to the nearest integer.
-//! Distinct sessions and distinct property values are unscaled lower bounds.
-//! Averages, extrema, quantiles, conversion rates and conversion times stay
+//! Distinct sessions, distinct property values and Paths session counts are
+//! unscaled lower bounds: a session can span actors, so a Paths sample keeps a
+//! session only when every actor in it is kept, and reports that session count
+//! rather than dividing it by the factor. The path marks the source it already
+//! reads, derived properties included, and one window over that scan leaves out
+//! a session it saw a dropped actor in. Averages, extrema, quantiles,
+//! conversion rates and conversion times stay
 //! estimates computed on the sample. A formula is evaluated over its inputs as
 //! returned: additive inputs are already scaled, unscaled inputs are not. The
 //! result carries `sampling` with the requested factor, the effective factor
@@ -70,6 +75,7 @@ mod insight;
 mod materialized;
 mod policy;
 mod policy_sql;
+mod re2;
 mod resolve;
 mod result_budget;
 mod sampling;
@@ -77,13 +83,15 @@ mod source;
 mod validate;
 
 pub use compile::{
-    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,
-    CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
-    LifecycleInterval, LifecycleResult, Measured, QueryResult, RetentionCohort, RetentionResult,
-    RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
-    compile_with,
+    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledPaths,
+    CompiledRetention, CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming,
+    FunnelsResult, LifecycleInterval, LifecycleResult, Measured, PathEdge, PathNode, PathStep,
+    PathsResult, QueryResult, RetentionCohort, RetentionResult, RetentionValue, SeriesResult,
+    StickinessBucket, StickinessResult, TrendsResult, compile, compile_with,
 };
-pub use compile_common::{CompileContext, Parameter, is_lease_expired, is_result_too_large};
+pub use compile_common::{
+    CompileContext, Parameter, ReadLeaf, is_lease_expired, is_result_too_large,
+};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;

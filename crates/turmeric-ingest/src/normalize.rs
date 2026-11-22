@@ -260,7 +260,13 @@ struct EventContext<'a> {
 }
 
 /// Returns `None` for an event that cannot be stored: a bad UUID, an empty
-/// name, an unparseable time, or a time older than the horizon.
+/// name, an unparseable time, or a time older than the horizon. A long event
+/// name or `$pathname` is stored unchanged: dropping the event would lose a
+/// pageview, click or identify the sender validly captured, and cutting the
+/// value would merge two distinct URLs into one path step and break exact
+/// anchors and equality filters. `turmeric_protocol::MAX_PATH_LABEL_BYTES`
+/// bounds a Paths step label at query time instead, where an over-long value
+/// is refused loudly and only for the path that would carry it.
 fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent> {
     let uuid = Uuid::parse_str(&event.uuid).ok()?;
     let name = normalize_event_name(&event.event)?;
@@ -610,6 +616,30 @@ mod tests {
             .into_iter()
             .next()
             .expect("the event survives")
+    }
+
+    /// Normalizes raw events and returns the ones that survive.
+    fn normalize_events(events: Value) -> Vec<IngestedEvent> {
+        let out = normalize_batch(
+            batch(events),
+            &claims(None),
+            RequestFacts::default(),
+            received(),
+        )
+        .expect("batch normalizes");
+        out.events.events
+    }
+
+    /// An event whose UUID and name are not the fixed ones `one_event` uses.
+    fn named_event(uuid: &str, name: &str, properties: Value) -> Value {
+        json!({
+            "uuid": uuid,
+            "event": name,
+            "ts": "2026-10-20T11:59:59.000Z",
+            "distinct_id": "anon-1",
+            "session_id": "sdk-session",
+            "properties": properties,
+        })
     }
 
     #[test]
@@ -1087,5 +1117,66 @@ mod tests {
         assert!(out.network.records.is_empty());
         assert!(out.errors.records.is_empty());
         assert!(out.vitals.records.is_empty());
+    }
+
+    #[test]
+    fn a_pathname_at_the_label_cap_is_stored_unchanged() {
+        let cap = turmeric_protocol::MAX_PATH_LABEL_BYTES;
+        let path = format!("/{}/x", "a".repeat(cap - 3));
+        assert_eq!(path.len(), cap);
+        let event = normalize_one(json!({ "$pathname": path }), None, RequestFacts::default());
+        assert_eq!(event.properties["$pathname"].as_str().unwrap(), path);
+    }
+
+    #[test]
+    fn a_pathname_past_the_label_cap_is_stored_unchanged() {
+        let cap = turmeric_protocol::MAX_PATH_LABEL_BYTES;
+        let over = format!("/{}/x", "a".repeat(cap - 2));
+        assert_eq!(over.len(), cap + 1);
+        let kept = normalize_events(json!([
+            named_event(UUID, "over", json!({ "$pathname": over.clone() })),
+            named_event(
+                "1f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e12",
+                "under",
+                json!({ "$pathname": "/short" }),
+            ),
+        ]));
+        // The label cap is a query-side bound: ingest stores what the sender
+        // captured and drops nothing, so a long path cannot lose its own
+        // pageview or the click the SDK stamped the same path on.
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].event, "over");
+        assert_eq!(kept[0].properties["$pathname"].as_str().unwrap(), over);
+        assert_eq!(kept[1].properties["$pathname"].as_str().unwrap(), "/short");
+    }
+
+    #[test]
+    fn an_event_name_past_the_label_cap_is_stored_unchanged() {
+        let cap = turmeric_protocol::MAX_PATH_LABEL_BYTES;
+        let long = "n".repeat(cap + 1);
+        let kept = normalize_events(json!([
+            named_event(UUID, &long, json!({})),
+            named_event(
+                "1f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e12",
+                &"n".repeat(cap),
+                json!({}),
+            ),
+        ]));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].event, long);
+        assert_eq!(kept[1].event.len(), cap);
+    }
+
+    #[test]
+    fn a_multibyte_pathname_past_the_label_cap_in_bytes_is_stored_whole() {
+        let cap = turmeric_protocol::MAX_PATH_LABEL_BYTES;
+        // Under the cap in characters, over it in bytes. Nothing is cut, so no
+        // character boundary is ever chosen.
+        let path = format!("/{}/x", "é".repeat(cap - 3));
+        assert_eq!(path.chars().count(), cap);
+        assert!(path.len() > cap);
+        let kept = normalize_events(one_event(json!({ "$pathname": path.clone() })));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].properties["$pathname"].as_str().unwrap(), path);
     }
 }
