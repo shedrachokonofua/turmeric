@@ -27,9 +27,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use turmeric_api::ServeSettings;
 use turmeric_chaccess::ReaderFactory;
-use turmeric_control::{
-    Actor, Control, NewApiToken, NewProject, Project, ProjectSettings, Role, Scope,
-};
+use turmeric_control::{Actor, Control, NewApiToken, NewProject, ProjectSettings, Role, Scope};
 use turmeric_store::definitions::Mirror;
 use uuid::Uuid;
 
@@ -46,7 +44,6 @@ struct Tenant {
     org: Uuid,
     id: Uuid,
     ch: String,
-    project: Project,
     token: String,
 }
 
@@ -141,7 +138,6 @@ async fn tenant(world: &World) -> Tenant {
         org: org.id,
         id: created.id,
         ch: created.ch_project_id.clone(),
-        project: created,
         token,
     }
 }
