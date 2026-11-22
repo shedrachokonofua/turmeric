@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 /// Provisioning rewrites the shared profile and quota, so tests that need
 /// readers take this lock instead of racing `clickhouse-sync` semantics.
-static PROVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static PROVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A factory holding reader credentials for `ch_project_ids`, provisioned
 /// through the real ClickHouse path. `None` without a ClickHouse URL.

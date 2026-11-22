@@ -23,10 +23,11 @@
 //!         "user": "turmeric_r_<surface>",
 //!         "authority_revision": 7,
 //!         "restriction_digest": "<64 lowercase hex>",
-//!         "schema_revision": 5,
+//!         "schema_revision": 7,
 //!         "sources": {
 //!           "events": "turmeric_r_<surface>.events",
-//!           "identity": "person_identity_acme-web"
+//!           "identity": "person_identity_acme-web",
+//!           "replay": "turmeric_r_<surface>.replay_index"
 //!         },
 //!         "password": "<restricted reader password>"
 //!       }
@@ -102,7 +103,7 @@ use std::time::SystemTime;
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_control::Project;
-use turmeric_query::{EffectiveAccess, EffectiveScope};
+use turmeric_query::{ColumnSelector, EffectiveAccess, EffectiveScope};
 use uuid::Uuid;
 
 use crate::restricted::{RestrictedDescriptor, RestrictedSources};
@@ -530,7 +531,9 @@ impl ReaderManifest {
         validate_surface(&descriptor.user)?;
         validate_password(password)?;
         let expected_events = format!("{}.events", descriptor.user);
+        let expected_replay = format!("{}.replay_index", descriptor.user);
         if descriptor.sources.events != expected_events
+            || descriptor.sources.replay != expected_replay
             || !valid_source(&descriptor.sources.identity)
         {
             return Err(Error::Readers(
@@ -962,6 +965,17 @@ fn validate_sources(user: &str, sources: &RestrictedSources) -> Result<()> {
             "reader manifest restricted entry names non-canonical sources".into(),
         ));
     }
+    // A document written before the replay source existed carries no value.
+    // It still parses so the rest of the mount stays usable, but the entry
+    // never matches a fresh descriptor: the expected replay source is
+    // nonempty, so the capability fails closed until sync republishes it.
+    if !sources.replay.is_empty()
+        && (sources.replay != format!("{user}.replay_index") || !valid_source(&sources.replay))
+    {
+        return Err(Error::Readers(
+            "reader manifest restricted entry names a non-canonical replay source".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1189,6 +1203,7 @@ impl ReaderFactory {
                 project_id: None,
                 descriptor: None,
                 sources: project_sources(ch_project_id),
+                hidden_columns: Vec::new(),
                 credential: digest_bytes(entry.password.as_bytes()),
                 store: Arc::clone(&self.store),
             })
@@ -1231,7 +1246,9 @@ impl ReaderFactory {
                         "restricted descriptor is stale for the effective access context".into(),
                     ));
                 }
-                self.restricted_for(project, descriptor)
+                let mut capability = self.restricted_for(project, descriptor)?;
+                capability.hidden_columns = access.hidden_columns().to_vec();
+                Ok(capability)
             }
         }
     }
@@ -1253,6 +1270,7 @@ impl ReaderFactory {
                 project_id,
                 descriptor: None,
                 sources: project_sources(ch_project_id),
+                hidden_columns: Vec::new(),
                 credential: digest_bytes(entry.password.as_bytes()),
                 store: Arc::clone(&self.store),
             })
@@ -1284,6 +1302,7 @@ impl ReaderFactory {
                 project_id: Some(descriptor.project_id),
                 descriptor: Some(descriptor.clone()),
                 sources: entry.sources.clone(),
+                hidden_columns: Vec::new(),
                 credential: digest_bytes(entry.password.as_bytes()),
                 store: Arc::clone(&self.store),
             })
@@ -1295,6 +1314,7 @@ fn project_sources(ch_project_id: &str) -> RestrictedSources {
     RestrictedSources {
         events: format!("{}.events", crate::DATABASE),
         identity: identity_dictionary_name(ch_project_id),
+        replay: format!("{}.replay_index", crate::DATABASE),
     }
 }
 
@@ -1314,6 +1334,10 @@ pub struct ReadCapability {
     descriptor: Option<RestrictedDescriptor>,
     sources: RestrictedSources,
     store: Arc<ReaderStore>,
+    /// Hidden physical columns of the effective restriction. The compiler
+    /// masks them in the surface view and the replay route fails closed when
+    /// one it structurally needs (the session id) is hidden.
+    hidden_columns: Vec<ColumnSelector>,
     /// SHA-256 of the password this capability was issued with. It is not
     /// printed and is compared only against the capability's own entry.
     credential: [u8; 32],
@@ -1377,6 +1401,13 @@ impl ReadCapability {
     /// reader uses the surface view prepared by the provisioner.
     pub fn sources(&self) -> &RestrictedSources {
         &self.sources
+    }
+
+    /// Whether the effective restriction hides `selector` from this reader.
+    /// A hidden projected column is a typed NULL in the surface view; a route
+    /// whose output structure depends on it must fail closed instead.
+    pub fn hides(&self, selector: ColumnSelector) -> bool {
+        self.hidden_columns.contains(&selector)
     }
 
     /// Refuses this capability unless it still belongs to `access` and the
@@ -1515,6 +1546,7 @@ mod tests {
             sources: RestrictedSources {
                 events: format!("{surface}.events"),
                 identity: "person_identity_acme-web".into(),
+                replay: format!("{surface}.replay_index"),
             },
         }
     }
@@ -1694,6 +1726,7 @@ mod tests {
         displaced.schema_revision = crate::RESTRICTED_SCHEMA_REVISION - 1;
         displaced.user = "turmeric_r_previous".into();
         displaced.sources.events = "turmeric_r_previous.events".into();
+        displaced.sources.replay = "turmeric_r_previous.replay_index".into();
         assert_ne!(displaced.user, replacement.user);
         assert_eq!(displaced.authority_id, replacement.authority_id);
 
@@ -1915,6 +1948,7 @@ mod tests {
         previous.schema_revision = crate::RESTRICTED_SCHEMA_REVISION - 1;
         previous.user = "turmeric_r_previous".into();
         previous.sources.events = "turmeric_r_previous.events".into();
+        previous.sources.replay = "turmeric_r_previous.replay_index".into();
         let current = descriptor(project_id, &effective);
         assert_ne!(
             previous.user, current.user,

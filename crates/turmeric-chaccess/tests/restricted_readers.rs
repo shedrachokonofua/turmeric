@@ -23,6 +23,7 @@ use turmeric_chaccess::{
     restricted_surface_name,
 };
 use turmeric_control::Project;
+use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use turmeric_query::{
     AccessSubject, Authority, ColumnSelector, EffectiveAccess, EffectiveScope, FilterOperator,
     FilterSource, FilterValue, KeySelector, PropertyFilter, Restrictions,
@@ -203,17 +204,21 @@ async fn drop_sanitizer_columns(admin: &Client) {
         .await;
     }
     exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
-    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows").await;
-    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal").await;
+    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows SYNC").await;
+    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal SYNC").await;
     let databases: Vec<ColumnName> = admin
         .query("SELECT name FROM system.databases WHERE startsWith(name, 'turmeric_r_')")
         .fetch_all()
         .await
         .expect("restricted databases");
     for database in databases {
+        // `SYNC`: a surface owns materialized views over the shared events
+        // table. An asynchronous drop leaves their dependency edge on that
+        // table behind while the view is already unresolvable, and the next
+        // shared-table `ALTER` then fails with `UNKNOWN_TABLE`.
         exec(
             admin,
-            &format!("DROP DATABASE IF EXISTS `{}`", database.name),
+            &format!("DROP DATABASE IF EXISTS `{}` SYNC", database.name),
         )
         .await;
     }
@@ -828,6 +833,89 @@ async fn restricted_readers() {
         .expect("reload identity dictionary");
 
     let main_client = as_user(&url, &main_credentials);
+    // The secured replay projection is evaluable by the reader and is
+    // session-all-or-nothing: a wholly permitted session is visible, a mixed
+    // session is not. Inserting an excluded event after provisioning must
+    // close the permitted session at the next query without a dictionary
+    // reload; deleting that event again must not reopen it.
+    let now = Utc::now();
+    let replay = |session: &str, seq: u64| ReplayChunk {
+        session_id: session.to_owned(),
+        distinct_id: String::new(),
+        seq,
+        object_key: format!("replay/{}/{session}/{seq}/chunk", a.ch_project_id),
+        first_ts: now,
+        last_ts: now,
+        bytes: 1,
+        bytes_stored: 1,
+        raw_bytes: 0,
+        asset_refs: Vec::new(),
+        key_ref: "keys/session".into(),
+        received_at: now,
+    };
+    turmeric_store::capture::insert_replay(
+        &admin,
+        &IngestedReplayIndex {
+            project_id: a.ch_project_id.clone(),
+            records: vec![replay("s-prod", 0), replay("s-mix", 0)],
+        },
+        &a.ch_project_id,
+        365,
+    )
+    .await
+    .expect("replay index fixture");
+    let replay_count = |session: &str| {
+        let client = main_client.clone();
+        let surface = main_surface.clone();
+        let project = a.ch_project_id.clone();
+        let session = session.to_owned();
+        async move {
+            count(
+                &client,
+                &format!(
+                    "SELECT count() AS rows FROM {surface}.replay_index \
+                     WHERE project_id = '{project}' AND session_id = '{session}'"
+                ),
+            )
+            .await
+        }
+    };
+    assert_eq!(replay_count("s-prod").await, 1, "a permitted session");
+    assert_eq!(replay_count("s-mix").await, 0, "a mixed session");
+    insert_events(
+        &admin,
+        &a.ch_project_id,
+        &[Event {
+            distinct_id: "anon-a1",
+            session_id: "s-prod",
+            offset: 20,
+            properties: serde_json::json!({"env": "dev", "tier": 1}),
+            person_properties: serde_json::json!({}),
+            release: "REL-EXCLUDED",
+        }],
+    )
+    .await;
+    assert_eq!(
+        replay_count("s-prod").await,
+        0,
+        "a newly mixed session is denied without a reload"
+    );
+    admin
+        .query(
+            "ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND session_id = ? \
+             AND JSONExtractString(properties, 'env') = 'dev'",
+        )
+        .bind(&a.ch_project_id)
+        .bind("s-prod")
+        .with_setting("mutations_sync", "2")
+        .execute()
+        .await
+        .expect("expire the excluded event");
+    assert_eq!(
+        replay_count("s-prod").await,
+        0,
+        "an expired excluded event does not reopen the session"
+    );
     let hiding_client = as_user(&url, &hiding_credentials);
     let rows_client = as_user(&url, &rows_credentials);
     let persons_client = as_user(&url, &persons_credentials);
@@ -1221,8 +1309,24 @@ async fn restricted_readers() {
             "vitals channel",
         ),
         (
-            "SELECT count() AS rows FROM turmeric.replay_index",
-            "replay index",
+            "SELECT bytes FROM turmeric.replay_index",
+            "replay index ciphertext size",
+        ),
+        (
+            &format!("SELECT count() AS rows FROM {main_surface}.eligible_sessions"),
+            "replay eligibility view",
+        ),
+        (
+            &format!("SELECT count() AS rows FROM {main_surface}.replay_admitted_mv"),
+            "replay admission marker",
+        ),
+        (
+            &format!("SELECT count() AS rows FROM {main_surface}.replay_excluded_mv"),
+            "replay exclusion marker",
+        ),
+        (
+            "SELECT count() AS rows FROM turmeric_internal.replay_session_state",
+            "private replay admission state",
         ),
         (
             "SELECT count() AS rows FROM turmeric.person_distinct_id",
@@ -1495,6 +1599,7 @@ async fn restricted_readers() {
             "lookup_rows",
             "lookup_tables",
             "property_rules",
+            "replay_index",
             "virtual_events"
         ],
         "the surface user holds SELECT only on its view and the definition mirrors"
@@ -1568,7 +1673,21 @@ async fn restricted_readers() {
             && grant.column.is_none())),
         "a table-wide events grant would bypass the column projection"
     );
-    assert_eq!(grants.len(), 19, "the exact closed grant set");
+    assert!(
+        grants
+            .iter()
+            .all(|grant| !(grant.database.as_deref() == Some("turmeric")
+                && grant.table.as_deref() == Some("replay_index"))),
+        "the raw replay index stays ungranted"
+    );
+    assert!(
+        grants.iter().all(
+            |grant| !(grant.database.as_deref() == Some(main_surface.as_str())
+                && grant.table.as_deref() == Some("session_pass"))
+        ),
+        "no stale session-pass dictionary grant"
+    );
+    assert_eq!(grants.len(), 20, "the exact closed grant set");
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct RoleRow {
         granted_role_name: String,
@@ -1752,6 +1871,29 @@ async fn restricted_readers() {
             "span_id",
         ],
         "the surface is the closed canonical projection"
+    );
+
+    // The replay projection is closed the same way: the raw index's person
+    // identifier, its session-bearing object key, ciphertext sizes and key
+    // reference are not in it, so the secured view is not a route back to a
+    // column the reader is denied.
+    let replay_columns: Vec<ViewColumn> = admin
+        .query(
+            "SELECT name FROM system.columns WHERE database = ? AND table = 'replay_index' \
+             ORDER BY position",
+        )
+        .bind(&main_surface)
+        .fetch_all()
+        .await
+        .expect("replay projection columns");
+    let replay_columns: Vec<&str> = replay_columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(
+        replay_columns,
+        vec!["project_id", "session_id", "seq", "chunk", "asset_refs"],
+        "the replay projection is the closed metadata set"
     );
 
     // ------------------------------------------------------------------
@@ -1973,6 +2115,10 @@ async fn restricted_readers() {
     assert_eq!(descriptor.authority_id, authority);
     assert_eq!(descriptor.authority_revision, 5);
     assert_eq!(descriptor.sources.events, format!("{main_surface}.events"));
+    assert_eq!(
+        descriptor.sources.replay,
+        format!("{main_surface}.replay_index")
+    );
     assert!(descriptor.matches(&a.ch_project_id, &main_access));
     let newer = access(&a, main.clone(), authority, 6);
     assert!(
