@@ -59,7 +59,7 @@ const STACK_ROOT = env.RUST_TEST_STACK_ROOT ?? "/tmp";
 const WEIGHTS_FILE = join(dirname(new URL(import.meta.url).pathname), "rust-test-weights.json");
 // Per-stack ClickHouse memory cap: the server refuses work above it instead of
 // letting the kernel OOM-kill the job.
-const CH_MEMORY_BYTES = Number(env.RUST_TEST_CLICKHOUSE_MEMORY_BYTES ?? 3_200_000_000);
+const CH_MEMORY_BYTES = Number(env.RUST_TEST_CLICKHOUSE_MEMORY_BYTES ?? 5_000_000_000);
 
 const t0 = Date.now();
 const secs = () => ((Date.now() - t0) / 1000).toFixed(1);
