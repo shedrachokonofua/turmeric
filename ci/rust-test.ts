@@ -342,7 +342,6 @@ async function startStack(index: number): Promise<Stack> {
       `--postgresql_port=${ports.chPostgres}`,
       "--listen_host=127.0.0.1",
       `--max_server_memory_usage=${CH_MEMORY_BYTES}`,
-      "--background_pool_size=4",
       "--background_schedule_pool_size=8",
       "--background_common_pool_size=4",
       "--mark_cache_size=67108864",
