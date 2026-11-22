@@ -408,8 +408,8 @@ impl Control {
                 actor: actor.clone(),
                 resource_id: project_id,
                 details: AuditDetails::ProjectCreated {
-                    timezone: new.settings.timezone.clone(),
-                    test_account_filters: new.settings.test_account_filters.len(),
+                    timezone: settings.timezone.clone(),
+                    test_account_filters: settings.test_account_filters.len(),
                 },
             },
         )
