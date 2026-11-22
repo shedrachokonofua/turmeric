@@ -3241,15 +3241,7 @@ fn overlapping_definition_steps_compile() {
         // Both matchers consume one occurrence per position, so two steps
         // over the same raw event need two occurrences instead of a guard.
         for order in ["ordered", "strict"] {
-            let input = funnel_document(
-                steps.clone(),
-                order,
-                1,
-                "minute",
-                SINCE,
-                UNTIL,
-                json!({}),
-            );
+            let input = funnel_document(steps.clone(), order, 1, "minute", SINCE, UNTIL, json!({}));
             assert!(
                 compile_with(&input, context("project-a"), &signup).is_ok(),
                 "{order} {steps}"
