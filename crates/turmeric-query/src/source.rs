@@ -17,6 +17,13 @@
 //! person snapshots, derived joins and every insight kind see the same actors.
 //! Definition mirrors and lookup rows are not event populations and are never
 //! sampled.
+//! The events leaf names the compiler-owned stored property columns. A
+//! sampled wrapper's `SELECT *` and a derived `base.*` keep only columns the
+//! inner select projected, so those columns are named on the leaf itself.
+//! A restricted surface does not contain them. Its compiler reads the
+//! surface view's sanitized `properties` and must not name these columns;
+//! [`crate::materialized`] substitutes only when the caller says the leaf
+//! carries them.
 
 /// Definition mirror parents. Their rows carry the document as JSON text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +31,7 @@ pub(crate) enum MirrorTable {
     VirtualEvents,
     PropertyRules,
     LookupTables,
+    EndpointPatterns,
 }
 
 impl MirrorTable {
@@ -32,6 +40,7 @@ impl MirrorTable {
             Self::VirtualEvents => "virtual_events",
             Self::PropertyRules => "property_rules",
             Self::LookupTables => "lookup_tables",
+            Self::EndpointPatterns => "endpoint_patterns",
         }
     }
 
@@ -41,12 +50,20 @@ impl MirrorTable {
             Self::VirtualEvents => "virtual-events",
             Self::PropertyRules => "property-rules",
             Self::LookupTables => "lookup-tables",
+            Self::EndpointPatterns => "endpoint-patterns",
         }
     }
 }
 
 pub(crate) enum Table {
     Events,
+    /// The surface view of a restricted reader: the canonical projection with
+    /// the sanitized `properties`, project-guarded inside the view. It carries
+    /// no stored property column, so a statement over it must not name one.
+    Surface {
+        /// Qualified, quoted view name from [`crate::compile_common::ReadLeaf`].
+        view: String,
+    },
     /// Latest version of each named parent, tombstones included so the caller
     /// can tell a deleted definition from an unknown one. `names` are bound
     /// placeholders, never name text.
@@ -83,21 +100,51 @@ impl Source {
         }))
     }
 
+    fn surface(view: &str) -> Self {
+        Self::Subquery(Box::new(Self::Table {
+            table: Table::Surface {
+                view: view.to_owned(),
+            },
+            project_guard: true,
+        }))
+    }
+
     /// The events leaf every insight reads. `sampling` is the validated
     /// request: an exact request (absent or `1`) renders the unfiltered leaf,
     /// and an explicit `(0, 1)` factor filters actors by the bound
     /// `sample_kept`. `actor` is the resolved-person expression the kind
     /// already uses. The caller must bind `sample_kept` whenever this returns a
     /// sampled leaf; [`crate::compile_common::bind_sampling`] does so for the
-    /// same request.
-    pub(crate) fn sampled_events(sampling: Option<&crate::Sampling>, actor: &str) -> Self {
+    /// same request. A restricted leaf reads the surface view, so the same
+    /// statement runs under the reader's column grants.
+    pub(crate) fn sampled_events(
+        leaf: &crate::ReadLeaf,
+        sampling: Option<&crate::Sampling>,
+        actor: &str,
+    ) -> Self {
+        let base = match &leaf.surface {
+            Some(view) => Self::surface(view),
+            None => Self::events(),
+        };
         if crate::SamplingEstimate::from_request(sampling).is_none() {
-            return Self::events();
+            return base;
         }
         Self::SampledEvents {
-            inner: Box::new(Self::events()),
+            inner: Box::new(base),
             actor: actor.to_owned(),
         }
+    }
+
+    /// `source` with a `kept` column: 1 when the row's actor is in the sample,
+    /// 0 otherwise. A sampled path marks the source it already reads, derived
+    /// properties included, so the steps and the complete-session check share
+    /// that one scan. The caller must bind `sample_kept`.
+    pub(crate) fn marked(source: String, actor: &str) -> String {
+        format!(
+            "(SELECT *, toUInt8(cityHash64(project_id, {actor}) % {slots} < {kept}) AS kept FROM {source})",
+            slots = crate::sampling::SAMPLE_SLOTS,
+            kept = crate::sampling::kept_placeholder(),
+        )
     }
 
     pub(crate) fn mirror(table: MirrorTable, names: Vec<String>) -> Self {
@@ -127,7 +174,46 @@ impl Source {
             Self::Table {
                 table: Table::Events,
                 ..
-            } => "SELECT * FROM turmeric.events WHERE project_id = {project:String}".to_owned(),
+            } => format!(
+                "SELECT *, {columns} FROM turmeric.events WHERE project_id = {{project:String}}",
+                columns = crate::materialized::PROJECTION
+            ),
+            // The view guards itself; the predicate repeats the leaf guard so
+            // every events leaf carries it structurally, not by trust.
+            Self::Table {
+                table: Table::Surface { view },
+                ..
+            } => format!("SELECT * FROM {view} WHERE project_id = {{project:String}}"),
+            // An endpoint pattern's name is its `pattern` column and it carries
+            // no document: `{}` is the only accepted definition. The latest
+            // version of every live saved pattern comes back, and tombstones
+            // only for the listed names, which need them to retire those
+            // names. The filter sits inside the subquery, after `FINAL`
+            // collapses versions, so unlisted tombstones never cross it. The
+            // read returns at most one row past what a compile can apply, so a
+            // project over the live limit is refused without loading its whole
+            // list.
+            Self::Table {
+                table:
+                    Table::Mirror {
+                        table: MirrorTable::EndpointPatterns,
+                        names,
+                    },
+                ..
+            } => {
+                let listed = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" OR pattern IN ({})", names.join(", "))
+                };
+                // Listed tombstones are at most `names.len()`, so with live rows
+                // capped at the limit plus one, a truncated read holds more live
+                // rows than the limit exactly when the project is over it.
+                let limit = turmeric_protocol::MAX_ENDPOINT_PATTERNS + names.len() + 1;
+                format!(
+                    "SELECT name, definition, deleted FROM (SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}} AND (deleted = 0{listed})) LIMIT {limit}"
+                )
+            }
             Self::Table {
                 table: Table::Mirror { table, names },
                 ..

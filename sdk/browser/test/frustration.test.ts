@@ -406,3 +406,41 @@ for (const suffix of ["", "?utm=x", "#details", "?utm=x#details"]) {
     });
   }
 }
+
+test("page group redacts URL-derived addresses and tokens", () => {
+  const originalWorker = globalThis.Worker;
+  const originalHref = location.href;
+  const captured: Captured[] = [];
+  const clock = clockHarness();
+  const listeners = spyOn(window, "addEventListener");
+  let stop: (() => void) | undefined;
+  try {
+    history.replaceState(
+      {},
+      "",
+      "/customers/ada@example.com/reset/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+    );
+    globalThis.Worker = synchronousWorker();
+    stop = installFrustration({
+      maskAllText: false,
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      enqueue: (name, properties, options) => captured.push({ signal: { id: "", name, properties }, options }),
+    });
+    const leave = listeners.mock.calls.find(([type]) => type === "pagehide")![1] as EventListener;
+    leave(new Event("pagehide"));
+    const score = captured.find(entry => entry.signal.name === "$frustration_score")!;
+    expect(score.signal.properties.$page_group).toBe(
+      "/customers/[REDACTED:email]/reset/[REDACTED:jwt]",
+    );
+    expect(JSON.stringify(captured)).not.toContain("ada@example.com");
+    expect(JSON.stringify(captured)).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+  } finally {
+    stop?.();
+    listeners.mockRestore();
+    (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
+    globalThis.Worker = originalWorker;
+    history.replaceState({}, "", originalHref);
+  }
+});

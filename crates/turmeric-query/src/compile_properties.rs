@@ -1,6 +1,6 @@
 use crate::policy_sql::{numeric, predicate_on};
 
-fn predicates(filters: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+fn predicates(filters: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, leaf: &crate::ReadLeaf, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
     let mut result = String::new();
     for filter in filters {
         if filter.source == FilterSource::Group {
@@ -11,10 +11,10 @@ fn predicates(filters: &[PropertyFilter], identity: &str, sampling: Option<&crat
         if missing_person {
             effective.operator = FilterOperator::IsSet;
         }
-        let predicate = predicate(&effective, parameters)?;
+        let predicate = predicate(&effective, leaf.stored(), parameters)?;
         if filter.source == FilterSource::Person {
             // Resolve both sides so anonymous snapshots follow identity merges.
-            let source = Source::sampled_events(sampling, identity).render();
+            let source = Source::sampled_events(leaf, sampling, identity).render();
             let membership = if missing_person { "NOT IN" } else { "IN" };
             result.push_str(&format!(" AND {identity} {membership} (SELECT person FROM (SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person) WHERE {predicate})"));
         } else {
@@ -33,15 +33,17 @@ fn property_ref(source: FilterSource, key: &str) -> Result<(&'static str, &str),
     })
 }
 
-fn predicate(filter: &PropertyFilter, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+fn predicate(filter: &PropertyFilter, stored: bool, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
     let (json, name) = property_ref(filter.source, &filter.key)?;
-    predicate_on(json, name, filter, &mut |value| bind(parameters, value))
+    predicate_on(json, name, filter, filter.source, stored, &mut |value| {
+        bind(parameters, value)
+    })
 }
 
 /// Predicates every compiled kind applies to the events it reads, after the
 /// insight's own filters. Bot handling and test-account exclusion live here so
 /// a later kind inherits them instead of growing its own copy.
-fn audience(insight: &Insight, test_accounts: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+fn audience(insight: &Insight, test_accounts: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, leaf: &crate::ReadLeaf, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
     let mut result = String::new();
     match insight.bots {
         crate::BotHandling::Include => {}
@@ -49,7 +51,7 @@ fn audience(insight: &Insight, test_accounts: &[PropertyFilter], identity: &str,
         crate::BotHandling::Only => result.push_str(&format!(" AND ({})", bot_predicate(parameters))),
     }
     if insight.filter_test_accounts {
-        let test_accounts = test_account_predicate(test_accounts, identity, sampling, parameters)?;
+        let test_accounts = test_account_predicate(test_accounts, identity, sampling, leaf, parameters)?;
         result.push_str(&format!(" AND NOT ({test_accounts})"));
     }
     Ok(result)
@@ -78,7 +80,7 @@ fn bot_predicate(parameters: &mut Vec<(String, Parameter)>) -> String {
 /// OR of the project's test-account filters. An empty list matches nothing,
 /// so excluding it drops no one. Person filters use the same identity-resolved
 /// snapshot as insight person filters; event filters read the row.
-fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, leaf: &crate::ReadLeaf, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
     if filters.is_empty() {
         return Ok("0".to_owned());
     }
@@ -96,7 +98,7 @@ fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: 
         if missing_person {
             effective.operator = FilterOperator::IsSet;
         }
-        let predicate = predicate(&effective, parameters)?;
+        let predicate = predicate(&effective, leaf.stored(), parameters)?;
         if filter.source == FilterSource::Person {
             if missing_person { person_out.push(predicate); } else { person_in.push(predicate); }
         } else {
@@ -104,7 +106,7 @@ fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: 
         }
     }
     if !person_in.is_empty() || !person_out.is_empty() {
-        let source = Source::sampled_events(sampling, identity).render();
+        let source = Source::sampled_events(leaf, sampling, identity).render();
         let snapshot = format!("(SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person)");
         // One scan per branch. `is_not_set` was rewritten to `is_set`, so a
         // rule matches the people outside its set, and several combine with

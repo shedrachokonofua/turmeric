@@ -33,7 +33,8 @@ pub async fn readers(ch_project_ids: &[&str]) -> Option<turmeric_chaccess::Reade
             serde_json::json!({ "password": credentials.password }),
         );
     }
-    let document = serde_json::json!({ "projects": projects }).to_string();
+    let document =
+        serde_json::json!({ "version": 2, "projects": projects, "restricted": {} }).to_string();
     let manifest =
         turmeric_chaccess::ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
     Some(turmeric_chaccess::ReaderFactory::new(url, manifest))
@@ -105,6 +106,8 @@ pub async fn project_state(
             objects,
             kek_lookup,
             nats: None,
+            erasure_start: 0,
+            erasure_end: 24 * 60,
         },
         token.plaintext,
         project.project.id,

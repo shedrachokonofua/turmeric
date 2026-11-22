@@ -10,6 +10,8 @@ publish.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 clickhouse.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
 turmeric-protocol.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -18,7 +20,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 turmeric-chaccess = { path = "../turmeric-chaccess" }
 turmeric-control = { path = "../turmeric-control" }
 turmeric-store = { path = "../turmeric-store" }

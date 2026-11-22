@@ -40,6 +40,9 @@ use uuid::Uuid;
 const ORIGIN: &str = "https://q.test";
 const KEY: &[u8] = &[7u8; 32];
 
+/// The default `[ingest] quota_retention_bytes`.
+const DEFAULT_RETENTION: usize = 64 * 1024 * 1024;
+
 fn required(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),
@@ -88,14 +91,6 @@ async fn world(settings: ProjectSettings) -> Option<World> {
 async fn world_with(
     settings: ProjectSettings,
     objects: Option<turmeric_objects::Storage>,
-) -> Option<World> {
-    world_with_capacity(settings, objects, 64 * 1024 * 1024).await
-}
-
-async fn world_with_capacity(
-    settings: ProjectSettings,
-    objects: Option<turmeric_objects::Storage>,
-    quota_retention_bytes: usize,
 ) -> Option<World> {
     let (Some(database), Some(nats), Some(clickhouse_url)) = (
         required("TURMERIC_DATABASE_URL"),
@@ -197,7 +192,7 @@ async fn world_with_capacity(
         clock.clone(),
     ));
     let retention = Arc::new(turmeric_ingest::retention::Retention::new(
-        quota_retention_bytes,
+        DEFAULT_RETENTION,
         metrics.clone(),
     ));
     let quota = Arc::new(Adapter::new(
@@ -225,6 +220,8 @@ async fn world_with_capacity(
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     });
     Some(World {
         api,
@@ -288,6 +285,7 @@ fn state(
         replay_quota: Arc::new(turmeric_ingest::replay_quota::Adapter::new(
             evaluator, clock, retention,
         )),
+        batch_gate: Default::default(),
     }
 }
 
@@ -815,14 +813,10 @@ async fn http_publish_failure_retries_without_double_charge() {
 
 #[tokio::test]
 async fn http_evicted_batch_retry_stores_one_row() {
-    let Some(world) = world_with_capacity(
-        ProjectSettings {
-            max_events_per_day: Some(32),
-            ..ProjectSettings::default()
-        },
-        None,
-        4096,
-    )
+    let Some(world) = world(ProjectSettings {
+        max_events_per_day: Some(32),
+        ..ProjectSettings::default()
+    })
     .await
     else {
         return;
@@ -849,26 +843,14 @@ async fn http_evicted_batch_retry_stores_one_row() {
         &batch_id.to_string(),
     );
     assert!(world.retention.batch(&key, Utc::now()).is_some());
-    // Distinct batches push the first request out of the byte budget.
-    for _ in 0..8 {
-        let (status, response) = post(
-            &world.ingest,
-            &world.ch_project,
-            batch(
-                &Uuid::new_v4().to_string(),
-                at,
-                vec![event(Uuid::new_v4(), at)],
-                vec![],
-                vec![],
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{response}");
-    }
+    // Drop the adapter's metadata while the evaluator keeps the request
+    // decision and its reservation.
+    world.retention.shrink(0, Utc::now());
     assert!(world.retention.batch(&key, Utc::now()).is_none());
-    // The retry is admitted again with the projection the evaluator still
-    // names; its channel message id is unchanged, so the stream's duplicate
-    // window keeps the original stored row.
+    assert_eq!(world.retention.retained_bytes(), 0);
+    // The retry recovers the evaluator's finished decision instead of
+    // admitting again; its channel message id is unchanged, so the stream's
+    // duplicate window keeps the original stored row.
     let (status, response) = post(&world.ingest, &world.ch_project, body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let mut rows: u64 = 0;

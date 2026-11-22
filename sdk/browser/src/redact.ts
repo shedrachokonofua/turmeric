@@ -41,37 +41,78 @@ function redactJsonOAuth(input: string): string {
 const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 
 export function redactText(input: string): string {
-  return redactOAuthParams(redactJsonOAuth(input), true)
-    .replace(EMAIL, "[REDACTED:email]")
+  return redactEncodedEmails(
+    redactOAuthParams(redactJsonOAuth(input), true).replace(EMAIL, "[REDACTED:email]"),
+  )
     .replace(JWT, "[REDACTED:jwt]")
     .replace(CARD, redactIfCard)
     .replace(DIGITS, "[REDACTED:digits]");
 }
 
-export function redactUrl(input: string): string {
-  return redactText(redactEncodedEmails(redactOAuthParams(stripUserinfo(input), false)));
-}
-
-// `%40` is an encoded `@`, which EMAIL cannot match. The local part takes only
-// escapes that decode to an address character, so an encoded delimiter such as
-// `%2F` stays as written and the URL's structure is unchanged.
-const ENCODED_EMAIL = /(?:[A-Za-z0-9._+-]|%[0-9A-Fa-f]{2})+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// `%40` is an encoded `@`, which EMAIL cannot match, and urlencoded form
+// bodies are captured as their encoded text. The local part takes only
+// escapes that decode to an address character, so an encoded delimiter such
+// as `%2F` stays as written and the body's structure is unchanged. A regex
+// for this backtracks over every address character when no valid candidate
+// follows, which stalls the capture path on a large body; each `%40` is
+// instead walked once, so the pass is linear.
+const ADDRESS_CHAR = /[A-Za-z0-9._+-]/;
+const DOMAIN_CHAR = /[A-Za-z0-9.-]/;
+const HEX_PAIR = /^[0-9A-Fa-f]{2}$/;
+const TLD_CHAR = /[A-Za-z]/;
 
 function redactEncodedEmails(input: string): string {
-  return input.replace(ENCODED_EMAIL, (candidate) => {
-    const local = candidate.slice(0, candidate.lastIndexOf("%40"));
-    const tokens = local.match(/%[0-9A-Fa-f]{2}|[\s\S]/g) ?? [];
-    let localStart = tokens.length;
-    while (localStart > 0 && isAddressToken(tokens[localStart - 1]!)) {
-      localStart--;
+  let out = "";
+  let copied = 0;
+  let from = 0;
+  for (let at = input.indexOf("%40", from); at !== -1; at = input.indexOf("%40", from)) {
+    let start = at;
+    while (start > from) {
+      if (start - 3 >= from && input[start - 3] === "%" && HEX_PAIR.test(input.slice(start - 2, start))) {
+        if (!ADDRESS_CHAR.test(String.fromCharCode(parseInt(input.slice(start - 2, start), 16)))) break;
+        start -= 3;
+        continue;
+      }
+      if (!ADDRESS_CHAR.test(input[start - 1]!)) break;
+      start--;
     }
-    return tokens.slice(0, localStart).join("") + "[REDACTED:email]";
-  });
+    const domainEnd = (() => {
+      let end = at + 3;
+      while (end < input.length && DOMAIN_CHAR.test(input[end]!)) end++;
+      return end;
+    })();
+    // The regex backtracks from the domain run's end to the rightmost dot
+    // with two or more letters after it; the match ends after those letters,
+    // so a later digit or hyphen stays outside the replacement.
+    let matchEnd = -1;
+    for (let k = domainEnd - 1; k > at + 3 && matchEnd === -1; k--) {
+      if (input[k] !== ".") continue;
+      let letters = k + 1;
+      while (letters < domainEnd && TLD_CHAR.test(input[letters]!)) letters++;
+      if (letters - k - 1 >= 2) matchEnd = letters;
+    }
+    // The regex needs at least one local token before `%40`, and a token is
+    // an address character or any `%xx` escape. The backward scan starts the
+    // replacement at the first token that does not decode to an address
+    // character, so a delimiter escape such as `%25` stays in place while the
+    // `%40` and domain are still replaced, as the regex baseline did.
+    const hasLocal =
+      at > from &&
+      ((at - 3 >= from && input[at - 3] === "%" && HEX_PAIR.test(input.slice(at - 2, at))) ||
+        ADDRESS_CHAR.test(input[at - 1]!));
+    if (!hasLocal || matchEnd === -1) {
+      from = at + 3;
+      continue;
+    }
+    out += input.slice(copied, start) + "[REDACTED:email]";
+    copied = matchEnd;
+    from = matchEnd;
+  }
+  return copied === 0 ? input : out + input.slice(copied);
 }
 
-function isAddressToken(token: string): boolean {
-  const decoded = token.length === 3 ? String.fromCharCode(parseInt(token.slice(1), 16)) : token;
-  return /^[A-Za-z0-9._+-]$/.test(decoded);
+export function redactUrl(input: string): string {
+  return redactText(redactOAuthParams(stripUserinfo(input), false));
 }
 
 // Works on text rather than a parsed URL: `new URL` refuses to clear userinfo

@@ -5,6 +5,12 @@
 //! filters as escaped literals inside privileged ClickHouse DDL. Both render
 //! through [`predicate_on`], so row policies and compiled queries evaluate
 //! exactly the same typed, bound, null and presence semantics.
+//!
+//! An allowlisted raw event property reads its stored column when `stored`
+//! is set. Presence, type and every non-string comparison still read the JSON
+//! column, so a missing key, an explicit null, an empty string and a wrong
+//! JSON type stay distinct. Person snapshots, `derived_properties` and a
+//! restricted surface pass `stored = false`.
 
 use chrono::DateTime;
 
@@ -25,12 +31,21 @@ pub(crate) fn numeric(json: &str, key: &str) -> String {
 /// compiled queries, an escaped literal for stored DDL). `filter` must already
 /// be validated; `key` is data, never SQL text, and is transported through
 /// `bind` like every other value.
+///
+/// Substitution happens inside [`crate::materialized`] and only for an event
+/// filter: a person snapshot is aliased back to `properties`, so the column
+/// name alone cannot tell the two reads apart. `source` is that filter's
+/// source. `derived_properties` and every other JSON column stay on
+/// `JSONExtract`.
 pub fn predicate_on(
     json: &str,
     key: &str,
     filter: &PropertyFilter,
+    source: crate::insight::FilterSource,
+    stored: bool,
     bind: &mut dyn FnMut(Parameter) -> String,
 ) -> Result<String, InsightError> {
+    let logical = key;
     let key = bind(Parameter::String(key.to_owned()));
     let present = format!("JSONHas({json}, {key}) AND JSONType({json}, {key}) != 'Null'");
     if filter.operator.is_presence() {
@@ -48,7 +63,7 @@ pub fn predicate_on(
     for value in &filter.values {
         let (expression, datum, guard) = match value {
             FilterValue::String(value) => (
-                format!("JSONExtractString({json}, {key})"),
+                crate::materialized::string_expr(json, logical, &key, source, stored),
                 Parameter::String(value.clone()),
                 format!("JSONType({json}, {key}) = 'String'"),
             ),
@@ -64,7 +79,8 @@ pub fn predicate_on(
             ),
             FilterValue::DateTime(value) => (
                 format!(
-                    "parseDateTime64BestEffortOrNull(JSONExtractString({json}, {key}), 3, 'UTC')"
+                    "parseDateTime64BestEffortOrNull({}, 3, 'UTC')",
+                    crate::materialized::string_expr(json, logical, &key, source, stored)
                 ),
                 Parameter::Int64(
                     DateTime::parse_from_rfc3339(value)

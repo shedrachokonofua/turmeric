@@ -54,7 +54,7 @@
 //!   the `events` view plus ungranted support objects (`person_pass_source`,
 //!   `person_pass` and `person_pass_secret` when needed). The reader is
 //!   granted column-level `SELECT` on the canonical fourteen-column
-//!   event projection, full `SELECT` on the four definition mirrors it needs to
+//!   event projection, full `SELECT` on the five definition mirrors it needs to
 //!   resolve definitions under the same project policies, `SELECT` on the
 //!   surface view, and `dictGet` on the project identity dictionary plus the
 //!   surface person dictionary. The unrestricted shared role is never granted.
@@ -124,15 +124,15 @@ use turmeric_query::{
 use uuid::Uuid;
 
 use crate::{
-    Credentials, DATABASE, Error, Limits, PROFILE, QUOTA_INTERVAL_SECS, Result, assign_quota,
-    generate_password, ident, identity_dictionary_ddl, identity_dictionary_name, literal,
-    user_name, validate_ch_project_id,
+    Credentials, DATABASE, Error, Limits, MAX_PASSWORD_BYTES, PROFILE, QUOTA_INTERVAL_SECS, Result,
+    assign_quota, generate_password, ident, identity_dictionary_ddl, identity_dictionary_name,
+    literal, user_name, validate_ch_project_id,
 };
 
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
@@ -148,11 +148,12 @@ pub const PROJECT_QUOTA_PREFIX: &str = "turmeric_rq_";
 
 /// Definition mirrors the compiler reads for definitions; they carry no
 /// restricted values, only the project guard applies.
-const MIRRORS: [&str; 4] = [
+const MIRRORS: [&str; 5] = [
     "virtual_events",
     "property_rules",
     "lookup_tables",
     "lookup_rows",
+    "endpoint_patterns",
 ];
 
 /// How long a `person_pass` dictionary may serve a loaded value, in seconds.
@@ -162,7 +163,7 @@ const PERSON_PASS_LIFETIME_MAX: u64 = 120;
 /// Canonical safe logical source and identity names for one surface. The
 /// compiler swaps only the table and dictionary names into otherwise unchanged
 /// compiled SQL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestrictedSources {
     /// The event projection: `<surface>.events`.
     pub events: String,
@@ -177,7 +178,7 @@ pub struct RestrictedSources {
 /// it was provisioned for, the restriction digest, the applied provisioner
 /// schema revision, the canonical source/identity mapping and the credential
 /// selector (the ClickHouse user). It never carries a password.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestrictedDescriptor {
     /// The authenticated project's `ch_project_id`.
     pub project: String,
@@ -201,6 +202,13 @@ impl RestrictedDescriptor {
     /// The surface database name (also the user and row-policy name).
     pub fn surface(&self) -> &str {
         &self.user
+    }
+
+    /// The qualified, quoted name of the surface's event view: the canonical
+    /// projection a restricted reader compiles against, with the sanitized
+    /// `properties` and no stored property column.
+    pub fn events_view(&self) -> String {
+        format!("{}.events", ident(self.surface()))
     }
 
     /// Whether this descriptor still describes `access` for `ch_project_id`:
@@ -541,7 +549,14 @@ fn person_terms(predicates: &[&PropertyFilter], json: &str) -> Result<Vec<String
         if negated {
             effective.operator = FilterOperator::IsSet;
         }
-        let predicate = predicate_on(json, &effective.key, &effective, &mut literal_parameter)?;
+        let predicate = predicate_on(
+            json,
+            &effective.key,
+            &effective,
+            FilterSource::Person,
+            true,
+            &mut literal_parameter,
+        )?;
         terms.push(if negated {
             format!("NOT ({predicate})")
         } else {
@@ -562,7 +577,18 @@ fn events_policy_using(
 ) -> Result<String> {
     let mut parts = vec![format!("project_id = {}", literal(ch_project_id))];
     for filter in normalized.event_predicates() {
-        let predicate = predicate_on("properties", &filter.key, filter, &mut literal_parameter)?;
+        // The policy runs on turmeric.events, which carries the stored copies.
+        // A hidden allowlisted key is still absent from the surface view, so
+        // the reader's SELECT cannot name the column. The compiler has no
+        // source for that view yet; when it does, it must not name prop_*.
+        let predicate = predicate_on(
+            "properties",
+            &filter.key,
+            filter,
+            FilterSource::Event,
+            true,
+            &mut literal_parameter,
+        )?;
         parts.push(format!("({predicate})"));
     }
     let terms = person_terms(&normalized.person_predicates(), "properties")?;
@@ -1014,12 +1040,27 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     if dictionary == 0 {
         return Ok(());
     }
-    admin
+    // A deprovision running concurrently with another provisioner's
+    // `CREATE OR REPLACE DICTIONARY` can observe the dictionary between the
+    // drop and the recreate. Reloading a dictionary that no longer exists is
+    // not this surface's failure: the next provision recreates it.
+    if let Err(error) = admin
         .query(&format!(
             "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
         ))
         .execute()
-        .await?;
+        .await
+    {
+        let message = error.to_string();
+        if !message.contains("not found") {
+            return Err(Error::ClickHouse(error));
+        }
+        tracing::info!(
+            event = "chaccess.restricted.hidden_keys.reload_skipped",
+            surface = %surface,
+            "hidden-key dictionary disappeared before reload; leaving it for the next provision"
+        );
+    }
     Ok(())
 }
 
@@ -1490,6 +1531,12 @@ pub async fn ensure_restricted(
 
 /// Refuses a new surface before any shared-table DDL when the hard global or
 /// per-project ceiling is reached. Existing surfaces may always be re-asserted.
+///
+/// The counts are of native objects that exist now, so a surface that is
+/// retired in the document but not yet pruned still occupies its slot: the cap
+/// bounds ClickHouse users and databases, not credentials. A replacement that
+/// would cross it has to free the slot first, by withdrawing and pruning the
+/// surface it replaces.
 async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &str) -> Result<()> {
     let total = count(
         admin,
@@ -1663,6 +1710,33 @@ async fn reserve_materializations(
     Ok(())
 }
 
+/// Removes one test surface's ledger rows.
+///
+/// Production deprovision deliberately does not refund the I/O a project
+/// already spent. A service test that provisions a fresh surface on every run
+/// would otherwise exhaust the cluster-wide rolling budget, and a failure
+/// between provision and teardown would leave that spend behind. Tests call
+/// this for the surfaces they created; it changes no native object.
+pub async fn release_test_materializations(admin: &Client, surface: &str) -> Result<()> {
+    let exists = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
+        &[INTERNAL_DATABASE, MATERIALIZATION_BUDGET],
+    )
+    .await?;
+    if exists == 0 {
+        return Ok(());
+    }
+    admin
+        .query(&format!(
+            "ALTER TABLE {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
+             DELETE WHERE surface = {}",
+            literal(surface)
+        ))
+        .execute()
+        .await?;
+    Ok(())
+}
 /// [`ensure_restricted`] with explicit quota limits. Test-only in practice: the
 /// restricted-reader suite proves the per-project quota actually trips and that
 /// a policy does not multiply the project's allowance.
@@ -1671,6 +1745,51 @@ pub async fn ensure_restricted_with_limits(
     project: &Project,
     access: &EffectiveAccess,
     limits: Limits,
+) -> Result<Option<Credentials>> {
+    ensure_restricted_impl(admin, project, access, limits, false, None).await
+}
+
+/// Replaces one restricted surface's password after re-asserting every
+/// enforcement object. The new credential is returned exactly once; a failure
+/// before that point leaves the surface unready and the caller must rotate
+/// again. Routine [`ensure_restricted`] never calls this.
+pub async fn rotate_restricted(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+) -> Result<Credentials> {
+    rotate_restricted_password(admin, project, access, None).await
+}
+
+/// [`rotate_restricted`] installing `password` when it is `Some`.
+///
+/// A published manifest supplies the password it already wrote. `None`
+/// generates one, for callers that print the credential instead of mounting it.
+pub async fn rotate_restricted_password(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+    password: Option<String>,
+) -> Result<Credentials> {
+    if let Some(password) = &password
+        && (password.is_empty() || password.len() > MAX_PASSWORD_BYTES)
+    {
+        return Err(Error::Readers(
+            "reader password is empty or longer than the limit".into(),
+        ));
+    }
+    ensure_restricted_impl(admin, project, access, Limits::default(), true, password)
+        .await?
+        .ok_or_else(|| Error::Readers("restricted surface rotation produced no credential".into()))
+}
+
+async fn ensure_restricted_impl(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+    limits: Limits,
+    rotate: bool,
+    password: Option<String>,
 ) -> Result<Option<Credentials>> {
     if access.project_id != project.id {
         return Err(Error::UnsupportedRestriction(
@@ -1691,7 +1810,15 @@ pub async fn ensure_restricted_with_limits(
     if created {
         ensure_surface_capacity(admin, &project.ch_project_id, &surface).await?;
     }
-    let password = created.then(generate_password);
+    let password = if created || rotate {
+        Some(password.unwrap_or_else(generate_password))
+    } else {
+        None
+    };
+    // A created user exists before its policies and grants, so it must not be
+    // reachable in that window. This throwaway password is never returned or
+    // published; the final ALTER installs the credential the caller receives.
+    let bootstrap = created.then(generate_password);
     let plan = sanitizer_plan(admin, &project.ch_project_id, &surface, &normalized).await?;
     reserve_materializations(
         admin,
@@ -1715,27 +1842,21 @@ pub async fn ensure_restricted_with_limits(
         ensure_view(admin, &project.ch_project_id, &surface, &normalized).await?;
         let person_secret =
             ensure_person_pass(admin, &project.ch_project_id, &surface, &normalized).await?;
-        match password.as_deref() {
-            Some(password) => admin
+        match (created, bootstrap.as_deref()) {
+            (true, Some(bootstrap)) => admin
                 .query(&format!(
                     "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
-                    literal(password)
+                    literal(bootstrap)
                 ))
                 .execute()
                 .await?,
-            None => admin
+            _ => admin
                 .query(&format!(
                     "CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"
                 ))
                 .execute()
                 .await?,
         }
-        admin
-            .query(&format!(
-                "ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"
-            ))
-            .execute()
-            .await?;
         ensure_policies(
             admin,
             &project.ch_project_id,
@@ -1746,6 +1867,23 @@ pub async fn ensure_restricted_with_limits(
         .await?;
         apply_grants(admin, &project.ch_project_id, &surface, &normalized).await?;
         assign_project_quota(admin, project, limits).await?;
+        // Credential and profile last: before this statement the user carries
+        // an unpublished password, so no reader can observe a partial surface.
+        match password.as_deref() {
+            Some(password) => admin
+                .query(&format!(
+                    "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
+                    literal(password)
+                ))
+                .execute()
+                .await?,
+            None => admin
+                .query(&format!(
+                    "ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"
+                ))
+                .execute()
+                .await?,
+        }
         Ok::<(), Error>(())
     }
     .await;
@@ -1786,7 +1924,7 @@ pub async fn ensure_restricted_with_limits(
 type GrantKey = (String, Option<String>, Option<String>, Option<String>);
 
 /// The exactly closed explicit-grant set of a surface reader: column-level
-/// event reads, the four definition mirrors, the surface view, and only the
+/// event reads, the five definition mirrors, the surface view, and only the
 /// two dictionary `dictGet` privileges its row policy and surface need.
 fn expected_grants(
     ch_project_id: &str,
@@ -2179,15 +2317,69 @@ pub async fn deprovision_restricted(
 ) -> Result<()> {
     let normalized = Normalized::new(restrictions)?;
     let (surface, _digest) = normalized.identity(&project.ch_project_id)?;
+    deprovision_surface(admin, project, &surface).await
+}
+
+/// Retires one surface named by a previously published descriptor.
+///
+/// This is the artifact owner's removal primitive: after a new manifest no
+/// longer carries an authority, the old ClickHouse surface is dropped here.
+/// The descriptor must be for `project` and name a provisioner surface; the
+/// dropped objects are the same closed set as [`deprovision_restricted`].
+pub async fn deprovision_restricted_descriptor(
+    admin: &Client,
+    project: &Project,
+    descriptor: &RestrictedDescriptor,
+) -> Result<()> {
+    if descriptor.project != project.ch_project_id || descriptor.project_id != project.id {
+        return Err(Error::UnsupportedRestriction(
+            "restricted descriptor belongs to another project".to_owned(),
+        ));
+    }
+    if !descriptor.user.starts_with(SURFACE_PREFIX)
+        || descriptor.user.len() > 128
+        || !descriptor.user[SURFACE_PREFIX.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(Error::UnsupportedRestriction(
+            "restricted descriptor does not name a provisioner surface".to_owned(),
+        ));
+    }
+    deprovision_surface(admin, project, &descriptor.user).await
+}
+
+/// Test seam: `TURMERIC_TEST_FAIL_DEPROVISION=1` makes the next
+/// `deprovision_surface` fail before it drops anything. The real CLI cannot be
+/// made to fail a prune partway through, and the retry contract needs that
+/// failure, so the lifecycle test sets it for one invocation. It is consumed
+/// on first use so a later prune in the same process is real.
+fn fail_deprovision_once() -> bool {
+    static ARMED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("TURMERIC_TEST_FAIL_DEPROVISION").is_ok());
+    if !*ARMED {
+        return false;
+    }
+    static CONSUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !CONSUMED.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+async fn deprovision_surface(admin: &Client, project: &Project, surface: &str) -> Result<()> {
+    if fail_deprovision_once() {
+        return Err(Error::Readers(
+            "test seam: deprovision interrupted before any object was dropped".to_owned(),
+        ));
+    }
+
     admin
-        .query(&format!("DROP USER IF EXISTS {}", ident(&surface)))
+        .query(&format!("DROP USER IF EXISTS {}", ident(surface)))
         .execute()
         .await?;
     for table in std::iter::once("events").chain(MIRRORS) {
         admin
             .query(&format!(
                 "DROP POLICY IF EXISTS {} ON {DATABASE}.{}",
-                ident(&surface),
+                ident(surface),
                 ident(table)
             ))
             .execute()
@@ -2196,22 +2388,22 @@ pub async fn deprovision_restricted(
     admin
         .query(&format!(
             "DROP DICTIONARY IF EXISTS {}.person_pass",
-            ident(&surface)
+            ident(surface)
         ))
         .execute()
         .await?;
-    clear_hidden_keys(admin, &surface).await?;
+    clear_hidden_keys(admin, surface).await?;
     for person in [false, true] {
         admin
             .query(&format!(
                 "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
-                ident(&sanitizer_column(&surface, person))
+                ident(&sanitizer_column(surface, person))
             ))
             .execute()
             .await?;
     }
     admin
-        .query(&format!("DROP DATABASE IF EXISTS {}", ident(&surface)))
+        .query(&format!("DROP DATABASE IF EXISTS {}", ident(surface)))
         .execute()
         .await?;
     assign_project_quota_if_present(admin, project).await?;

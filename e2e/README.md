@@ -52,6 +52,17 @@ the current key after the ingest settings cache expires, then asserts HTTP 429
 and its persisted warning. The composed test allows five minutes for these
 real cache lifetimes.
 
+`cargo test -p turmeric-ingest --test project_services` is a service test, not
+part of the Playwright suite. It needs `TURMERIC_DATABASE_URL` and
+`TURMERIC_NATS_URL`. The database user must be allowed to `CREATE DATABASE`:
+the cache tests create a `turmeric_cache_*` database so an exclusive lock on
+`projects` cannot stall other tests on the shared CI database, and they drop
+that database when the test finishes, fails during setup, or panics. The CI
+service user (`turmeric`, from `initdb -U turmeric`) has that privilege.
+Without `TURMERIC_DATABASE_URL` the binary skips unless
+`TURMERIC_REQUIRE_SERVICES` is set, in which case the missing database is a
+failure. See `.gitlab-ci.yml` (`.services`).
+
 Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
@@ -114,13 +125,15 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 `tests/control-plane.spec.ts` drives a second project through
 `http://127.0.0.1:4177`. Global setup bootstraps that project (its own org,
 signing key, edge credential and pinned API token) and `bootstrap
-clickhouse-sync --rotate --project <ch_project_id>` provisions each project's
-`turmeric_ro_<ch_project_id>` in turn. The harness starts the API with an empty
-reader manifest in a private temporary directory (mode 0700; file mode 0600),
-points `TURMERIC_CLICKHOUSE_READERS` at it, then replaces the file with the
-latest returned passwords; the running API reloads it before the next project
-read. Teardown removes that directory after the API stops. Nothing reaches the
-checkout, a checked-in artifact, the Docker build context or the retained logs.
+clickhouse-sync --rotate --project <ch_project_id> --manifest <file>` provisions
+each project's `turmeric_ro_<ch_project_id>` in turn. The harness starts the
+API with the empty `version: 2` document in a private temporary directory (mode
+0700; file mode 0600), points `TURMERIC_CLICKHOUSE_READERS` at it, then
+atomically replaces the file with the rotated entries; the running API reloads
+it before the next project read and restricted reads stay unavailable until a
+ready descriptor matches. Teardown removes that directory after the API stops.
+Nothing reaches the checkout, a checked-in artifact, the Docker build context
+or the retained logs.
 `edge/caddy/testdata/Caddyfile.e2e` carries that project's own directive UUID
 and credential; 4174, 4176 and 4175 keep the first project's.
 

@@ -729,6 +729,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
             retention.clone(),
         )),
         replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
+        batch_gate: Default::default(),
     };
     let warning = turmeric_ingest::warnings::decision(
         project.clone(),

@@ -1,5 +1,7 @@
 use turmeric_protocol::ingested::IngestedStackFrame;
-use turmeric_symbolicate::{Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, Reason, Symbolicator};
+use turmeric_symbolicate::{
+    Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, Reason, SymbolicationBudget, Symbolicator,
+};
 use turmeric_telemetry::Metrics;
 struct Fixture;
 impl Artifacts for Fixture {
@@ -21,6 +23,7 @@ fn main() {
                 column: Some((js.find("checkout").unwrap() + 1) as u32),
             }];
             let mut artifacts = Fixture;
+            let mut budget = SymbolicationBudget::new(usize::MAX);
             let result = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory())
                 .symbolicate(
                     &mut artifacts,
@@ -32,6 +35,7 @@ fn main() {
                         message: "cannot read total",
                         stack: &frames,
                     },
+                    &mut budget,
                 )
                 .await;
             let o = result.frames[0]

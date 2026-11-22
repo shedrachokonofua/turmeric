@@ -69,7 +69,11 @@ async function problem(request: APIRequestContext, token: string, path: string):
 }
 
 test("second project is isolated from browser through Caddy, ingest, worker and API", async ({ browser, request }) => {
-  test.setTimeout(300_000);
+  // Three deliberate 65 s ingest-cache waits plus the bounded polls put this
+  // spec's worst case above the old 420 s cap. On a loaded runner that cap
+  // fired before a poll could report its own failure. This is a correctness
+  // test, not a latency budget; keep the backstop above the bounded waits.
+  test.setTimeout(720_000);
   const beforeA = Number((await clickhouse(`SELECT count() n FROM turmeric.events WHERE project_id='${PROJECT.slug}'`))[0]?.n ?? 0);
   const context = await browser.newContext();
   let session = "";
@@ -154,6 +158,10 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
 
     const retained = mint(session, oldKid);
     const current = mint(session, newKid);
+    // Rotation keeps the previous key, but the new kid is absent from the
+    // ingest snapshot until the 60 s TTL expires. The edge config above only
+    // proves the edge refreshed.
+    await delay(INGEST_CACHE_TTL_MS + 5_000);
     expect(await probe(retained, session)).toBe(200);
     expect(await probe(current, session)).toBe(200);
 

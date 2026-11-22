@@ -6,7 +6,8 @@
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use turmeric_control::{
-    Control, CreatedProject, EdgeCredential, Error, NewProject, ProjectSettings, Result,
+    Control, CreatedProject, EdgeCredential, ErasureSubjectKind, Error, NewErasure, NewProject,
+    ProjectSettings, Result,
 };
 use uuid::Uuid;
 
@@ -325,4 +326,162 @@ async fn the_migration_lock_survives_a_commit_and_unlock_releases_it() {
         .expect("acquires after release");
     second.ensure().await.expect("the new holder owns the lock");
     second.unlock().await.expect("releases the second lock");
+}
+
+#[tokio::test]
+async fn endpoint_patterns_are_capped_per_project() {
+    let Some(control) = control().await else {
+        return;
+    };
+    let project = seed(&control, ProjectSettings::default()).await.project.id;
+    let kind = turmeric_control::DefinitionKind::EndpointPatterns;
+    let actor = turmeric_control::Actor::Platform;
+    let rows = || std::collections::BTreeMap::new();
+    for index in 0..32 {
+        control
+            .put_definition(
+                project,
+                kind,
+                &format!("/saved/{index}"),
+                json!({}),
+                rows(),
+                &actor,
+            )
+            .await
+            .unwrap();
+    }
+    let refused = control
+        .put_definition(project, kind, "/saved/32", json!({}), rows(), &actor)
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Invalid(_))),
+        "a 33rd live pattern is refused"
+    );
+    // Replacing a live name adds nothing, and a tombstone frees its slot.
+    control
+        .put_definition(
+            project,
+            kind,
+            "/saved/0",
+            json!({"replaced": true}),
+            rows(),
+            &actor,
+        )
+        .await
+        .unwrap();
+    control
+        .delete_definition(project, kind, "/saved/1", &actor)
+        .await
+        .unwrap();
+    control
+        .put_definition(project, kind, "/saved/32", json!({}), rows(), &actor)
+        .await
+        .unwrap();
+    // A name becomes a RE2 `match` in every later Paths query, so one past
+    // the byte cap is refused even when the project has a free slot.
+    let oversized = "x".repeat(turmeric_protocol::MAX_ENDPOINT_PATTERN_BYTES + 1);
+    let too_long = control
+        .put_definition(project, kind, &oversized, json!({}), rows(), &actor)
+        .await;
+    assert!(
+        matches!(too_long, Err(Error::Invalid(_))),
+        "an endpoint name past the byte cap is refused"
+    );
+}
+
+/// A deleted name stays as a tombstone in the ClickHouse mirror, so the number
+/// of distinct names a project may ever store is bounded too. Reusing a name
+/// updates its row and stays inside the bound.
+#[tokio::test]
+async fn endpoint_pattern_history_is_capped_per_project() {
+    let Some(control) = control().await else {
+        return;
+    };
+    let project = seed(&control, ProjectSettings::default()).await.project.id;
+    let kind = turmeric_control::DefinitionKind::EndpointPatterns;
+    let actor = turmeric_control::Actor::Platform;
+    let rows = || std::collections::BTreeMap::new();
+    for index in 0..turmeric_protocol::MAX_ENDPOINT_PATTERN_HISTORY {
+        let name = format!("/history/{index}");
+        control
+            .put_definition(project, kind, &name, json!({}), rows(), &actor)
+            .await
+            .unwrap();
+        control
+            .delete_definition(project, kind, &name, &actor)
+            .await
+            .unwrap();
+    }
+    let refused = control
+        .put_definition(
+            project,
+            kind,
+            "/history/one-more",
+            json!({}),
+            rows(),
+            &actor,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Invalid(_))),
+        "a new name past the history cap is refused"
+    );
+    // A tombstoned name is reused, not added.
+    control
+        .put_definition(project, kind, "/history/0", json!({}), rows(), &actor)
+        .await
+        .unwrap();
+    // A project that stored more names before the cap can still update one.
+    // The row is inserted directly, which is the state an upgrade finds.
+    let legacy = "/history/legacy";
+    sqlx::query(
+        "INSERT INTO definitions (id, project_id, kind, name, definition, version, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 1, clock_timestamp())",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(project)
+    .bind(kind.as_str())
+    .bind(legacy)
+    .bind(json!({}))
+    .execute(control.pool())
+    .await
+    .unwrap();
+    control
+        .put_definition(project, kind, legacy, json!({"kept": true}), rows(), &actor)
+        .await
+        .expect("an existing name past the cap is updated");
+}
+
+#[tokio::test]
+async fn erasure_accepts_an_incompressible_identifier() {
+    let Some(control) = control().await else {
+        eprintln!("skipping the erasure request against Postgres");
+        return;
+    };
+    let project = seed(&control, ProjectSettings::default()).await;
+    // Random UUIDs do not compress, so the btree entry for the subject exceeds
+    // its 2704-byte limit unless the live index uses a digest.
+    let mut subject = String::new();
+    while subject.len() < 3000 {
+        subject.push_str(&Uuid::new_v4().simple().to_string());
+    }
+    subject.truncate(3000);
+    let request = || NewErasure {
+        project_id: project.project.id,
+        principal: "test".into(),
+        subject_kind: ErasureSubjectKind::DistinctId,
+        subject: subject.clone(),
+        delete_after: chrono::Utc::now(),
+    };
+    let (first, created) = control
+        .create_erasure(request(), &turmeric_control::Actor::Platform)
+        .await
+        .expect("a 3000-byte subject is accepted");
+    assert!(created);
+    let (again, created) = control
+        .create_erasure(request(), &turmeric_control::Actor::Platform)
+        .await
+        .expect("the live request is returned");
+    assert!(!created);
+    assert_eq!(first.id, again.id);
 }

@@ -18,21 +18,45 @@
 
 FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS ui
 WORKDIR /src
+ARG TARGETARCH
 ARG BUN_VERSION=1.3.14
-RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "bun-v${BUN_VERSION}" \
-    && ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun \
-    && ln -sf /usr/local/bun/bin/bunx /usr/local/bin/bunx \
-    && bun --version
+ARG BUN_SHA256_X64=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
+ARG BUN_SHA256_ARM64=a27ffb63a8310375836e0d6f668ae17fa8d8d18b88c37c821c65331973a19a3b
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+        amd64) bun_arch=x64; bun_sha="${BUN_SHA256_X64}" ;; \
+        arm64) bun_arch=aarch64; bun_sha="${BUN_SHA256_ARM64}" ;; \
+        *) echo "unsupported architecture ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${bun_arch}.zip"; \
+    echo "${bun_sha}  /tmp/bun.zip" | sha256sum -c -; \
+    unzip -q /tmp/bun.zip -d /tmp/bun; \
+    install -m 755 "/tmp/bun/bun-linux-${bun_arch}/bun" /usr/local/bin/bun; \
+    ln -sf /usr/local/bin/bun /usr/local/bin/bunx; \
+    rm -rf /tmp/bun /tmp/bun.zip; \
+    bun --version
 COPY ui ui
 RUN cd ui && bun install --frozen-lockfile && bun run build
 
 FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS sdk
 WORKDIR /src
+ARG TARGETARCH
 ARG BUN_VERSION=1.3.14
-RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "bun-v${BUN_VERSION}" \
-    && ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun \
-    && ln -sf /usr/local/bun/bin/bunx /usr/local/bin/bunx \
-    && bun --version
+ARG BUN_SHA256_X64=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
+ARG BUN_SHA256_ARM64=a27ffb63a8310375836e0d6f668ae17fa8d8d18b88c37c821c65331973a19a3b
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+        amd64) bun_arch=x64; bun_sha="${BUN_SHA256_X64}" ;; \
+        arm64) bun_arch=aarch64; bun_sha="${BUN_SHA256_ARM64}" ;; \
+        *) echo "unsupported architecture ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${bun_arch}.zip"; \
+    echo "${bun_sha}  /tmp/bun.zip" | sha256sum -c -; \
+    unzip -q /tmp/bun.zip -d /tmp/bun; \
+    install -m 755 "/tmp/bun/bun-linux-${bun_arch}/bun" /usr/local/bin/bun; \
+    ln -sf /usr/local/bin/bun /usr/local/bin/bunx; \
+    rm -rf /tmp/bun /tmp/bun.zip; \
+    bun --version
 COPY sdk/browser sdk/browser
 RUN cd sdk/browser && bun install --frozen-lockfile && bun run build
 

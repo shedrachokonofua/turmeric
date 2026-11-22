@@ -5,7 +5,9 @@ use clickhouse::Client;
 use serde::Serialize;
 
 use turmeric_protocol::{ingested::*, replay_index::*};
-use turmeric_symbolicate::{ErrorInput, SymbolicatedError};
+use turmeric_symbolicate::{
+    Artifacts, ErrorInput, MAX_SYMBOLICATED_BYTES_PER_BATCH, SymbolicatedError, SymbolicationBudget,
+};
 use uuid::Uuid;
 
 macro_rules! capture_row {
@@ -169,6 +171,7 @@ fn vital_row<'a>(
 struct ReplayRow<'a> {
     project_id: &'a str,
     session_id: &'a str,
+    distinct_id: &'a str,
     seq: u64,
     object_key: &'a str,
     #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
@@ -193,6 +196,7 @@ fn replay_row<'a>(
     Ok(ReplayRow {
         project_id: &batch.project_id,
         session_id: &r.session_id,
+        distinct_id: &r.distinct_id,
         seq: r.seq,
         object_key: &r.object_key,
         first_ts: r.first_ts,
@@ -246,14 +250,19 @@ channel_insert!(
     network_row,
     "turmeric.network"
 );
-pub async fn insert_errors(
-    client: &Client,
-    batch: &IngestedErrors,
-    token: &str,
+/// Symbolicates every record of one errors batch under one shared
+/// [`MAX_SYMBOLICATED_BYTES_PER_BATCH`] budget and one map work cap, then maps
+/// each row. The budget outlives the records, so a later record cannot resolve
+/// after an earlier one spent its output bytes or its map fetches/parses.
+/// `insert_errors` is the only production caller; the split keeps the budget
+/// testable without ClickHouse.
+async fn error_rows<'a>(
+    batch: &'a IngestedErrors,
     days: u32,
     symbolicator: &mut turmeric_symbolicate::Symbolicator,
-    artifacts: &mut crate::symbolicate::StoredMaps,
-) -> Result<()> {
+    artifacts: &mut impl Artifacts,
+) -> Result<Vec<ErrorRow<'a>>> {
+    let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let mut rows = Vec::with_capacity(batch.records.len());
     for record in &batch.records {
         let symbolicated = symbolicator
@@ -267,10 +276,23 @@ pub async fn insert_errors(
                     message: &record.message,
                     stack: &record.stack,
                 },
+                &mut budget,
             )
             .await;
         rows.push(error_row(batch, record, &symbolicated, days)?);
     }
+    Ok(rows)
+}
+
+pub async fn insert_errors(
+    client: &Client,
+    batch: &IngestedErrors,
+    token: &str,
+    days: u32,
+    symbolicator: &mut turmeric_symbolicate::Symbolicator,
+    artifacts: &mut crate::symbolicate::StoredMaps,
+) -> Result<()> {
+    let rows = error_rows(batch, days, symbolicator, artifacts).await?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -432,5 +454,82 @@ mod tests {
         assert_eq!(batch.records[0].bytes_stored, 0);
         let row = replay_row(&batch, &batch.records[0], 365).unwrap();
         assert_eq!(row.bytes_stored, row.bytes);
+    }
+
+    #[tokio::test]
+    async fn error_batch_budget_is_shared_across_records_and_stops_resolution() {
+        use std::cell::Cell;
+
+        struct OneMap {
+            body: Vec<u8>,
+            reads: Cell<usize>,
+        }
+        impl Artifacts for OneMap {
+            fn map(
+                &self,
+                _: &str,
+                _: usize,
+            ) -> std::result::Result<&[u8], turmeric_symbolicate::Reason> {
+                self.reads.set(self.reads.get() + 1);
+                Ok(&self.body)
+            }
+        }
+
+        // One frame's raw and escaped source bytes fit, the next does not.
+        let source_len = MAX_SYMBOLICATED_BYTES_PER_BATCH / 2 - 64;
+        let source = "a".repeat(source_len);
+        let body =
+            format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#);
+        let mut maps = OneMap {
+            body: body.into_bytes(),
+            reads: Cell::new(0),
+        };
+
+        let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
+        assert_eq!(batch.records.len(), 2);
+        let raws = ["one.js", "two.js"].map(|file| IngestedStackFrame {
+            url: format!("https://app.test/assets/{file}"),
+            function: "minified".into(),
+            line: Some(1),
+            column: Some(1),
+        });
+        for (record, raw) in batch.records.iter_mut().zip(&raws) {
+            record.stack = vec![raw.clone(); 200];
+        }
+        let mut symbolicator = turmeric_symbolicate::Symbolicator::new(
+            turmeric_symbolicate::DEFAULT_CACHE_BYTES,
+            turmeric_telemetry::Metrics::in_memory(),
+        );
+        let rows = error_rows(&batch, 30, &mut symbolicator, &mut maps)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            maps.reads.get(),
+            1,
+            "the second record must not load its map after the first spent the budget"
+        );
+
+        let mut retained = 0;
+        for (index, row) in rows.iter().enumerate() {
+            let raw_stack: Value = serde_json::from_str(&row.raw_stack).unwrap();
+            assert_eq!(raw_stack.as_array().unwrap().len(), 200);
+            let frames: Value = serde_json::from_str(&row.symbolicated_stack).unwrap();
+            let frames = frames.as_array().unwrap();
+            assert_eq!(frames.len(), 200, "every raw frame is stored");
+            for (frame_index, frame) in frames.iter().enumerate() {
+                assert_eq!(frame["raw"]["url"], raws[index].url);
+                if index == 0 && frame_index == 0 {
+                    let source = frame["original"]["source"].as_str().unwrap();
+                    assert_eq!(source.len(), source_len);
+                    assert!(frame["reason"].is_null());
+                    retained += source.len();
+                } else {
+                    assert!(frame["original"].is_null());
+                    assert_eq!(frame["reason"], "budget_exhausted");
+                }
+            }
+        }
+        assert!(retained <= MAX_SYMBOLICATED_BYTES_PER_BATCH);
     }
 }

@@ -68,11 +68,12 @@ pub enum Scope {
     DefinitionWrite,
     QueryRead,
     QueryWrite,
+    ErasureWrite,
 }
 
 impl Scope {
     /// Every scope, in contract order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ProjectsRead,
         Self::ProjectsWrite,
         Self::EventsRead,
@@ -87,6 +88,7 @@ impl Scope {
         Self::DefinitionWrite,
         Self::QueryRead,
         Self::QueryWrite,
+        Self::ErasureWrite,
     ];
 
     /// The value stored in Postgres.
@@ -106,6 +108,7 @@ impl Scope {
             Self::DefinitionWrite => "definition:write",
             Self::QueryRead => "query:read",
             Self::QueryWrite => "query:write",
+            Self::ErasureWrite => "erasure:write",
         }
     }
 
@@ -120,6 +123,7 @@ impl Scope {
                 | Self::TokensWrite
                 | Self::DefinitionWrite
                 | Self::QueryWrite
+                | Self::ErasureWrite
         )
     }
 }
@@ -332,6 +336,9 @@ pub enum AuditDetails {
         policy: Uuid,
         subject: AccessSubject,
     },
+    ErasureRequested {
+        subject_kind: &'static str,
+    },
 }
 impl AuditDetails {
     fn action(&self) -> &'static str {
@@ -362,6 +369,7 @@ impl AuditDetails {
             Self::AccessPolicyDeleted { .. } => "access_policy.delete",
             Self::AccessPolicyAssigned { .. } => "access_policy.assign",
             Self::AccessPolicyUnassigned { .. } => "access_policy.unassign",
+            Self::ErasureRequested { .. } => "erasure.request",
         }
     }
     fn resource_type(&self) -> &'static str {
@@ -386,6 +394,7 @@ impl AuditDetails {
             Self::AccessPolicyAssigned { .. } | Self::AccessPolicyUnassigned { .. } => {
                 "access_policy_binding"
             }
+            Self::ErasureRequested { .. } => "erasure",
         }
     }
     fn json(&self) -> Value {
@@ -427,6 +436,7 @@ impl AuditDetails {
                 "subject_type": subject.kind(),
                 "subject_id": subject.id(),
             }),
+            Self::ErasureRequested { subject_kind } => json!({ "subject_kind": subject_kind }),
             _ => json!({}),
         }
     }

@@ -3,11 +3,12 @@
 #
 # Needs a running `turmeric api` with [control] and object storage, plus the
 # `turmeric` binary configured against the same database (for the platform
-# bootstrap token), curl and node. The API loads one project-reader manifest
-# (`clickhouse.readers`) that must already exist when it starts;
-# `{"projects":{}}` is valid. TURMERIC_READERS names that file. Each project
-# this run creates has its reader provisioned with `bootstrap clickhouse-sync`,
-# and its password is merged into the file before the first project read; the
+# bootstrap token), curl and node. The API loads one versioned project-reader
+# and restricted-reader manifest (`clickhouse.readers`) that must already exist
+# when it starts; `{"version":2,"projects":{},"restricted":{}}` is valid.
+# TURMERIC_READERS names that file. Each project this run creates has its
+# reader provisioned by `bootstrap clickhouse-sync --manifest`, so the same
+# versioned artifact is atomically updated before the first project read; the
 # API reloads it. Project reads never use the writer credentials.
 #
 #   TURMERIC_API_URL=http://127.0.0.1:8082 \
@@ -61,29 +62,15 @@ bootstrap() {
   "$bin" --config "$config" bootstrap "$@"
 }
 
-# Provisions one project's reader and merges its password into the manifest the
-# API loads. `clickhouse-sync` prints a password only for a user it creates, so
-# a project whose reader already existed fails here rather than reusing a
-# password this script never saw.
+# Provisions one project's reader and atomically updates the versioned manifest
+# the API loads. The CLI owns the merge, so no password is parsed or copied by
+# this script. A project whose reader already existed but whose password is not
+# in the document is an explicit failure, not a silent credential reuse.
 publish_reader() {
-  local ch_project=$1 out password
-  out=$(bootstrap clickhouse-sync --project "$ch_project")
-  password=$(printf '%s\n' "$out" | sed -n 's/^clickhouse_password=//p' | tail -n 1)
-  [ -n "$password" ] || fail "clickhouse-sync printed no password for $ch_project"
-  READER_CH_PROJECT=$ch_project READER_PASSWORD=$password node -e '
-    const fs = require("fs");
-    const path = process.argv[1];
-    let document = { projects: {} };
-    try {
-      document = JSON.parse(fs.readFileSync(path, "utf8"));
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-    document.projects[process.env.READER_CH_PROJECT] = { password: process.env.READER_PASSWORD };
-    const staging = `${path}.${process.pid}.tmp`;
-    fs.writeFileSync(staging, JSON.stringify(document) + "\n", { mode: 0o600 });
-    fs.renameSync(staging, path);
-  ' "$readers"
+  local ch_project=$1
+  if ! bootstrap clickhouse-sync --project "$ch_project" --manifest "$readers"; then
+    fail "reader manifest for $ch_project is not publishable; run the documented cutover"
+  fi
   echo "ok reader provisioned for $ch_project"
 }
 
@@ -180,7 +167,7 @@ expect "sourcemap upload" 204 \
   "$(http PUT "/api/v1/projects/$ch_a/releases/acceptance/sourcemaps/assets/app.js.map" "$member_token" 'map')"
 expect "sourcemap list" 200 \
   "$(http GET "/api/v1/projects/$ch_a/releases/acceptance/sourcemaps" "$member_token")"
-jget 0 path | grep -qx 'assets/app.js.map' || fail "sourcemap list is missing the upload"
+jget maps 0 path | grep -qx 'assets/app.js.map' || fail "sourcemap list is missing the upload"
 expect "sourcemap delete" 204 \
   "$(http DELETE "/api/v1/projects/$ch_a/releases/acceptance/sourcemaps/assets/app.js.map" "$member_token")"
 

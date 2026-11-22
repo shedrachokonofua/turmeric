@@ -19,6 +19,7 @@ turmeric-api.workspace = true
 turmeric-chaccess.workspace = true
 turmeric-control.workspace = true
 turmeric-ingest.workspace = true
+turmeric-query.workspace = true
 turmeric-objects.workspace = true
 turmeric-protocol.workspace = true
 turmeric-store.workspace = true
@@ -30,3 +31,6 @@ thiserror.workspace = true
 anyhow.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true

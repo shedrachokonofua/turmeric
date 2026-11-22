@@ -92,6 +92,7 @@ async fn put_chunk(
         .expect("stores the chunk");
     ReplayChunk {
         session_id: session.into(),
+        distinct_id: String::new(),
         seq,
         object_key: key,
         first_ts: Utc::now(),

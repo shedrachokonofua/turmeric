@@ -20,6 +20,7 @@ fn context(project: &str) -> CompileContext<'_> {
         timezone: "Europe/Berlin",
         now: Utc::now(),
         test_account_filters: &[],
+        leaf: Default::default(),
     }
 }
 

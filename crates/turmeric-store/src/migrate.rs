@@ -72,6 +72,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "011_lookup_definition.sql",
         sql: include_str!("../../../schema/011_lookup_definition.sql"),
     },
+    Migration {
+        version: 12,
+        name: "012_event_properties.sql",
+        sql: include_str!("../../../schema/012_event_properties.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "013_replay_distinct.sql",
+        sql: include_str!("../../../schema/013_replay_distinct.sql"),
+    },
 ];
 
 const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS turmeric.schema_migrations (version UInt32, name String, checksum String, applied_at DateTime DEFAULT now()) ENGINE = ReplacingMergeTree ORDER BY version";

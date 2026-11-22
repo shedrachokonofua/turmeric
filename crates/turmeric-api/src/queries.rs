@@ -51,15 +51,19 @@ async fn submit(
         Ok(insight) => insight,
         Err(error) => return Ok(insight_problem(&error)),
     };
-    let reader = state.project_reader(&project.ch_project_id)?;
+    let reader = state.read_capability(&project, &principal).await?;
     let details = control.read_project(project.id).await?;
     let context = CompileContext {
         project_id: &project.ch_project_id,
         timezone: &details.settings.timezone,
         now: Utc::now(),
         test_account_filters: &details.settings.test_account_filters,
+        leaf: reader
+            .events_view()
+            .map(turmeric_query::ReadLeaf::surface)
+            .unwrap_or_default(),
     };
-    if let Err(error) = compile_resolved(&reader, &insight, context).await {
+    if let Err(error) = compile_resolved(reader.client(), &insight, context).await {
         return match error {
             ResolveError::Insight(error) => Ok(insight_problem(&error)),
             ResolveError::ClickHouse(_) => Err(Problem::internal()),

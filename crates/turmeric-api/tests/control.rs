@@ -20,6 +20,8 @@ fn app(control: Control) -> Router {
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     })
 }
 async fn send(
@@ -149,13 +151,6 @@ async fn resource_lifecycle_and_isolation() {
     let (status, read) = send(&a, "GET", &project_path, &token, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(read["settings"]["timezone"], "Europe/Berlin");
-    let cache = turmeric_control::ProjectCache::new(c.clone());
-    let cached = cache
-        .resolve(&format!("http-{suffix}"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(cached.timezone, "Europe/Berlin");
     let audit = c
         .list_audit(&turmeric_control::AuditFilter {
             project: Some(Uuid::parse_str(id).unwrap()),

@@ -60,13 +60,23 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 9,
-        name: "009_test_account_filters.sql",
-        sql: include_str!("../migrations/009_test_account_filters.sql"),
+        name: "009_erasures.sql",
+        sql: include_str!("../migrations/009_erasures.sql"),
     },
     Migration {
         version: 10,
-        name: "010_test_account_filters_table.sql",
-        sql: include_str!("../migrations/010_test_account_filters_table.sql"),
+        name: "010_erasure_scope.sql",
+        sql: include_str!("../migrations/010_erasure_scope.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "011_test_account_filters.sql",
+        sql: include_str!("../migrations/011_test_account_filters.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "012_test_account_filters_table.sql",
+        sql: include_str!("../migrations/012_test_account_filters_table.sql"),
     },
 ];
 

@@ -6,6 +6,10 @@ use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 
+use turmeric_protocol::{
+    MAX_ENDPOINT_PATTERN_BYTES, MAX_ENDPOINT_PATTERN_HISTORY, MAX_ENDPOINT_PATTERNS,
+};
+
 use crate::*;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -87,6 +91,59 @@ impl Control {
         }
         let mut tx = self.pool.begin().await?;
         let org = lock_project(&mut tx, project).await?;
+        if matches!(kind, DefinitionKind::EndpointPatterns) {
+            let others: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM definitions WHERE project_id = $1 AND kind = $2 AND name <> $3 AND NOT deleted",
+            )
+            .bind(project)
+            .bind(kind.as_str())
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if others >= MAX_ENDPOINT_PATTERNS as i64 {
+                return Err(invalid(format!(
+                    "a project keeps at most {MAX_ENDPOINT_PATTERNS} endpoint patterns"
+                )));
+            }
+            // Tombstones stay in the mirror so a deleted name resolves as
+            // deleted. They are one row per distinct name and every Paths
+            // submission scans the project's FINAL mirror, so the history of
+            // names is capped too. The cap applies to a name the project does
+            // not already hold: a project that stored more names before the
+            // cap can still update or resurrect each of them, and reusing a
+            // name updates its row instead of adding one.
+            let known: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM definitions WHERE project_id = $1 AND kind = $2 AND name = $3",
+            )
+            .bind(project)
+            .bind(kind.as_str())
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if known == 0 {
+                let history: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM definitions WHERE project_id = $1 AND kind = $2",
+                )
+                .bind(project)
+                .bind(kind.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+                if history >= MAX_ENDPOINT_PATTERN_HISTORY as i64 {
+                    return Err(invalid(format!(
+                        "a project keeps at most {MAX_ENDPOINT_PATTERN_HISTORY} endpoint pattern names, live or deleted"
+                    )));
+                }
+            }
+            // The name becomes a ClickHouse RE2 `match` in every later Paths
+            // query of the project, compiled on the API worker before the job
+            // is queued, so an uncapped name stalls that worker and the shared
+            // ClickHouse process. Replacing a stored name is checked too.
+            if name.len() > MAX_ENDPOINT_PATTERN_BYTES {
+                return Err(invalid(format!(
+                    "an endpoint pattern is at most {MAX_ENDPOINT_PATTERN_BYTES} bytes"
+                )));
+            }
+        }
         let row = sqlx::query("INSERT INTO definitions (id, project_id, kind, name, definition, version, updated_at) VALUES ($1, $2, $3, $4, $5, 1, GREATEST(clock_timestamp(), COALESCE((SELECT max(updated_at) + interval '1 microsecond' FROM definitions WHERE project_id = $2), clock_timestamp()))) ON CONFLICT (project_id, kind, name) DO UPDATE SET definition = EXCLUDED.definition, version = definitions.version + 1, updated_at = EXCLUDED.updated_at, deleted = false RETURNING *")
             .bind(Uuid::new_v4()).bind(project).bind(kind.as_str()).bind(name).bind(&definition).fetch_one(&mut *tx).await?;
         let id: Uuid = row.get("id");

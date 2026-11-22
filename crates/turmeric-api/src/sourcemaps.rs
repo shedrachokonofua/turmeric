@@ -2,10 +2,13 @@
 use axum::{
     Extension, Json,
     body::to_bytes,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use turmeric_control::{AuditDetails, Principal, Role, Scope};
 use turmeric_objects::{Storage, sourcemap_key};
 
@@ -13,11 +16,64 @@ use crate::{AppState, Problem};
 
 /// Maximum raw map size. The symbolicator must apply the same input cap.
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
+/// Default number of maps one list response returns.
+const DEFAULT_LIMIT: usize = 100;
+/// S3's `max-keys` ceiling; a request never asks for more than one page.
+const MAX_LIMIT: usize = 1000;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct MapEntry {
     path: String,
     size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListParams {
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct MapsPage {
+    maps: Vec<MapEntry>,
+    next_cursor: Option<String>,
+}
+
+/// A continuation for one authenticated release prefix. The prefix digest is
+/// checked on every page, so a cursor minted for another project or release
+/// cannot be replayed against this one.
+#[derive(Debug)]
+struct Cursor {
+    prefix_digest: [u8; 32],
+    token: String,
+}
+
+impl Cursor {
+    fn encode(prefix: &str, token: &str) -> String {
+        let digest = prefix_digest(prefix);
+        let mut bytes = Vec::with_capacity(32 + token.len());
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(token.as_bytes());
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn decode(raw: &str) -> Result<Self, Problem> {
+        let invalid = || Problem::bad_request("cursor is not a valid cursor");
+        let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| invalid())?;
+        let (digest, token) = bytes.split_at_checked(32).ok_or_else(invalid)?;
+        if token.is_empty() {
+            return Err(invalid());
+        }
+        let token = std::str::from_utf8(token).map_err(|_| invalid())?;
+        Ok(Self {
+            prefix_digest: digest.try_into().map_err(|_| invalid())?,
+            token: token.to_owned(),
+        })
+    }
+}
+
+fn prefix_digest(prefix: &str) -> [u8; 32] {
+    Sha256::digest(prefix.as_bytes()).into()
 }
 
 fn key(project: &str, release: &str, path: &str) -> Result<String, Problem> {
@@ -93,7 +149,8 @@ pub async fn list(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,
     Path((project, release)): Path<(String, String)>,
-) -> Result<Json<Vec<MapEntry>>, Problem> {
+    Query(params): Query<ListParams>,
+) -> Result<Response, Problem> {
     crate::access::project(
         &state,
         principal.as_ref(),
@@ -102,13 +159,28 @@ pub async fn list(
         Scope::SourcemapsWrite,
     )
     .await?;
+    let limit = parse_limit(params.limit)?;
+    let cursor = params.cursor.as_deref().map(Cursor::decode).transpose()?;
     // Derive the release prefix through the same validation as individual keys.
     let key = key(&project, &release, "_")?;
     let prefix = &key[..key.len() - 1];
-    let mut maps: Vec<_> = storage(&state)?
-        .list(prefix)
+    if let Some(cursor) = &cursor
+        && cursor.prefix_digest != prefix_digest(prefix)
+    {
+        return Err(Problem::not_found_detail(
+            "cursor is not valid for this release",
+        ));
+    }
+    let page = storage(&state)?
+        .list_page(
+            prefix,
+            limit,
+            cursor.as_ref().map(|cursor| cursor.token.as_str()),
+        )
         .await
-        .map_err(storage_error)?
+        .map_err(storage_error)?;
+    let maps = page
+        .entries
         .into_iter()
         .filter_map(|entry| {
             entry.key.strip_prefix(prefix).map(|path| MapEntry {
@@ -117,8 +189,22 @@ pub async fn list(
             })
         })
         .collect();
-    maps.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(Json(maps))
+    let next_cursor = page
+        .next_continuation
+        .as_deref()
+        .map(|token| Cursor::encode(prefix, token));
+    Ok(Json(MapsPage { maps, next_cursor }).into_response())
+}
+
+fn parse_limit(raw: Option<u32>) -> Result<usize, Problem> {
+    let limit = raw.map(|limit| limit as usize).unwrap_or(DEFAULT_LIMIT);
+    if (1..=MAX_LIMIT).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(Problem::bad_request(format!(
+            "limit must be between 1 and {MAX_LIMIT}"
+        )))
+    }
 }
 
 pub async fn delete(
@@ -145,4 +231,39 @@ pub async fn delete(
     storage(&state)?.delete(&key).await.map_err(storage_error)?;
     crate::access::commit_audit(audit).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_round_trips_through_its_encoding() {
+        let encoded = Cursor::encode("sourcemaps/dev/1.2.3/", "opaque token");
+        let cursor = Cursor::decode(&encoded).expect("decodes");
+        assert_eq!(cursor.prefix_digest, prefix_digest("sourcemaps/dev/1.2.3/"));
+        assert_eq!(cursor.token, "opaque token");
+    }
+
+    #[test]
+    fn cursor_encodes_as_url_safe_text_without_padding() {
+        let encoded = Cursor::encode("sourcemaps/dev/1.2.3/", "token/with+chars");
+        assert!(
+            encoded
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+            "{encoded}"
+        );
+    }
+
+    #[test]
+    fn a_cursor_that_is_not_base64_is_a_bad_request() {
+        let problem = Cursor::decode("not base64!").expect_err("rejected");
+        assert_eq!(problem.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_cursor_of_the_wrong_length_is_a_bad_request() {
+        let problem = Cursor::decode(&URL_SAFE_NO_PAD.encode([0; 16])).expect_err("rejected");
+        assert_eq!(problem.status_code(), StatusCode::BAD_REQUEST);
+    }
 }

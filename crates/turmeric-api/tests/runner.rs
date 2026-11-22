@@ -10,7 +10,7 @@ use sqlx::Connection as _;
 use turmeric_api::runner::{self, Runner};
 use turmeric_chaccess::ReaderFactory;
 use turmeric_control::{
-    Actor, Control, NewProject, NewQueryJob, Project, ProjectSettings, QueryJobState,
+    Actor, Control, NewProject, NewQueryJob, Project, ProjectSettings, QueryJobState, Role,
 };
 use turmeric_query::{CompileContext, Insight, QueryResult, compile_resolved};
 use turmeric_telemetry::Metrics;
@@ -24,6 +24,7 @@ struct World {
     url: String,
     ch_project_id: String,
     project_id: Uuid,
+    member_id: Uuid,
     readers: ReaderFactory,
     metrics: Metrics,
 }
@@ -84,8 +85,18 @@ async fn world() -> Option<World> {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .expect("reader user");
+    let member = control
+        .add_member(
+            org.id,
+            "runner",
+            "runner@example.test",
+            Role::Viewer,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
     let manifest = turmeric_chaccess::ReaderManifest::parse(
-        json!({"projects": {ch_project_id.clone(): {"password": credentials.password}}})
+        json!({"version": 2, "projects": {ch_project_id.clone(): {"password": credentials.password}}, "restricted": {}})
             .to_string()
             .as_bytes(),
     )
@@ -96,6 +107,7 @@ async fn world() -> Option<World> {
         url: ch.clone(),
         ch_project_id,
         project_id: created.project.id,
+        member_id: member.id,
         readers: ReaderFactory::new(ch, manifest),
         metrics: Metrics::in_memory(),
     })
@@ -165,7 +177,7 @@ async fn enqueue(world: &World, insight: Value) -> Uuid {
         .control
         .enqueue_query_job(NewQueryJob {
             project_id: world.project_id,
-            principal: "member:runner".into(),
+            principal: format!("member:{}", world.member_id),
             insight,
         })
         .await
@@ -243,21 +255,25 @@ async fn persisted_result_equals_a_direct_compile() {
         .expect("executed");
     assert_eq!(stored.state, QueryJobState::Succeeded);
 
-    let reader = world.readers.reader(&world.ch_project_id).expect("reader");
+    let reader = world
+        .readers
+        .project_capability(&world.ch_project_id)
+        .expect("reader");
     let parsed: Insight = serde_json::from_value(insight).unwrap();
     let direct = compile_resolved(
-        &reader,
+        reader.client(),
         &parsed,
         CompileContext {
             project_id: &world.ch_project_id,
             timezone: "UTC",
             now: chrono::Utc::now(),
             test_account_filters: &[],
+            leaf: Default::default(),
         },
     )
     .await
     .expect("compile")
-    .execute(&reader)
+    .execute(reader.client())
     .await
     .expect("direct");
     let QueryResult::Trends(direct) = direct else {
@@ -589,16 +605,20 @@ async fn telemetry_counts_rows_read_for_a_succeeded_attempt() {
 
 /// Compiles `insight` for the world's project the way the runner does.
 async fn compile_world(world: &World, insight: Value) -> turmeric_query::Compiled {
-    let reader = world.readers.reader(&world.ch_project_id).expect("reader");
+    let reader = world
+        .readers
+        .project_capability(&world.ch_project_id)
+        .expect("reader");
     let parsed: Insight = serde_json::from_value(insight).expect("insight");
     compile_resolved(
-        &reader,
+        reader.client(),
         &parsed,
         CompileContext {
             project_id: &world.ch_project_id,
             timezone: "UTC",
             now: chrono::Utc::now(),
             test_account_filters: &[],
+            leaf: Default::default(),
         },
     )
     .await
@@ -620,9 +640,18 @@ async fn a_start_after_the_lease_deadline_is_refused_before_it_registers() {
     let deadline = lease.expires_at;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let compiled = compile_world(&world, trends("view")).await;
-    let reader = world.readers.reader(&world.ch_project_id).expect("reader");
+    let reader = world
+        .readers
+        .project_capability(&world.ch_project_id)
+        .expect("reader");
     let error = compiled
-        .execute_measured(&reader, Some(id.as_str()), None, Some(deadline))
+        .execute_measured(
+            reader.client(),
+            Some(id.as_str()),
+            None,
+            Some(deadline),
+            None,
+        )
         .await
         .expect_err("a start after the deadline is refused");
     assert!(
@@ -639,22 +668,25 @@ async fn a_start_after_the_lease_deadline_is_refused_before_it_registers() {
 async fn a_start_before_the_deadline_matches_an_unguarded_run() {
     let Some(world) = world().await else { return };
     seed(&world, "view").await;
-    let reader = world.readers.reader(&world.ch_project_id).expect("reader");
+    let reader = world
+        .readers
+        .project_capability(&world.ch_project_id)
+        .expect("reader");
     let deadline = chrono::Utc::now() + chrono::Duration::minutes(10);
     for insight in [trends("view"), funnel()] {
         let compiled = compile_world(&world, insight).await;
         let mut judged = false;
         for _ in 0..3 {
             let first = compiled
-                .execute_measured(&reader, None, None, None)
+                .execute_measured(reader.client(), None, None, None, None)
                 .await
                 .expect("unguarded");
             let guarded = compiled
-                .execute_measured(&reader, None, None, Some(deadline))
+                .execute_measured(reader.client(), None, None, Some(deadline), None)
                 .await
                 .expect("guarded");
             let second = compiled
-                .execute_measured(&reader, None, None, None)
+                .execute_measured(reader.client(), None, None, None, None)
                 .await
                 .expect("unguarded again");
             assert_eq!(guarded.result, first.result, "the guard changes no result");

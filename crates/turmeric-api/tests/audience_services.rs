@@ -177,6 +177,7 @@ async fn start(world: &World, readers: ReaderFactory) -> Server {
         objects: None,
         kek_lookup: None,
         nats_url: world.nats_url.clone(),
+        erasure_window: None,
     };
     let task = tokio::spawn(turmeric_api::serve(settings, async move {
         let _ = stopped.await;
@@ -296,8 +297,9 @@ fn trends(bots: Option<&str>, filter_test_accounts: bool) -> Value {
     document
 }
 
-/// Submits `insight` as a job and returns the total of its single series.
-async fn count(server: &Server, tenant: &Tenant, insight: &Value) -> f64 {
+/// Submits `insight` as a job and returns its result document once it
+/// succeeds.
+async fn run(server: &Server, tenant: &Tenant, insight: &Value) -> Value {
     let reply = send(
         server.addr,
         "POST",
@@ -319,13 +321,7 @@ async fn count(server: &Server, tenant: &Tenant, insight: &Value) -> f64 {
         if reply.status != 200 || state == "succeeded" || state == "failed" {
             assert_eq!(reply.status, 200, "{}", reply.text());
             assert_eq!(state, "succeeded", "{}", reply.text());
-            let buckets = reply.json()["result"]["series"][0]["buckets"].clone();
-            return buckets
-                .as_array()
-                .expect("buckets")
-                .iter()
-                .map(|bucket| bucket["value"].as_f64().expect("numeric bucket"))
-                .sum();
+            return reply.json()["result"].clone();
         }
         assert!(
             started.elapsed() < JOB_WAIT,
@@ -334,6 +330,17 @@ async fn count(server: &Server, tenant: &Tenant, insight: &Value) -> f64 {
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Submits `insight` and returns the total of its single Trends series.
+async fn count(server: &Server, tenant: &Tenant, insight: &Value) -> f64 {
+    let result = run(server, tenant, insight).await;
+    result["series"][0]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .map(|bucket| bucket["value"].as_f64().expect("numeric bucket"))
+        .sum()
 }
 
 fn person_email(email: &str) -> Value {
@@ -844,15 +851,16 @@ fn sampled(insight: &Value, factor: f64) -> Value {
     document
 }
 
-/// The distinct ids a factor of 0.5 keeps, hashed the way the compiler hashes
-/// an actor. Only the humans are eligible; the query returns the ones it kept.
-async fn kept_people(admin: &clickhouse::Client, project: &str) -> Vec<String> {
+/// The actors a factor of 0.5 keeps, hashed the way the compiler hashes an
+/// actor in `project`.
+async fn kept_actors(admin: &clickhouse::Client, project: &str, actors: &[&str]) -> Vec<String> {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct Actor {
         actor: String,
     }
-    let listed = (0..16)
-        .map(|index| format!("('{project}', 'human-{index:02}')"))
+    let listed = actors
+        .iter()
+        .map(|actor| format!("('{project}', '{actor}')"))
         .collect::<Vec<_>>()
         .join(", ");
     admin
@@ -866,6 +874,13 @@ async fn kept_people(admin: &clickhouse::Client, project: &str) -> Vec<String> {
         .into_iter()
         .map(|row| row.actor)
         .collect()
+}
+
+/// The sixteen seeded humans a factor of 0.5 keeps.
+async fn kept_people(admin: &clickhouse::Client, project: &str) -> Vec<String> {
+    let humans: Vec<String> = (0..16).map(|index| format!("human-{index:02}")).collect();
+    let listed: Vec<&str> = humans.iter().map(String::as_str).collect();
+    kept_actors(admin, project, &listed).await
 }
 
 /// One event an hour after the rows `insert` writes, so its person properties
@@ -1023,8 +1038,10 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
     // the result.
     let reader = readers(&world, &[&project])
         .await
-        .reader(&project.ch)
-        .expect("reader");
+        .project_capability(&project.ch)
+        .expect("reader")
+        .client()
+        .clone();
     let insight = turmeric_query::parse(sampled(&filtered, 0.5).to_string().as_bytes())
         .expect("sampled insight");
     let stored_rules = world
@@ -1038,6 +1055,7 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
         timezone: "UTC",
         now: chrono::Utc::now(),
         test_account_filters: &stored_rules,
+        leaf: Default::default(),
     };
     let compiled = turmeric_query::compile_resolved(&reader, &insight, context)
         .await
@@ -1074,6 +1092,387 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
         (sampled_total - expected).abs() < 1e-6,
         "sample {sampled_total} is not the {kept:?} humans scaled by {scale}"
     );
+
+    server.finish().await;
+}
+
+/// One `$pageview` seed for a Paths session. `$pathname` is set from `path`.
+struct PathSeed {
+    person: String,
+    session: String,
+    path: &'static str,
+    offset: u64,
+    properties: Value,
+    person_properties: Value,
+}
+
+/// A step `offset` seconds past the seeded instant.
+async fn insert_step(admin: &clickhouse::Client, project: &str, seed: PathSeed) {
+    let mut properties = seed.properties;
+    properties["$pathname"] = json!(seed.path);
+    admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT ?, generateUUIDv4(), '$pageview', ?, ?, \
+                    toDateTime64('2026-03-29 12:00:00', 3, 'UTC') + toIntervalSecond({}), ?, ?, \
+                    toDateTime('2099-01-01 00:00:00')",
+            seed.offset
+        ))
+        .bind(project)
+        .bind(seed.person.as_str())
+        .bind(seed.session.as_str())
+        .bind(properties.to_string())
+        .bind(seed.person_properties.to_string())
+        .execute()
+        .await
+        .expect("seed path step");
+}
+
+/// A forward Paths insight anchored at `/`, one step ahead.
+fn paths_insight(bots: Option<&str>, filter_test_accounts: bool) -> Value {
+    let mut document = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+        "interval": "day",
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/"}, "max_steps": 1}
+    });
+    if let Some(bots) = bots {
+        document["bots"] = json!(bots);
+    }
+    if filter_test_accounts {
+        document["filter_test_accounts"] = json!(true);
+    }
+    document
+}
+
+/// Sessions that reached position zero of a Paths result.
+async fn path_sessions(server: &Server, tenant: &Tenant, insight: &Value) -> f64 {
+    run(server, tenant, insight).await["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter(|node| node["index"] == 0)
+        .map(|node| node["sessions"].as_f64().expect("sessions"))
+        .sum()
+}
+
+/// Bot handling and test-account exclusion guard a Paths session read. Exact
+/// counts cover include, exclude and only; a person rule and a derived event
+/// rule each drop their own sessions; a project's rules stay its own. A
+/// sampled path applies the same audience after the session-completeness
+/// window: factor 1 equals the exact filtered count, and a smaller factor
+/// drops a session any dropped actor touches instead of inventing an edge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paths_audience_filters_session_reads() {
+    let Some(world) = world().await else { return };
+    let a = tenant(&world).await;
+    let b = tenant(&world).await;
+
+    // A: sixteen human sessions, one crawler, one headless, one qa session a
+    // person rule drops, and one mixed session the crawler anchors and a
+    // human continues. `human-07` is a test account through the derived
+    // `team` rule; qa through its person email.
+    for index in 0..16 {
+        let person = format!("human-{index:02}");
+        let team = if index == 7 { "Core" } else { "Design" };
+        for (path, offset) in [("/", 0), ("/next", 1)] {
+            insert_step(
+                &world.admin,
+                &a.ch,
+                PathSeed {
+                    person: person.clone(),
+                    session: format!("s-{person}"),
+                    path,
+                    offset,
+                    properties: json!({"team": team}),
+                    person_properties: json!({"email": format!("{person}@example.test")}),
+                },
+            )
+            .await;
+        }
+    }
+    for (person, automated) in [
+        ("crawler", json!({"$bot": true, "$device_type": "bot"})),
+        ("headless", json!({"$bot": true, "$device_type": "desktop"})),
+    ] {
+        for (path, offset) in [("/", 0), ("/next", 1)] {
+            insert_step(
+                &world.admin,
+                &a.ch,
+                PathSeed {
+                    person: person.into(),
+                    session: format!("s-{person}"),
+                    path,
+                    offset,
+                    properties: automated.clone(),
+                    person_properties: json!({}),
+                },
+            )
+            .await;
+        }
+    }
+    for (path, offset) in [("/", 0), ("/next", 1)] {
+        insert_step(
+            &world.admin,
+            &a.ch,
+            PathSeed {
+                person: "qa".into(),
+                session: "s-qa".into(),
+                path,
+                offset,
+                properties: json!({"team": "Design"}),
+                person_properties: json!({"email": "qa@example.test"}),
+            },
+        )
+        .await;
+    }
+    // The mixed session: the crawler anchors it and the human continues it,
+    // so each bot mode keeps a step of the other actor.
+    for (person, path, offset, properties) in [
+        ("crawler", "/", 2, json!({"$bot": true, "$device_type": "bot"})),
+        ("human-00", "/", 3, json!({"team": "Design"})),
+        ("human-00", "/next", 4, json!({"team": "Design"})),
+    ] {
+        insert_step(
+            &world.admin,
+            &a.ch,
+            PathSeed {
+                person: person.into(),
+                session: "s-mixed".into(),
+                path,
+                offset,
+                properties,
+                person_properties: if person == "crawler" {
+                    json!({})
+                } else {
+                    json!({"email": "human-00@example.test"})
+                },
+            },
+        )
+        .await;
+    }
+
+    // B: two sessions. The first carries A's rule email, the second B's own;
+    // A's rule must never reach B.
+    for (person, email) in [
+        ("human-07", "qa@example.test"),
+        ("b-qa", "bqa@example.test"),
+    ] {
+        for (path, offset) in [("/", 0), ("/next", 1)] {
+            insert_step(
+                &world.admin,
+                &b.ch,
+                PathSeed {
+                    person: person.into(),
+                    session: format!("s-b-{person}"),
+                    path,
+                    offset,
+                    properties: json!({"team": "Core"}),
+                    person_properties: json!({"email": email}),
+                },
+            )
+            .await;
+        }
+    }
+
+    let factory = readers(&world, &[&a, &b]).await;
+    let server = start(&world, factory).await;
+
+    // All twenty sessions; exclude keeps the sixteen humans, qa and the
+    // mixed session; only keeps the two automated sessions and the mixed one.
+    assert_eq!(
+        path_sessions(&server, &a, &paths_insight(None, false)).await,
+        20.0
+    );
+    assert_eq!(
+        path_sessions(&server, &a, &paths_insight(Some("include"), false)).await,
+        20.0
+    );
+    assert_eq!(
+        path_sessions(&server, &a, &paths_insight(Some("exclude"), false)).await,
+        18.0
+    );
+    assert_eq!(
+        path_sessions(&server, &a, &paths_insight(Some("only"), false)).await,
+        3.0
+    );
+
+    // The derived `team` rule and the person `email` rule are stored on A.
+    let stored = send(
+        server.addr,
+        "PUT",
+        &format!(
+            "/api/v1/projects/{}/definitions/property-rules/team_lower",
+            a.id
+        ),
+        &a.token,
+        &json!({"definition": team_lower_rule(), "rows": {}}).to_string(),
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    let mut mirror = Mirror::default();
+    mirror
+        .poll(&world.control, &world.admin)
+        .await
+        .expect("mirror sync");
+    let mut rules = team_rule("derived:team_lower");
+    rules
+        .as_array_mut()
+        .expect("rules")
+        .push(person_email("qa@example.test"));
+    let applied = patch_filters(&server, &a, rules).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+
+    // Off, the rules never run. On, the derived rule drops `human-07` and
+    // the person rule drops qa's session.
+    assert_eq!(
+        path_sessions(&server, &a, &paths_insight(None, false)).await,
+        20.0
+    );
+    assert_eq!(
+        path_sessions(&server, &a, &paths_insight(None, true)).await,
+        18.0
+    );
+    // A person-only list drops qa alone.
+    let applied = patch_filters(&server, &a, json!([person_email("qa@example.test")])).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(
+        path_sessions(&server, &a, &paths_insight(None, true)).await,
+        19.0
+    );
+    let mut rules = team_rule("derived:team_lower");
+    rules
+        .as_array_mut()
+        .expect("rules")
+        .push(person_email("qa@example.test"));
+    let applied = patch_filters(&server, &a, rules).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+
+    // Project isolation: B has no rules, so B's flag excludes nobody even
+    // though B carries A's rule email. B's own rule drops only its `b-qa`
+    // session, and A keeps its count.
+    assert_eq!(
+        path_sessions(&server, &b, &paths_insight(None, true)).await,
+        2.0
+    );
+    let applied = patch_filters(&server, &b, json!([person_email("bqa@example.test")])).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(
+        path_sessions(&server, &b, &paths_insight(None, true)).await,
+        1.0
+    );
+    let filtered = paths_insight(Some("exclude"), true);
+    assert_eq!(path_sessions(&server, &a, &filtered).await, 16.0);
+
+    // Factor 1 is the exact filtered read and reports no estimate.
+    let one = run(&server, &a, &sampled(&filtered, 1.0)).await;
+    let one_sessions: f64 = one["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter(|node| node["index"] == 0)
+        .map(|node| node["sessions"].as_f64().expect("sessions"))
+        .sum();
+    assert_eq!(
+        one_sessions, 16.0,
+        "factor 1 equals the exact filtered count"
+    );
+    assert!(
+        one["sampling"].is_null(),
+        "factor 1 carries no estimate: {one}"
+    );
+
+    // A real factor keeps or drops whole actors. A session counts only when
+    // the sample kept every actor in it and a filtered step remains: the
+    // mixed session needs both human-00 and the crawler, and the crawler's
+    // own session has no step left after the bot filter.
+    let actors: Vec<String> = (0..16)
+        .map(|index| format!("human-{index:02}"))
+        .chain(["crawler".to_owned()])
+        .collect();
+    let listed: Vec<&str> = actors.iter().map(String::as_str).collect();
+    let kept = kept_actors(&world.admin, &a.ch, &listed).await;
+    assert!(!kept.is_empty(), "factor 0.5 kept nobody out of seventeen");
+    let kept_human = |person: &str| kept.iter().any(|actor| actor.as_str() == person);
+    let mut expected = 0.0;
+    for index in 0..16 {
+        let person = format!("human-{index:02}");
+        if person != "human-07" && kept_human(&person) {
+            expected += 1.0;
+        }
+    }
+    if kept_human("human-00") && kept_human("crawler") {
+        expected += 1.0;
+    }
+    let half = run(&server, &a, &sampled(&filtered, 0.5)).await;
+    let half_sessions: f64 = half["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter(|node| node["index"] == 0)
+        .map(|node| node["sessions"].as_f64().expect("sessions"))
+        .sum();
+    assert_eq!(
+        half_sessions, expected,
+        "the sample kept {kept:?}; expected {expected} complete filtered sessions"
+    );
+    assert_eq!(half["sampling"]["method"], "actor");
+    assert_eq!(half["sampling"]["requested_factor"], json!(0.5));
+
+    server.finish().await;
+}
+
+/// A test-account rule's allowlisted key reads the column its source names.
+/// In person position `$host` reads the person snapshot, never the event's
+/// stored `prop_host`; in event position it reads the event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_account_person_and_event_host_rules_do_not_alias() {
+    let Some(world) = world().await else { return };
+    let project = tenant(&world).await;
+    insert(
+        &world.admin,
+        &project.ch,
+        "one",
+        json!({"$host": "event.test"}),
+        json!({"$host": "person.test"}),
+    )
+    .await;
+    insert(
+        &world.admin,
+        &project.ch,
+        "two",
+        json!({"$host": "event.test"}),
+        json!({"$host": "other.test"}),
+    )
+    .await;
+    let factory = readers(&world, &[&project]).await;
+    let server = start(&world, factory).await;
+
+    let host = |source: &str, value: &str| {
+        json!([{
+            "source": source,
+            "key": "$host",
+            "operator": "is",
+            "values": [{"type": "string", "value": value}]
+        }])
+    };
+
+    // The event rule reads the event's `$host` and drops both rows.
+    let applied = patch_filters(&server, &project, host("event", "event.test")).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(count(&server, &project, &trends(None, false)).await, 2.0);
+    assert_eq!(count(&server, &project, &trends(None, true)).await, 0.0);
+
+    // The person snapshot carries `person.test`, not the event's value. A
+    // person rule that read the stored event column would drop both rows.
+    let applied = patch_filters(&server, &project, host("person", "event.test")).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(count(&server, &project, &trends(None, true)).await, 2.0);
+
+    let applied = patch_filters(&server, &project, host("person", "person.test")).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(count(&server, &project, &trends(None, true)).await, 1.0);
 
     server.finish().await;
 }
