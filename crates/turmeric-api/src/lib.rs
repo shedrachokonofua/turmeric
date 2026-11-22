@@ -495,11 +495,11 @@ impl Problem {
     /// Save-time validation could not reach the engine that will run a stored
     /// rule, so the write is refused instead of storing an unverified pattern.
     pub fn validation_unavailable() -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            title: "Service Unavailable",
-            detail: "the test-account rules could not be verified".into(),
-        }
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Unavailable",
+            "the test-account rules could not be verified",
+        )
     }
 
     pub fn restricted_reader_unavailable() -> Self {
