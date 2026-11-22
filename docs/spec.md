@@ -1381,10 +1381,11 @@ reloads when its metadata changes:
         "user": "turmeric_r_<surface>",
         "authority_revision": 7,
         "restriction_digest": "<64 lowercase hex>",
-        "schema_revision": 5,
+        "schema_revision": 7,
         "sources": {
           "events": "turmeric_r_<surface>.events",
-          "identity": "person_identity_<ch_project_id>"
+          "identity": "person_identity_<ch_project_id>",
+          "replay": "turmeric_r_<surface>.replay_index"
         },
         "password": "<restricted reader password>"
       }
@@ -1538,16 +1539,31 @@ Enforcement is native, split by what ClickHouse enforces:
 - **Everything else is denied by privilege.** The reader holds column-level
   SELECT on the canonical fourteen-column event projection, full SELECT on the
   five definition mirrors under project row policies, SELECT on the surface
-  view, and `dictGet` on the project identity dictionary and (when the
-  restriction has person predicates) the surface membership dictionary. It
-  never receives the shared `turmeric_ro` role. `sessions`, `usage_daily` and
-  the channel tables are denied rather than masked, because a precomputed
-  aggregate over excluded rows cannot be made safe by an outer event predicate;
-  allowed session analyses recompute from the surface events. Materialized
-  aliases on `turmeric.events` are outside the closed projection, the global
-  and other-project dictionaries are unreachable, and every `system.*` table
-  (query logs, process list, parts, grants), settings manipulation and
-  `remote`/`url`/`file`/`s3`/`postgres`-class source remains refused.
+  `events` view and on the definer surface `replay_index` view, and `dictGet`
+  on the project identity dictionary and (when the restriction has person
+  predicates) the surface membership dictionary. The raw shared `replay_index`
+  and the private admission state are never granted. It never receives the
+  shared `turmeric_ro` role. `sessions`, `usage_daily` and the channel tables
+  other than `replay_index` are denied rather than masked, because a
+  precomputed aggregate over excluded rows cannot be made safe by an outer
+  event predicate; allowed session analyses recompute from the surface events.
+  `replay_index` is session metadata rather than an aggregate, so the definer
+  view joins a per-surface admission state whose markers are written
+  synchronously by materialized views as events are inserted: a session is
+  eligible only when at least one of its events is inside the mandatory data
+  view and no event was ever excluded. A session with no admitted rows is
+  invisible, and one visible event does not authorize a mixed session's index,
+  gap counts or referenced assets. The markers survive event TTL, so a session
+  that becomes mixed stays denied after the excluded event expires. The view
+  projects only `project_id`, `session_id`, `seq`, the trailing chunk segment
+  and `asset_refs`, and masks `session_id` when the policy hides it; the
+  session-bearing object key, ciphertext sizes, the key reference, the person
+  identifier erasure reads and the timing columns are not in the projection, so
+  an index row cannot reveal them. Materialized aliases on `turmeric.events`
+  are outside the closed projection, the global and other-project dictionaries
+  are unreachable, and every `system.*` table (query logs, process list, parts,
+  grants), settings manipulation and `remote`/`url`/`file`/`s3`/`postgres`-class
+  source remains refused.
 - **Limits.** The reader binds the shared `turmeric_ro` profile. Restricted
   readers and the project reader share one per-project quota
   (`turmeric_rq_<project>`, no key, the same limits), and a surfaced project's
@@ -1559,29 +1575,35 @@ Enforcement is native, split by what ClickHouse enforces:
 `RestrictedDescriptor` is the closed, nonsecret interface for the operational
 bootstrap and the query compiler: surface and credential selector, project,
 effective authority id and revision, restriction digest, provisioner schema
-revision, and the canonical `<surface>.events` / `person_identity_<project>`
-names. `restricted_descriptor` returns it only after re-checking the user,
-view, sanitizer columns, row policies, loaded dictionary and grants, so a
-failed or partial DDL provision never becomes ready; `matches` refuses a
-descriptor once the effective authority (binding, policy version or
+revision, and the canonical `<surface>.events`, `person_identity_<project>`
+and `<surface>.replay_index` names. `restricted_descriptor` returns it only
+after re-checking the user, the surface views, the admission markers and their
+private state, sanitizer columns, row policies, loaded dictionaries and
+grants, so a failed or partial DDL provision never becomes ready; `matches`
+refuses a descriptor once the effective authority (binding, policy version or
 restriction set) changes. Provisioning is idempotent for an existing surface,
 keeps its password, re-asserts drifted views, policies and grants deliberately
 (not `IF NOT EXISTS`-only), rolls back a user created by a failed first
 provision, and re-provisions existing objects for a changed restriction set
 rather than mutating enforcement in place. `deprovision_restricted` removes the
-user, policies, dictionary, database and the surface's sanitizer columns; the
-per-project quota remains for the project reader.
+user, policies, dictionaries, database, the surface's admission markers and
+their state rows, and the surface's sanitizer columns; the per-project quota
+remains for the project reader.
 
 Limitations, stated as behavior: each distinct restriction set adds at most two
 materialized columns to `turmeric.events` and insert-time computation for them.
 A hidden-key change consumes one of four per-project rolling-hour
 materialization slots (sixteen cluster-wide); person predicates pay one
 per-surface profile aggregation per 60–120 s reload, and that lifetime bounds
-stale profiles. The surface is per normalized restriction set,
-so a policy edit creates a new surface that the activation path moves readers
-to and the old one is deprovisioned after cutover; the materialization ledger
-is deliberately retained, so repeated edits within the window are refused
-rather than refunded. The service test
+stale profiles. Replay admission costs two materialized views per surface and
+one aggregate state row per session per surface, written synchronously with
+each event insert and removed with the surface; a session's eligibility
+therefore tracks the newest event without a reload, and an excluded event
+keeps the session closed after it expires. The surface is per normalized
+restriction set, so a policy edit creates a new surface that the activation
+path moves readers to and the old one is deprovisioned after cutover; the
+materialization ledger is deliberately retained, so repeated edits within the
+window are refused rather than refunded. The service test
 `crates/turmeric-chaccess/tests/restricted_readers.rs` proves the semantics
 above against real ClickHouse on one serialized fixture, including native
 denials for routes whose objects exist (admin-visible sentinels), so a parser
