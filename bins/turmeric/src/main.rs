@@ -317,6 +317,7 @@ fn run_api(config: &Config) -> Result<()> {
                 kek_lookup: keks.map(|keks| keks.lookup()),
                 nats_url: config.nats.url.clone(),
                 nats_options: config.nats.options.clone(),
+                erasure_window: config.api.erasure_window,
             };
             turmeric_api::serve(settings, shutdown_signal()).await
         })

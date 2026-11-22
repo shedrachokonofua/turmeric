@@ -103,6 +103,11 @@ After the checks, ingest:
 4. Publishes one `IngestedReplayIndex` (one record) to
    `turmeric.ingest.<project_id>.replay_index` with `Nats-Msg-Id` = `chunk_id`.
 
+The index record also carries `distinct_id`, the token user the chunk was
+authenticated as, and empty when the token names none. Ingest writes it to
+`turmeric.replay_index` so person erasure (§9) can find a session whose only
+record is a replay upload. It is not exposed by the replay read routes.
+
 `asset_refs` on the index record are the full project-scoped keys
 (`assets/{project_id}/{hash}`), not bare hashes. `key_ref` is
 `replay/{project_id}/{session_id}/key`. `bytes` is the stored ciphertext

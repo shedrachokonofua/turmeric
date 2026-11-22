@@ -44,6 +44,9 @@ pub struct ChunkRequest<'a> {
 pub struct AcceptedChunk {
     pub project_id: String,
     pub session_id: String,
+    /// The token user, when the chunk was authenticated as one. Empty when
+    /// the token names no user. Erasure finds the session by this id.
+    pub distinct_id: String,
     pub seq: u64,
     pub chunk_id: Uuid,
     /// Decompressed JSON size before redaction and dedupe.
@@ -165,6 +168,7 @@ pub fn accept(
     Ok(AcceptedChunk {
         project_id: claims.project,
         session_id: chunk.session_id,
+        distinct_id: claims.user.clone().unwrap_or_default(),
         seq: chunk.seq,
         chunk_id: chunk.chunk_id,
         raw_bytes: u64::try_from(json.len()).unwrap_or(u64::MAX),
@@ -196,6 +200,7 @@ pub fn index_message(
         project_id: chunk.project_id.clone(),
         records: vec![ReplayChunk {
             session_id: chunk.session_id.clone(),
+            distinct_id: chunk.distinct_id.clone(),
             seq: chunk.seq,
             object_key: object_key.to_owned(),
             first_ts: chunk.first_ts,

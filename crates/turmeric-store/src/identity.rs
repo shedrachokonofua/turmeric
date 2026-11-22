@@ -88,7 +88,7 @@ fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
 /// ClickHouse `hex(SHA256(id))`, uppercase. The FINAL read binds hashes
 /// instead of raw IDs so a valid batch with long IDs cannot exceed
 /// ClickHouse's query-size limit.
-fn identity_hash(id: &str) -> String {
+pub fn identity_hash(id: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut hash = String::with_capacity(64);
     for byte in Sha256::digest(id.as_bytes()) {
@@ -333,6 +333,137 @@ pub(crate) async fn process(
 
     tx.commit().await?;
     Ok(())
+}
+/// Distinct ids linked to `seeds` in one project, from `person_distinct_id`
+/// FINAL. Never the dictionary: it refreshes late and would miss a mapping the
+/// writer has already committed, or keep one erasure has already expired.
+///
+/// The closure of a seed is every live row whose distinct id or person id is a
+/// seed, then every live alias of those people. A seed with no live row is
+/// returned as itself, so events stored under an unresolved id are still
+/// deleted.
+pub async fn linked_distinct_ids(
+    client: &Client,
+    project: &str,
+    seeds: &[String],
+) -> Result<Vec<String>> {
+    let mut people: HashSet<String> = HashSet::new();
+    let mut ids: HashSet<String> = seeds.iter().cloned().collect();
+    let hashes: Vec<String> = seeds.iter().map(|id| identity_hash(id)).collect();
+    for chunk in hashes.chunks(HASHES_PER_QUERY) {
+        for mapping in read_mappings(client, project, chunk).await? {
+            if mapping.expire_at <= Utc::now() {
+                continue;
+            }
+            people.insert(mapping.person_id.clone());
+            ids.insert(mapping.distinct_id);
+        }
+    }
+    if !people.is_empty() {
+        let person_hashes: Vec<String> = people.iter().map(|id| identity_hash(id)).collect();
+        for chunk in person_hashes.chunks(HASHES_PER_QUERY) {
+            for mapping in read_person_aliases(client, project, chunk).await? {
+                if mapping.expire_at > Utc::now() {
+                    ids.insert(mapping.distinct_id);
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = ids.into_iter().collect();
+    out.sort();
+    Ok(out)
+}
+
+/// The cross-process project lock the identity writer takes. Hold it across
+/// the FINAL read and the synchronous delete so a concurrent `$identify`
+/// cannot commit a live row erasure has not seen.
+pub async fn lock_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: &str,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 127))")
+        .bind(project)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Removes every live mapping of `distinct_ids` with a synchronous lightweight
+/// delete. An expiring insert cannot: the table TTL drops a row whose
+/// `expire_at` is already past when it is inserted, so the replacement never
+/// lands and the previous version stays. The delete matches the project and
+/// the exact ids and finishes before it returns. Empty input deletes nothing.
+pub async fn erase_mappings(
+    client: &Client,
+    project: &str,
+    distinct_ids: &[String],
+) -> Result<u32> {
+    if distinct_ids.is_empty() {
+        return Ok(0);
+    }
+    let hashes: Vec<String> = distinct_ids.iter().map(|id| identity_hash(id)).collect();
+    let mut live = Vec::new();
+    for chunk in hashes.chunks(HASHES_PER_QUERY) {
+        for mapping in read_exact(client, project, chunk).await? {
+            if mapping.expire_at > Utc::now()
+                && distinct_ids.iter().any(|id| id == &mapping.distinct_id)
+            {
+                live.push(mapping.distinct_id);
+            }
+        }
+    }
+    if live.is_empty() {
+        return Ok(0);
+    }
+    for chunk in live.chunks(HASHES_PER_QUERY) {
+        let hashes: Vec<String> = chunk.iter().map(|id| identity_hash(id)).collect();
+        let placeholders = vec!["?"; hashes.len()].join(", ");
+        let mut delete = client
+            .query(&format!(
+                "DELETE FROM turmeric.person_distinct_id \
+                 WHERE project_id = ? AND hex(SHA256(distinct_id)) IN ({placeholders}) \
+                 SETTINGS mutations_sync = 2"
+            ))
+            .bind(project);
+        for hash in &hashes {
+            delete = delete.bind(hash.as_str());
+        }
+        delete.execute().await?;
+    }
+    u32::try_from(live.len()).context("too many identity rows to erase")
+}
+
+async fn read_person_aliases(
+    client: &Client,
+    project: &str,
+    hashes: &[String],
+) -> Result<Vec<Mapping>> {
+    let placeholders = vec!["?"; hashes.len()].join(", ");
+    let mut query = client
+        .query(&format!(
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+             WHERE project_id = ? AND expire_at > now() \
+             AND hex(SHA256(person_id)) IN ({placeholders})"
+        ))
+        .bind(project);
+    for hash in hashes {
+        query = query.bind(hash.as_str());
+    }
+    Ok(query.fetch_all::<Mapping>().await?)
+}
+
+async fn read_exact(client: &Client, project: &str, hashes: &[String]) -> Result<Vec<Mapping>> {
+    let placeholders = vec!["?"; hashes.len()].join(", ");
+    let mut query = client
+        .query(&format!(
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+             WHERE project_id = ? AND hex(SHA256(distinct_id)) IN ({placeholders})"
+        ))
+        .bind(project);
+    for hash in hashes {
+        query = query.bind(hash.as_str());
+    }
+    Ok(query.fetch_all::<Mapping>().await?)
 }
 
 #[cfg(test)]

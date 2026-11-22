@@ -171,6 +171,7 @@ fn vital_row<'a>(
 struct ReplayRow<'a> {
     project_id: &'a str,
     session_id: &'a str,
+    distinct_id: &'a str,
     seq: u64,
     object_key: &'a str,
     #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
@@ -195,6 +196,7 @@ fn replay_row<'a>(
     Ok(ReplayRow {
         project_id: &batch.project_id,
         session_id: &r.session_id,
+        distinct_id: &r.distinct_id,
         seq: r.seq,
         object_key: &r.object_key,
         first_ts: r.first_ts,

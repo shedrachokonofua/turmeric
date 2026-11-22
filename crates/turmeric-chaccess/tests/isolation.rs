@@ -230,6 +230,7 @@ async fn seed(admin: &Client, project_id: &str, label: &str) {
         project_id: project_id.into(),
         records: vec![ReplayChunk {
             session_id: session.clone(),
+            distinct_id: String::new(),
             seq: 0,
             object_key: format!("replay/{project_id}/{session}/0"),
             first_ts: t,

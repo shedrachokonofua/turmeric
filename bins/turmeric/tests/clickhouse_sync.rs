@@ -422,6 +422,8 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     };
     let principal = Principal {
         org: org.id,

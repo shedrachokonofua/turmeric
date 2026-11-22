@@ -412,8 +412,19 @@ fn ocsf_export_has_account_and_api_activity_shapes() {
     assert_eq!(role_change["type_uid"], 300199);
     assert_eq!(role_change["unmapped"]["details"]["role"], "admin");
 
+    row.action = "erasure.request".to_owned();
+    row.resource_type = "erasure".to_owned();
+    row.details = serde_json::json!({ "subject_kind": "person_id" });
+    let erasure = to_ocsf(&row);
+    assert_eq!(erasure["class_uid"], 6003);
+    assert_eq!(erasure["category_uid"], 6);
+    assert_eq!(erasure["activity_id"], 99);
+    assert_eq!(erasure["api"]["operation"], "erasure.request");
+    assert_eq!(erasure["unmapped"]["details"]["subject_kind"], "person_id");
+
     row.action = "token.revoke".to_owned();
     row.resource_type = "api_token".to_owned();
+    row.details = serde_json::json!({});
     let mut out = Vec::new();
     export_ocsf_jsonl(&[row], &mut out).expect("export");
     let text = String::from_utf8(out).expect("utf8");

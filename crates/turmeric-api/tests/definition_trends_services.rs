@@ -678,6 +678,8 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     });
     let mut h = Harness {
         control,

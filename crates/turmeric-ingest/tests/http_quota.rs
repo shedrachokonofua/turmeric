@@ -220,6 +220,8 @@ async fn world_with(
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     });
     Some(World {
         api,

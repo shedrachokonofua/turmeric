@@ -38,6 +38,8 @@ fn app(control: Control) -> Router {
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     })
 }
 

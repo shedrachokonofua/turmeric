@@ -763,6 +763,7 @@ mod tests {
         AcceptedChunk {
             project_id: "p".into(),
             session_id: "s".into(),
+            distinct_id: String::new(),
             seq: 0,
             chunk_id: id,
             raw_bytes: plaintext.len() as u64,

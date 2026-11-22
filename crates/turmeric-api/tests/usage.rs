@@ -230,6 +230,7 @@ fn replay(project: &str, day: NaiveDate, bytes_stored: u64) -> IngestedReplayInd
         project_id: project.into(),
         records: vec![ReplayChunk {
             session_id: "replay".into(),
+            distinct_id: String::new(),
             seq: 0,
             object_key: format!("replay/{project}/chunk"),
             first_ts: ts,

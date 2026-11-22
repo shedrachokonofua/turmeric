@@ -106,6 +106,8 @@ pub async fn project_state(
             objects,
             kek_lookup,
             nats: None,
+            erasure_start: 0,
+            erasure_end: 24 * 60,
         },
         token.plaintext,
         project.project.id,

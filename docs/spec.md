@@ -1210,7 +1210,79 @@ its own ID but not a known B-only ID, and checks authorization denies the
 global dictionary, B's dictionary and the source table. Re-run project
 provisioning after migration, as for every new protected table.
 
-- Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.
+- **Erasure API.** `POST /api/v1/projects/{project}/erasures` takes exactly one
+  of `distinct_id` or `person_id`. The caller needs `erasure:write` and role
+  admin or above. The response is the request: `pending`, `running`, `done` or
+  `failed`, plus `phase` (`pending`, `replay_keys`, `events`, `identity`,
+  `done`), `delete_after`, `counts` and timestamps. `GET
+  /api/v1/projects/{project}/erasures/{id}` reads the same document. A repeated
+  POST for a subject that already has a non-terminal request returns that
+  request instead of creating another. The create is audited as
+  `erasure.request` (resource type `erasure`, OCSF API Activity class 6003,
+  activity 99) in the same transaction as the row. The subject string itself
+  is not copied into the audit details.
+
+  Linked distinct ids are resolved from `person_distinct_id` FINAL under the
+  identity writer's project lock (`hashtextextended(ch_project_id, 127)`),
+  never from the dictionary. Sessions are the non-empty `session_id` values
+  on `events`, `network`, `errors` and `vitals` for those ids, plus the
+  `sessions` aggregate whose merged `distinct_id` is one of them. Each lookup
+  binds its project and then its ids. The closure is read again under the
+  identity lock when the delete window opens, and any session added since the
+  first lease is shredded before the rows are deleted. Replay keys are
+  destroyed on the first lease, before `delete_after`, by `shred_session`
+  (tombstone, then key delete). Event, network, error and vital rows are
+  removed by a project-guarded lightweight `DELETE` only once
+  `now() >= delete_after`. The `sessions` aggregate and the `replay_index`
+  rows for those sessions are deleted in the same phase: both keep the
+  distinct id (`replay_index.distinct_id` is the token user in plaintext), and
+  deleting the source rows does not retract them.
+  Identity mappings are removed last, still under that project lock, by the
+  same synchronous lightweight `DELETE`. Before that removal the runner
+  rechecks the closure under the same lock: every id linked since the row
+  deletes is added to the stored set, its sessions are shredded and its rows
+  deleted, and then the recheck repeats. Only a pass that finds nothing new
+  removes the mappings, while still holding the lock, so an `$identify`
+  cannot slip between the recheck and the removal. An expiring insert does
+  not work: the table TTL drops a row whose `expire_at` is already past when
+  it is inserted, so the old version would stay. A concurrent `$identify`
+  waits on the lock and then reads the deleted rows. The service test
+  interleaves an identify with existing events and a replay between the row
+  deletes and the finalization recheck, and asserts that both the data and
+  the mapping are gone.
+
+  `delete_after` is the next off-peak window, computed in UTC. The API role
+  uses 02:00–06:00, end exclusive, unless `[api] erasure_window` in the
+  deployment config sets another `HH:MM-HH:MM` window
+  (`AppState.erasure_start` / `erasure_end`, minutes from midnight). A body
+  may set `delete_after` explicitly; tests do, so they do not wait for the
+  clock. The request is
+  leased with a Postgres advisory lock and `NOTIFY turmeric_erasures`, the
+  same shape as a query job (§8.3). `phase` is kept when a lease expires, so
+  a restarted runner resumes there: it does not rediscover sessions and does
+  not reshred a session already listed. Eight expired leases fail the request.
+
+  **Result invalidation.** When the event phase changes observable rows, the
+  runner drops persisted successful query results for that project: each
+  `query_jobs` row in `succeeded` becomes `failed` with
+  `urn:turmeric:query-job:result_invalidated` and a null `result`, so a later
+  read cannot return the erased person's rows from a job that already
+  succeeded. The drop runs on every pass, a resumed attempt included, and it
+  locks the project row first; a query completion takes the same lock before
+  it commits, so the two cannot miss each other's write. `counts.query_results`
+  is how many were dropped, summed across passes. Item 147's result cache,
+  when it lands, must consume this same hook: invalidate on the `events`
+  phase of an erasure (project id, and the erasure id), including when a
+  resumed erasure re-enters that phase. This item does not add another cache.
+  A project with no successful query jobs records `query_results: 0` and
+  still completes.
+
+  **Status payload.** `counts` is returned only to a principal whose
+  effective access is unrestricted. A restricted principal, an admin with an
+  assignment included, receives `counts: null`: the counts are analytics over
+  rows the worker deletes but the caller cannot read. A platform token has no
+  assignable subject and sees the counts. The deletion itself is unchanged
+  and covers every linked id.
 
 ## 10. Tenancy and access
 
@@ -1653,6 +1725,8 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
 | `/projects/{project}/queries` | POST insight (`query:read`): 202 with the job, or the 400 insight problem |
 | `/projects/{project}/queries/{id}` | GET state, result, or the failed job's problem (`query:read`); DELETE cancels (`query:write`) |
+| `/projects/{project}/erasures` | POST erasure request (`erasure:write`, admin): 202 new or 200 the live request |
+| `/projects/{project}/erasures/{id}` | GET request state, phase, counts and timestamps (`erasure:write`, admin) |
 
 Lists are JSON arrays; creates return 201, updates and revocations return 204
 (org PATCH returns the updated org). Project GET/create return `project`,
