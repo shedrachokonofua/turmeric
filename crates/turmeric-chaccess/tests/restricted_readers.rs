@@ -57,6 +57,8 @@ fn project(ch_project_id: &str) -> Project {
         slug: ch_project_id.to_owned(),
         name: ch_project_id.to_owned(),
         ch_project_id: ch_project_id.to_owned(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     }
 }

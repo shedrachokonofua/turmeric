@@ -80,6 +80,8 @@ async fn world() -> Option<World> {
         slug: created.project.slug.clone(),
         name: created.project.name.clone(),
         ch_project_id: ch_project_id.clone(),
+        version: created.project.version,
+        managed_by: created.project.managed_by.clone(),
         created_at: created.project.created_at,
     };
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)

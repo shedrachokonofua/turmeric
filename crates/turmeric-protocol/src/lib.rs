@@ -10,6 +10,7 @@
 
 pub mod identity;
 pub mod ingested;
+pub mod present;
 pub mod redact;
 pub mod replay;
 pub mod replay_assets;

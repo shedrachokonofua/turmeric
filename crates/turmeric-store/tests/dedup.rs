@@ -47,7 +47,7 @@ async fn project_retention_days(
     control.migrate().await.expect("migrates control");
     let org = control
         .create_org(
-            &Uuid::new_v4().simple().to_string(),
+            &format!("org-{}", Uuid::new_v4().simple()),
             "test",
             &Actor::Platform,
         )

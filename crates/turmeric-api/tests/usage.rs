@@ -505,12 +505,13 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
                 .uri(format!("/api/v1/projects/{project_id}"))
                 .header(header::AUTHORIZATION, format!("Bearer {writer}"))
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, "*")
                 .body(Body::from(json!({"settings": settings}).to_string()))
                 .expect("patch"),
         )
         .await
         .expect("patch response");
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.status(), StatusCode::OK);
     let stored = control.settings(project_id).await.expect("settings");
     assert_eq!(stored.max_events_per_day, Some(10));
     assert_eq!(stored.max_replay_bytes_per_day, Some(20));

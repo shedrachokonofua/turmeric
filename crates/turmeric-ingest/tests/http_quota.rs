@@ -390,12 +390,13 @@ async fn patch_cap(world: &World, cap: i64) {
                 .uri(format!("/api/v1/projects/{}", world.project_id))
                 .header(header::AUTHORIZATION, format!("Bearer {}", world.token))
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, "*")
                 .body(Body::from(json!({"settings": settings}).to_string()))
                 .expect("patch"),
         )
         .await
         .expect("patch response");
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.status(), StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(80)).await;
 }
 

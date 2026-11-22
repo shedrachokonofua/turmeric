@@ -17,7 +17,7 @@ pub async fn projects(origin: &str, key: &[u8]) -> Option<(Arc<ProjectCache>, St
     let actor = Actor::Platform;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Ingest test", &actor)
+        .create_org(&format!("ingest-{suffix}"), "Ingest test", &actor)
         .await
         .unwrap();
     let created = control

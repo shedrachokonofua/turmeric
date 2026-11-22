@@ -547,7 +547,7 @@ impl Control {
                  (b.subject_type = 'member'
                   AND EXISTS (
                     SELECT 1 FROM members m
-                    WHERE m.id = b.subject_id AND m.org_id = $2
+                    WHERE m.id = b.subject_id AND m.org_id = $2 AND m.deleted_at IS NULL
                   ))
                  OR (b.subject_type = 'service_account'
                      AND EXISTS (
@@ -609,11 +609,13 @@ async fn resolve_subject_in_snapshot(
 ) -> Result<EffectiveAccess> {
     let subject_exists: Option<Uuid> = match subject {
         AccessSubject::Member(id) => {
-            sqlx::query_scalar("SELECT id FROM members WHERE org_id = $1 AND id = $2")
-                .bind(org)
-                .bind(id)
-                .fetch_optional(&mut **tx)
-                .await?
+            sqlx::query_scalar(
+                "SELECT id FROM members WHERE org_id = $1 AND id = $2 AND deleted_at IS NULL",
+            )
+            .bind(org)
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
         }
         AccessSubject::ServiceAccount(id) => {
             sqlx::query_scalar("SELECT id FROM service_accounts WHERE org_id = $1 AND id = $2")
@@ -760,11 +762,13 @@ async fn lock_subject(
 ) -> Result<()> {
     let row: Option<Uuid> = match subject {
         AccessSubject::Member(id) => {
-            sqlx::query_scalar("SELECT id FROM members WHERE org_id = $1 AND id = $2 FOR UPDATE")
-                .bind(org)
-                .bind(id)
-                .fetch_optional(&mut **tx)
-                .await?
+            sqlx::query_scalar(
+                "SELECT id FROM members WHERE org_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE",
+            )
+            .bind(org)
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
         }
         AccessSubject::ServiceAccount(id) => {
             sqlx::query_scalar(

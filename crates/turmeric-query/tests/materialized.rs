@@ -653,6 +653,8 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         slug: a.clone(),
         name: a.clone(),
         ch_project_id: a.clone(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     };
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)

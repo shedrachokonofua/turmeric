@@ -205,7 +205,7 @@ async function bootstrapApi(config: string, binary: string, manifest: string): P
   const pinnedCreated = cli(binary, config, "bootstrap", "api-token", "create", "--org", PROJECT.slug, "--actor", "platform", "--scopes", ALL_SCOPES, "--role", "owner", "--project", project.id);
   const token = /^token=(.+)$/m.exec(pinnedCreated)?.[1];
   if (token === undefined) throw new Error("bootstrap api-token create printed no token");
-  await api(admin, "PATCH", `/api/v1/projects/${project.id}`, 204, { settings: { token_ttl_secs: PROJECT.tokenTtlSecs } });
+  await api(admin, "PATCH", `/api/v1/projects/${project.id}`, 200, { settings: { token_ttl_secs: PROJECT.tokenTtlSecs } }, "*");
   const credential = await api(admin, "POST", `/api/v1/projects/${project.id}/edge-credentials`, 201, { name: "e2e" }) as { secret: string };
   process.env.TURMERIC_E2E_API_TOKEN = token;
   const second = await ensureProjectB(binary, config, admin);
@@ -213,9 +213,11 @@ async function bootstrapApi(config: string, binary: string, manifest: string): P
   return { projectId: project.id, credential: credential.secret, projectBId: second.id, credentialB: second.credential };
 }
 
-async function api(token: string, method: string, path: string, status: number, body?: unknown): Promise<unknown> {
+async function api(token: string, method: string, path: string, status: number, body?: unknown, ifMatch?: string): Promise<unknown> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  if (ifMatch !== undefined) headers["If-Match"] = ifMatch;
   const response = await fetch(`http://127.0.0.1:8082${path}`, {
-    method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    method, headers,
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000),
   });
   if (response.status !== status) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`);

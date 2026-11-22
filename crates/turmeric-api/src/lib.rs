@@ -8,6 +8,7 @@ pub mod edge;
 pub mod erasure;
 mod erasures_http;
 pub mod events;
+mod iac;
 mod queries;
 pub mod replay;
 mod replay_shred;
@@ -393,37 +394,46 @@ async fn require_bearer(
     }
 }
 
+/// The RFC 9457 `type` of a problem that has no more specific URI.
+const ABOUT_BLANK: &str = "about:blank";
+
 /// An RFC 9457 `application/problem+json` error response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     status: StatusCode,
     title: &'static str,
     detail: String,
+    kind: &'static str,
 }
 
 impl Problem {
-    pub fn unauthorized() -> Self {
+    pub fn new(status: StatusCode, title: &'static str, detail: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::UNAUTHORIZED,
-            title: "Unauthorized",
-            detail: "a valid bearer token is required".into(),
+            status,
+            title,
+            detail: detail.into(),
+            kind: ABOUT_BLANK,
         }
+    }
+
+    pub fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "a valid bearer token is required",
+        )
     }
 
     pub fn bad_request(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            title: "Bad Request",
-            detail: detail.into(),
-        }
+        Self::new(StatusCode::BAD_REQUEST, "Bad Request", detail)
     }
 
     pub fn forbidden() -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            title: "Forbidden",
-            detail: "the token is not valid for this project".into(),
-        }
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "the token is not valid for this project",
+        )
     }
 
     pub fn not_found() -> Self {
@@ -431,26 +441,54 @@ impl Problem {
     }
 
     pub fn not_found_detail(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            title: "Not Found",
-            detail: detail.into(),
-        }
+        Self::new(StatusCode::NOT_FOUND, "Not Found", detail)
     }
 
     pub fn internal() -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            title: "Internal Server Error",
-            detail: "the query failed".into(),
-        }
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            "the query failed",
+        )
     }
 
     pub fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Unavailable",
+            "the control plane is unavailable",
+        )
+    }
+
+    /// `If-Match` names a version the resource no longer has (spec §11).
+    pub fn precondition_failed() -> Self {
         Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            title: "Service Unavailable",
-            detail: "the control plane is unavailable".into(),
+            status: StatusCode::PRECONDITION_FAILED,
+            title: "Precondition Failed",
+            detail: "the resource changed since it was read; read it again and retry with its current ETag".into(),
+            kind: "urn:turmeric:problem:precondition-failed",
+        }
+    }
+
+    /// Changing an existing resource requires `If-Match` (spec §11).
+    pub fn precondition_required() -> Self {
+        Self {
+            status: StatusCode::PRECONDITION_REQUIRED,
+            title: "Precondition Required",
+            detail: "an If-Match header with the resource's current ETag is required to change an existing resource".into(),
+            kind: "urn:turmeric:problem:precondition-required",
+        }
+    }
+
+    /// The resource's owner is not the one the request presents (spec §11).
+    pub fn managed_by(owner: &str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            title: "Conflict",
+            detail: format!(
+                "the resource is managed by {owner}; send X-Turmeric-Managed-By: {owner}"
+            ),
+            kind: "urn:turmeric:problem:managed-by",
         }
     }
 
@@ -459,6 +497,7 @@ impl Problem {
             status: StatusCode::SERVICE_UNAVAILABLE,
             title: "Restricted reader unavailable",
             detail: "the project's restricted read surface is not ready".into(),
+            kind: ABOUT_BLANK,
         }
     }
 
@@ -467,6 +506,7 @@ impl Problem {
             status: StatusCode::SERVICE_UNAVAILABLE,
             title: "Reader unavailable",
             detail: "the read credential changed or was revoked".into(),
+            kind: ABOUT_BLANK,
         }
     }
 
@@ -482,7 +522,7 @@ impl Problem {
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let body = json!({
-            "type": "about:blank",
+            "type": self.kind,
             "title": self.title,
             "status": self.status.as_u16(),
             "detail": self.detail,

@@ -104,14 +104,38 @@ async fn send(
     token: &str,
     body: Option<Value>,
 ) -> (StatusCode, String, Value) {
+    send_with(app, method, path, token, None, body).await
+}
+
+/// [`send`] with `If-Match: *`, for an update or delete of a live definition.
+async fn send_if_match(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, String, Value) {
+    send_with(app, method, path, token, Some("*"), body).await
+}
+
+async fn send_with(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    if_match: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, String, Value) {
     let body = body.map_or_else(String::new, |body| body.to_string());
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(method)
         .uri(path)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .unwrap();
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(if_match) = if_match {
+        request = request.header(header::IF_MATCH, if_match);
+    }
+    let request = request.body(Body::from(body)).unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let content_type = response
@@ -123,7 +147,9 @@ async fn send(
     (status, content_type, body)
 }
 
-/// PUTs a definition through the API and checks the version it stores.
+/// PUTs a definition that is absent (never created, or deleted) and checks the
+/// version it stores. Creation answers `201` and carries no `If-Match`: a
+/// precondition on an absent definition never holds.
 async fn store(
     h: &Harness,
     tenant: &Tenant,
@@ -136,6 +162,24 @@ async fn store(
     let uri = path(tenant, kind, name);
     let body = json!({"definition": definition, "rows": rows});
     let (status, _, stored) = send(&h.app, "PUT", &uri, &tenant.token, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{kind}/{name}: {stored}");
+    assert_eq!(stored["version"], version, "{kind}/{name}");
+}
+
+/// PUTs a new document for a live definition and checks the version it stores.
+/// Replacing it needs `If-Match`; `*` names the current version.
+async fn update(
+    h: &Harness,
+    tenant: &Tenant,
+    kind: &str,
+    name: &str,
+    definition: Value,
+    rows: Value,
+    version: i64,
+) {
+    let uri = path(tenant, kind, name);
+    let body = json!({"definition": definition, "rows": rows});
+    let (status, _, stored) = send_if_match(&h.app, "PUT", &uri, &tenant.token, Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{kind}/{name}: {stored}");
     assert_eq!(stored["version"], version, "{kind}/{name}");
 }
@@ -143,7 +187,7 @@ async fn store(
 /// DELETEs a definition through the API; the tombstone is stored at once.
 async fn remove(h: &Harness, tenant: &Tenant, kind: &str, name: &str) {
     let uri = path(tenant, kind, name);
-    let (status, _, _) = send(&h.app, "DELETE", &uri, &tenant.token, None).await;
+    let (status, _, _) = send_if_match(&h.app, "DELETE", &uri, &tenant.token, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{kind}/{name}");
 }
 
@@ -728,11 +772,11 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     // the previous versions.
     let rows = json!({"US": text("USA"), "DE": text("Germany")});
     let country = lookup("country_code", "string");
-    store(&h, &a, "lookup-tables", "country_name", country, rows, 2).await;
+    update(&h, &a, "lookup-tables", "country_name", country, rows, 2).await;
     let changed = json!({"matchers": [
         matcher("click", json!([op("path", "contains", text("/buy/1"))])),
     ]});
-    store(&h, &a, "virtual-events", "buy_click", changed, json!({}), 2).await;
+    update(&h, &a, "virtual-events", "buy_click", changed, json!({}), 2).await;
     check(
         &reader_a,
         &a.ch,

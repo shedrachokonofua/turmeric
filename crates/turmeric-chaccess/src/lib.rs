@@ -329,13 +329,24 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
          MAX read_rows = {}, read_bytes = {}, query_selects = {}",
         limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
     );
-    for statement in [
-        format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
-        format!("ALTER QUOTA {QUOTA} {quota_limits}"),
-        format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
-    ] {
-        admin.query(&statement).execute().await?;
+    admin
+        .query(&format!(
+            "CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"
+        ))
+        .execute()
+        .await?;
+    // Rewriting an unchanged quota restarts its interval, which drops the
+    // counters a reader has already spent. A drift correction still applies.
+    if !quota_matches(admin, QUOTA, &limits).await? {
+        admin
+            .query(&format!("ALTER QUOTA {QUOTA} {quota_limits}"))
+            .execute()
+            .await?;
     }
+    admin
+        .query(&format!("CREATE ROLE IF NOT EXISTS {ROLE}"))
+        .execute()
+        .await?;
     // A broad `SELECT ON turmeric.*` grant would also cover dictionary tables
     // and the identity source. Revoke it only when it exists: an unconditional
     // revoke briefly removes the per-table grants and can fail a reader query
@@ -433,6 +444,50 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
             .await?;
     }
     Ok(())
+}
+
+/// Whether the stored quota already has this interval, these limits and the
+/// per-user key. A missing quota does not match, so the caller creates it and
+/// then rewrites. `system.quota_limits` stores the interval in seconds and one
+/// nullable max per resource, so the comparison does not depend on how
+/// ClickHouse prints the clause; `system.quotas.keys` carries the key list, which
+/// is what separates per-reader counters from one shared bucket. (This version
+/// has no `keyed_by` column.)
+async fn quota_matches(admin: &Client, name: &str, limits: &Limits) -> Result<bool> {
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Stored {
+        interval_seconds: u32,
+        max_read_rows: Option<u64>,
+        max_read_bytes: Option<u64>,
+        max_query_selects: Option<u64>,
+    }
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Keyed {
+        keys: Vec<String>,
+    }
+    let stored: Option<Stored> = admin
+        .query(
+            "SELECT duration AS interval_seconds, max_read_rows, max_read_bytes, \
+             max_query_selects FROM system.quota_limits WHERE quota_name = ?",
+        )
+        .bind(name)
+        .fetch_optional()
+        .await?;
+    let keyed: Option<Keyed> = admin
+        .query(
+            "SELECT arrayMap(key -> toString(key), keys) AS keys \
+             FROM system.quotas WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional()
+        .await?;
+    Ok(stored.is_some_and(|stored| {
+        keyed.is_some_and(|keyed| keyed.keys == ["user_name"])
+            && u64::from(stored.interval_seconds) == QUOTA_INTERVAL_SECS
+            && stored.max_read_rows == Some(limits.quota_max_read_rows)
+            && stored.max_read_bytes == Some(limits.quota_max_read_bytes)
+            && stored.max_query_selects == Some(limits.quota_max_query_selects)
+    }))
 }
 
 /// Binds the shared quota to exactly the project users that exist in

@@ -313,6 +313,8 @@ async fn provision(
             slug: (*id).to_owned(),
             name: (*id).to_owned(),
             ch_project_id: (*id).to_owned(),
+            version: 1,
+            managed_by: None,
             created_at: Utc::now(),
         };
         let credentials = turmeric_chaccess::ensure_project(admin, &project)

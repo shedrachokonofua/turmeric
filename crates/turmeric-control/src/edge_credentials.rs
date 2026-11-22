@@ -7,8 +7,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction, postgres::PgRow};
 use uuid::Uuid;
 
+use crate::iac::{check_absent, check_etag, check_owner, etag_tag, validate_owner};
 use crate::*;
 
 #[derive(Debug, Clone)]
@@ -18,6 +20,9 @@ pub struct EdgeCredential {
     pub name: String,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The strong ETag source.
+    pub version: i64,
+    pub managed_by: Option<String>,
 }
 
 pub struct CreatedEdgeCredential {
@@ -31,6 +36,30 @@ impl fmt::Debug for CreatedEdgeCredential {
         f.debug_struct("CreatedEdgeCredential")
             .field("credential", &self.credential)
             .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// A PUT replaces a credential's document. The id is the key, and a PUT with a
+/// UUID creates the credential with that id.
+#[derive(Debug)]
+pub struct EdgeCredentialPut {
+    pub name: String,
+    pub managed_by: OwnerUpdate,
+}
+
+/// The result of a credential PUT. The secret is present only when this request
+/// created the credential, so an identical replay returns none.
+pub struct EdgeCredentialWrite {
+    pub written: Written<EdgeCredential>,
+    pub secret: Option<String>,
+}
+
+impl fmt::Debug for EdgeCredentialWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EdgeCredentialWrite")
+            .field("written", &self.written)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -50,6 +79,21 @@ pub struct EdgeProjectConfig {
     pub remote_config: Value,
 }
 
+const CREDENTIAL_COLUMNS: &str =
+    "id, project_id, name, created_at, revoked_at, version, managed_by";
+
+fn credential_row(row: PgRow) -> EdgeCredential {
+    EdgeCredential {
+        id: row.get("id"),
+        project_id: row.get("project_id"),
+        name: row.get("name"),
+        created_at: row.get("created_at"),
+        revoked_at: row.get("revoked_at"),
+        version: row.get("version"),
+        managed_by: row.get("managed_by"),
+    }
+}
+
 impl Control {
     /// Creates a credential and returns its secret exactly once. Only the
     /// SHA-256 of the secret bytes is stored.
@@ -62,26 +106,11 @@ impl Control {
         if name.trim().is_empty() {
             return Err(invalid("edge credential name must not be empty"));
         }
-        let secret = generate_secret();
-        let secret_hash = Sha256::digest(secret.as_bytes()).to_vec();
+        let (secret, secret_hash) = mint_secret();
         let id = Uuid::new_v4();
         let mut tx = self.pool.begin().await?;
         let org = project_org(&mut tx, project_id).await?;
-        let row = sqlx::query(
-            "INSERT INTO edge_credentials (id, project_id, name, secret_hash)
-             SELECT $1, project.id, $3, $4 FROM projects project WHERE project.id = $2
-             RETURNING created_at",
-        )
-        .bind(id)
-        .bind(project_id)
-        .bind(name)
-        .bind(&secret_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(conflict)?;
-        let Some(row) = row else {
-            return Err(Error::NotFound("project"));
-        };
+        let row = insert_credential(&mut tx, id, project_id, name, &secret_hash, None).await?;
         emit(
             &mut tx,
             AuditEvent {
@@ -101,52 +130,189 @@ impl Control {
                 name: name.to_owned(),
                 created_at: row.get("created_at"),
                 revoked_at: None,
+                version: 1,
+                managed_by: None,
             },
             secret,
         })
     }
 
-    pub async fn edge_credentials(&self, project_id: Uuid) -> Result<Vec<EdgeCredential>> {
-        let rows = sqlx::query(
-            "SELECT id, project_id, name, created_at, revoked_at
-             FROM edge_credentials WHERE project_id = $1 ORDER BY created_at, id",
+    /// Creates the credential with the given id, or replaces the stored
+    /// document. A replay that changes nothing returns no secret. A revoked
+    /// credential cannot be changed.
+    pub async fn put_edge_credential(
+        &self,
+        project_id: Uuid,
+        id: Uuid,
+        put: EdgeCredentialPut,
+        pre: &Precondition,
+        actor: &Actor,
+    ) -> Result<EdgeCredentialWrite> {
+        if put.name.trim().is_empty() {
+            return Err(invalid("edge credential name must not be empty"));
+        }
+        if let Some(Some(owner)) = &put.managed_by {
+            validate_owner(owner)?;
+        }
+        let mut tx = self.pool.begin().await?;
+        let org = project_org(&mut tx, project_id).await?;
+        let stored = lock_credential(&mut tx, project_id, id).await?;
+        let Some(current) = stored else {
+            check_absent(pre)?;
+            check_owner(None, &put.managed_by, pre.marker.as_deref())?;
+            let (secret, secret_hash) = mint_secret();
+            let owner = put.managed_by.clone().flatten();
+            let row = insert_credential(
+                &mut tx,
+                id,
+                project_id,
+                &put.name,
+                &secret_hash,
+                owner.as_deref(),
+            )
+            .await?;
+            emit(
+                &mut tx,
+                AuditEvent {
+                    org,
+                    project: Some(project_id),
+                    actor: actor.clone(),
+                    resource_id: id,
+                    details: AuditDetails::EdgeCredentialCreated,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(EdgeCredentialWrite {
+                written: Written::Created(EdgeCredential {
+                    id,
+                    project_id,
+                    name: put.name,
+                    created_at: row.get("created_at"),
+                    revoked_at: None,
+                    version: 1,
+                    managed_by: owner,
+                }),
+                secret: Some(secret),
+            });
+        };
+        check_owner(
+            current.managed_by.as_deref(),
+            &put.managed_by,
+            pre.marker.as_deref(),
+        )?;
+        check_etag(
+            &etag_tag(current.id, current.version),
+            current.version,
+            pre,
+            true,
+        )?;
+        if current.revoked_at.is_some() {
+            return Err(Error::Conflict("the edge credential is revoked".to_owned()));
+        }
+        let next = EdgeCredential {
+            name: put.name,
+            managed_by: match put.managed_by {
+                None => current.managed_by.clone(),
+                Some(owner) => owner,
+            },
+            ..current.clone()
+        };
+        if next.name == current.name && next.managed_by == current.managed_by {
+            return Ok(EdgeCredentialWrite {
+                written: Written::Unchanged(current),
+                secret: None,
+            });
+        }
+        sqlx::query(
+            "UPDATE edge_credentials SET name = $3, managed_by = $4, version = version + 1
+             WHERE project_id = $1 AND id = $2",
         )
+        .bind(project_id)
+        .bind(id)
+        .bind(&next.name)
+        .bind(&next.managed_by)
+        .execute(&mut *tx)
+        .await?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: id,
+                details: AuditDetails::EdgeCredentialUpdated,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(EdgeCredentialWrite {
+            written: Written::Updated(EdgeCredential {
+                version: current.version + 1,
+                ..next
+            }),
+            secret: None,
+        })
+    }
+
+    pub async fn edge_credentials(&self, project_id: Uuid) -> Result<Vec<EdgeCredential>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {CREDENTIAL_COLUMNS} FROM edge_credentials
+             WHERE project_id = $1 ORDER BY created_at, id"
+        ))
         .bind(project_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| EdgeCredential {
-                id: row.get("id"),
-                project_id: row.get("project_id"),
-                name: row.get("name"),
-                created_at: row.get("created_at"),
-                revoked_at: row.get("revoked_at"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(credential_row).collect())
     }
 
-    /// Revokes a credential; already-revoked credentials stay revoked. The
-    /// next `edge_authenticate` with that secret fails without a restart.
+    /// One credential's metadata, for reads and imports. The secret is never
+    /// readable after creation.
+    pub async fn edge_credential(&self, project_id: Uuid, id: Uuid) -> Result<EdgeCredential> {
+        let row = sqlx::query(&format!(
+            "SELECT {CREDENTIAL_COLUMNS} FROM edge_credentials WHERE project_id = $1 AND id = $2"
+        ))
+        .bind(project_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::NotFound("edge credential"))?;
+        Ok(credential_row(row))
+    }
+
+    /// Revokes a credential. Revoking a revoked credential is a no-op: no version
+    /// bump and no audit row. The next `edge_authenticate` with that secret fails
+    /// without a restart.
     pub async fn revoke_edge_credential(
         &self,
         project_id: Uuid,
         credential_id: Uuid,
+        pre: &Precondition,
         actor: &Actor,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let org = project_org(&mut tx, project_id).await?;
-        let result = sqlx::query(
-            "UPDATE edge_credentials SET revoked_at = COALESCE(revoked_at, now())
+        let current = lock_credential(&mut tx, project_id, credential_id)
+            .await?
+            .ok_or(Error::NotFound("edge credential"))?;
+        check_owner(current.managed_by.as_deref(), &None, pre.marker.as_deref())?;
+        check_etag(
+            &etag_tag(current.id, current.version),
+            current.version,
+            pre,
+            true,
+        )?;
+        if current.revoked_at.is_some() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE edge_credentials SET revoked_at = now(), version = version + 1
              WHERE id = $1 AND project_id = $2",
         )
         .bind(credential_id)
         .bind(project_id)
         .execute(&mut *tx)
         .await?;
-        if result.rows_affected() == 0 {
-            return Err(Error::NotFound("edge credential"));
-        }
         emit(
             &mut tx,
             AuditEvent {
@@ -193,7 +359,7 @@ impl Control {
                     signing_key.kid, signing_key.key_bytes,
                     ARRAY(
                         SELECT origin.origin FROM project_origins origin
-                        WHERE origin.project_id = project.id ORDER BY origin.origin
+                        WHERE origin.project_id = project.id ORDER BY origin.origin COLLATE \"C\"
                     ) AS origins
              FROM projects project
              JOIN project_settings settings ON settings.project_id = project.id
@@ -224,6 +390,49 @@ impl Control {
     }
 }
 
-fn generate_secret() -> String {
-    URL_SAFE_NO_PAD.encode(random_bytes())
+/// Mints a secret and returns it with the hash the database keeps.
+fn mint_secret() -> (String, Vec<u8>) {
+    let secret = URL_SAFE_NO_PAD.encode(random_bytes());
+    let hash = Sha256::digest(secret.as_bytes()).to_vec();
+    (secret, hash)
+}
+
+async fn insert_credential(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    project_id: Uuid,
+    name: &str,
+    secret_hash: &[u8],
+    managed_by: Option<&str>,
+) -> Result<PgRow> {
+    sqlx::query(
+        "INSERT INTO edge_credentials (id, project_id, name, secret_hash, managed_by)
+         SELECT $1, project.id, $3, $4, $5 FROM projects project WHERE project.id = $2
+         RETURNING created_at",
+    )
+    .bind(id)
+    .bind(project_id)
+    .bind(name)
+    .bind(secret_hash)
+    .bind(managed_by)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(conflict)?
+    .ok_or(Error::NotFound("project"))
+}
+
+async fn lock_credential(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    id: Uuid,
+) -> Result<Option<EdgeCredential>> {
+    let row = sqlx::query(&format!(
+        "SELECT {CREDENTIAL_COLUMNS} FROM edge_credentials
+         WHERE project_id = $1 AND id = $2 FOR UPDATE"
+    ))
+    .bind(project_id)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(credential_row))
 }

@@ -21,13 +21,17 @@ async fn patches_validate_version_and_audit_atomically() {
     let Some(c) = control().await else { return };
     let actor = Actor::Platform;
     let suffix = Uuid::new_v4().simple().to_string();
-    let org = c.create_org(&suffix, "Original", &actor).await.unwrap();
+    let org = c
+        .create_org(&format!("org-{suffix}"), "Original", &actor)
+        .await
+        .unwrap();
     c.patch_org(
         org.id,
         OrgPatch {
             name: Some("Renamed".into()),
             ..Default::default()
         },
+        &Precondition::unconditional(),
         &actor,
     )
     .await
@@ -55,8 +59,12 @@ async fn patches_validate_version_and_audit_atomically() {
         settings: Some(settings.clone()),
         ..Default::default()
     };
-    c.patch_project(id, patch(), &actor).await.unwrap();
-    c.patch_project(id, patch(), &actor).await.unwrap();
+    c.patch_project(id, patch(), &Precondition::unconditional(), &actor)
+        .await
+        .unwrap();
+    c.patch_project(id, patch(), &Precondition::unconditional(), &actor)
+        .await
+        .unwrap();
     assert_eq!(c.settings(id).await.unwrap().remote_config_version, 2);
     for key in REMOTE_CONFIG_KEYS {
         let mut bad = settings.clone();
@@ -68,6 +76,7 @@ async fn patches_validate_version_and_audit_atomically() {
                     settings: Some(bad),
                     ..Default::default()
                 },
+                &Precondition::unconditional(),
                 &actor
             )
             .await,
@@ -89,6 +98,7 @@ async fn patches_validate_version_and_audit_atomically() {
                     settings: Some(bad),
                     ..Default::default()
                 },
+                &Precondition::unconditional(),
                 &actor
             )
             .await
@@ -107,6 +117,7 @@ async fn patches_validate_version_and_audit_atomically() {
                     origins: Some(vec![origin.into()]),
                     ..Default::default()
                 },
+                &Precondition::unconditional(),
                 &actor
             )
             .await
@@ -123,6 +134,7 @@ async fn patches_validate_version_and_audit_atomically() {
                 name: Some("Must roll back".into()),
                 ..Default::default()
             },
+            &Precondition::unconditional(),
             &actor,
         )
         .await;
@@ -147,12 +159,21 @@ async fn patches_validate_version_and_audit_atomically() {
         )
         .await
         .unwrap();
-    c.rotate_signing_key(id, &actor).await.unwrap();
-    c.revoke_signing_key(id, &added.kid, &actor).await.unwrap();
-    let credential = c.create_edge_credential(id, "edge", &actor).await.unwrap();
-    c.revoke_edge_credential(id, credential.credential.id, &actor)
+    c.rotate_signing_key(id, None, &Precondition::unconditional(), &actor)
         .await
         .unwrap();
+    c.revoke_signing_key(id, &added.kid, &Precondition::unconditional(), &actor)
+        .await
+        .unwrap();
+    let credential = c.create_edge_credential(id, "edge", &actor).await.unwrap();
+    c.revoke_edge_credential(
+        id,
+        credential.credential.id,
+        &Precondition::unconditional(),
+        &actor,
+    )
+    .await
+    .unwrap();
     let rows = c
         .list_audit(&AuditFilter {
             org: Some(org.id),
@@ -196,7 +217,7 @@ async fn resolution_and_issuance_preserve_boundaries() {
     let Some(c) = control().await else { return };
     let suffix = Uuid::new_v4().simple().to_string();
     let org = c
-        .create_org(&suffix, "Org", &Actor::Platform)
+        .create_org(&format!("org-{suffix}"), "Org", &Actor::Platform)
         .await
         .unwrap();
     let other = c
@@ -290,7 +311,10 @@ async fn resolution_and_issuance_preserve_boundaries() {
     assert_eq!(summaries[0].actor, principal.actor);
     assert!(!format!("{summaries:?}").contains(&created.plaintext));
     assert_eq!(
-        c.member_by_user_id(org.id, "user").await.unwrap().id,
+        c.member_by_reference(org.id, &Reference::parse("user"))
+            .await
+            .unwrap()
+            .id,
         member.id
     );
     assert_eq!(c.list_members(org.id).await.unwrap()[0].id, member.id);

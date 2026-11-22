@@ -379,7 +379,12 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         StatusCode::OK
     );
     control
-        .revoke_api_token(org_id, member_id, &turmeric_control::Actor::Platform)
+        .revoke_api_token(
+            org_id,
+            member_id,
+            &turmeric_control::Precondition::unconditional(),
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .unwrap();
     assert_eq!(
