@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use turmeric_token::decode_key;
@@ -275,6 +276,7 @@ struct RawObjectStorage {
 #[derive(Deserialize, Default)]
 struct RawControl {
     database_url: Option<String>,
+    acquire_timeout_secs: Option<u64>,
 }
 
 /// `[control]`: the Postgres database holding orgs, projects, edge
@@ -286,12 +288,16 @@ struct RawControl {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ControlConfig {
     pub database_url: String,
+    /// How long a pool connection attempt may wait. `None` keeps the driver's
+    /// default; set only by tests that expect an unreachable database.
+    pub acquire_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ControlConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlConfig")
             .field("database_url", &"<redacted>")
+            .field("acquire_timeout", &self.acquire_timeout)
             .finish()
     }
 }
@@ -310,7 +316,15 @@ impl ControlConfig {
                 "control.database_url must be a postgres:// or postgresql:// URL".into(),
             ));
         }
-        Ok(Self { database_url })
+        if raw.acquire_timeout_secs == Some(0) {
+            return Err(invalid(
+                "control.acquire_timeout_secs must be greater than zero".into(),
+            ));
+        }
+        Ok(Self {
+            database_url,
+            acquire_timeout: raw.acquire_timeout_secs.map(Duration::from_secs),
+        })
     }
 }
 
@@ -995,6 +1009,24 @@ mod tests {
             "postgres://user:secret@localhost/db"
         );
         assert!(!format!("{config:?}").contains("secret"));
+        assert_eq!(config.control.acquire_timeout, None);
+    }
+
+    #[test]
+    fn control_acquire_timeout_is_optional_and_nonzero() {
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\nacquire_timeout_secs = 2",
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(config.control.acquire_timeout, Some(Duration::from_secs(2)));
+        assert!(
+            Config::load_with_env(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\nacquire_timeout_secs = 0",
+                &|_| None,
+            )
+            .is_err()
+        );
     }
 
     #[test]

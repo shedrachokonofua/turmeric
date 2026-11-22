@@ -330,7 +330,7 @@ impl Control {
         ))
         .bind(job_id)
         .bind(project_id)
-        .bind(ORPHAN_FENCE.as_secs_f64())
+        .bind(self.orphan_fence.as_secs_f64())
         .fetch_optional(&mut *tx)
         .await?;
         let job = match cancelled {
@@ -373,7 +373,7 @@ impl Control {
         let ttl = lease_ttl_seconds(lease_ttl)?;
         let mut tx = self.pool.begin().await?;
         lock_claims(&mut tx).await?;
-        if recover_expired_leases(&mut tx).await? > 0 {
+        if recover_expired_leases(&mut tx, self.orphan_fence).await? > 0 {
             notify_query_jobs(&mut tx).await?;
         }
         let lease = grant_lease(&mut tx, owner, ttl).await?;
@@ -574,7 +574,10 @@ async fn notify_query_jobs(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 
 /// Expiry: the expired attempt's query id becomes the orphan. The job is queued
 /// for another attempt, or failed once `MAX_QUERY_ATTEMPTS` have expired.
-async fn recover_expired_leases(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
+async fn recover_expired_leases(
+    tx: &mut Transaction<'_, Postgres>,
+    orphan_fence: Duration,
+) -> Result<u64> {
     let problem = QueryProblem::lease_expired().to_json();
     let recovered = sqlx::query(
         "UPDATE query_jobs SET
@@ -589,7 +592,7 @@ async fn recover_expired_leases(tx: &mut Transaction<'_, Postgres>) -> Result<u6
     )
     .bind(MAX_QUERY_ATTEMPTS)
     .bind(problem)
-    .bind(ORPHAN_FENCE.as_secs_f64())
+    .bind(orphan_fence.as_secs_f64())
     .execute(&mut **tx)
     .await?;
     Ok(recovered.rows_affected())
