@@ -1,19 +1,36 @@
 //! Authorised session replay (spec §8.2, `spec/replay.md` "Read path").
 //!
-//! `GET …/replay` pages `replay_index` for the session, decrypts each chunk
-//! with [`turmeric_objects::replay::load_chunk`], and re-inlines the assets that
-//! chunk references before writing one NDJSON event. Assets are restored in
-//! the API process: a tenant never receives a bucket credential or a
-//! presigned URL. Missing runs are listed in `X-Replay-Gaps`, capped at 64
-//! runs; `X-Replay-Gaps-Truncated: true` says more exist. A shredded session,
-//! a missing key, or an empty index is 404; a later chunk failure becomes a
-//! body error so the client cannot mistake a short stream for a complete
-//! replay.
+//! `GET …/replay` pages the capability's replay source for the session,
+//! decrypts each chunk with [`turmeric_objects::replay::load_chunk`], and
+//! re-inlines the assets that chunk references before writing one NDJSON
+//! event. An unassigned subject reads `turmeric.replay_index`; the route
+//! projects only the trailing chunk segment, never the session-bearing object
+//! key. A restricted subject reads its surface definer view, which joins the
+//! live per-session admission state: a session with at least one admitted
+//! event and no excluded event is eligible. A session with no admitted rows
+//! and a mixed session are the same closed 404 as an empty index. Assets are
+//! restored in the API process: a tenant never receives a bucket credential
+//! or a presigned URL. Missing runs are listed in `X-Replay-Gaps`, capped at
+//! 64 runs; `X-Replay-Gaps-Truncated: true` says more exist. A shredded
+//! session, a missing key, or an empty index is 404; a later chunk failure
+//! becomes a body error so the client cannot mistake a short stream for a
+//! complete replay.
+//!
+//! Authorization is the effective access current at each boundary: the
+//! request start, every later chunk delivery and every page load. The route
+//! re-authenticates the request's own bearer token, re-resolves the project
+//! and effective access, compares the capability's descriptor, and rechecks
+//! the row through the secured view before decrypting it. A restriction that
+//! changes while the stream is open stops it before the next unauthorized
+//! chunk; nothing caches an authorization or an unwrapped DEK past that
+//! boundary. When the policy hides the session id, the replay projection
+//! cannot honour the row view and the route fails closed with 403.
 //!
 //! `GET …/replay/assets/{hash}` serves one content-addressed object only when
-//! this session's index references it. `DELETE …/replay` calls
-//! [`turmeric_objects::replay::shred_session`] (tombstone, then key delete),
-//! commits its audit row, and then publishes a bounded
+//! this session's secured index references it, and revalidates the token,
+//! project binding and authority after the object read. `DELETE …/replay`
+//! calls [`turmeric_objects::replay::shred_session`] (tombstone, then key
+//! delete), commits its audit row, and then publishes a bounded
 //! [`turmeric_protocol::replay_shred::ReplayShredded`] so every ingest replica
 //! drops that session's retained quota metadata. The route is idempotent. The
 //! DEK is unwrapped per request and never cached. The notice names the session
@@ -25,18 +42,20 @@ use std::io;
 use axum::Extension;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use clickhouse::Row;
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::Value;
-use turmeric_control::{AuditDetails, Principal, Role, Scope};
+use turmeric_chaccess::ReadCapability;
+use turmeric_control::{AuditDetails, Principal, Project, Role, Scope};
 use turmeric_objects::keys;
 use turmeric_objects::replay::{self, ReplayError};
 use turmeric_protocol::replay_assets::reinline;
 use turmeric_protocol::replay_crypto::CryptoError;
+use turmeric_query::{ColumnSelector, EffectiveAccess};
 
 use crate::{AppState, Problem};
 
@@ -51,7 +70,9 @@ const NDJSON: &str = "application/x-ndjson";
 #[derive(Debug, Deserialize, Row)]
 struct IndexRow {
     seq: u64,
-    object_key: String,
+    /// The trailing object-key segment, projected by the secured view without
+    /// the session-bearing prefix.
+    chunk: String,
     asset_refs: Vec<String>,
 }
 
@@ -66,9 +87,11 @@ struct ChunkRef {
 /// `GET /api/v1/projects/{project}/sessions/{session_id}/replay`.
 pub async fn stream(
     State(state): State<AppState>,
+    headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     Path((project, session_id)): Path<(String, String)>,
 ) -> Result<Response, Problem> {
+    let token = bearer(&headers).ok_or_else(Problem::unauthorized)?;
     let Some(project) = crate::access::project(
         &state,
         principal.as_ref(),
@@ -86,22 +109,27 @@ pub async fn stream(
         .0
         .clone();
     let reader = state.read_capability(&project, &principal).await?;
+    refuse_hidden_session(&reader)?;
+    let project_id = project.id;
     let project = project.ch_project_id;
     let rows = load_index(&reader, &project, &session_id, None).await?;
     let mut rows = rows.into_iter();
     let first_row = rows.next().ok_or_else(missing)?;
     let gaps = load_gaps(&reader, &project, &session_id).await?;
-    let first = decrypt(&state, &project, &session_id, &chunk_ref(&first_row)?).await?;
+    let first = decrypt(&state, &project, &session_id, &chunk_ref(&first_row)).await?;
     let body = futures_util::stream::unfold(
         StreamCursor {
             state,
+            project_id,
+            token: token.to_owned(),
             project,
             reader,
             session_id,
             pending: Some(first),
-            after: Some((first_row.seq, first_row.object_key)),
+            after: Some((first_row.seq, first_row.chunk)),
             rows,
             failed: false,
+            checked: false,
         },
         StreamCursor::next,
     );
@@ -111,9 +139,11 @@ pub async fn stream(
 /// `GET /api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}`.
 pub async fn asset(
     State(state): State<AppState>,
+    headers: HeaderMap,
     principal: Option<Extension<Principal>>,
     Path((project, session_id, hash)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
+    let token = bearer(&headers).ok_or_else(Problem::unauthorized)?;
     let Some(project) = crate::access::project(
         &state,
         principal.as_ref(),
@@ -131,6 +161,8 @@ pub async fn asset(
         .0
         .clone();
     let reader = state.read_capability(&project, &principal).await?;
+    refuse_hidden_session(&reader)?;
+    let project_id = project.id;
     let project = project.ch_project_id;
     let key = keys::asset_key(&project, &hash).map_err(|_| Problem::not_found())?;
     #[derive(Deserialize, Row)]
@@ -139,10 +171,11 @@ pub async fn asset(
     }
     let matched = reader
         .client()
-        .query(
-            "SELECT 1 AS found FROM turmeric.replay_index WHERE project_id = ? \
+        .query(&format!(
+            "SELECT 1 AS found FROM {} WHERE project_id = ? \
          AND session_id = ? AND has(asset_refs, ?) LIMIT 1",
-        )
+            reader.sources().replay
+        ))
         .bind(&project)
         .bind(&session_id)
         .bind(&key)
@@ -169,6 +202,9 @@ pub async fn asset(
                 Problem::internal()
             }
         })?;
+    // The authority can change while the object bytes are read: this delivery
+    // boundary re-checks it and discards them when it did.
+    current_reader(&state, project_id, &project, token, &reader).await?;
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -229,13 +265,19 @@ pub async fn shred(
 
 struct StreamCursor {
     state: AppState,
-    reader: turmeric_chaccess::ReadCapability,
+    project_id: uuid::Uuid,
+    token: String,
+    reader: ReadCapability,
     project: String,
     session_id: String,
     pending: Option<Vec<Value>>,
     after: Option<(u64, String)>,
     rows: std::vec::IntoIter<IndexRow>,
     failed: bool,
+    /// Set after a boundary has just re-resolved the authority (the request
+    /// start and each page load). The first row after it reuses that
+    /// resolution; every later row re-resolves again.
+    checked: bool,
 }
 
 impl StreamCursor {
@@ -259,6 +301,7 @@ impl StreamCursor {
             pending
         } else {
             if self.rows.len() == 0 {
+                self.reauthorize().await?;
                 self.rows = load_index(
                     &self.reader,
                     &self.project,
@@ -271,14 +314,19 @@ impl StreamCursor {
             let Some(row) = self.rows.next() else {
                 return Ok(None);
             };
+            if !self.checked {
+                self.reauthorize().await?;
+            }
+            self.checked = false;
+            self.validate_row(&row).await?;
             let events = decrypt(
                 &self.state,
                 &self.project,
                 &self.session_id,
-                &chunk_ref(&row)?,
+                &chunk_ref(&row),
             )
             .await?;
-            self.after = Some((row.seq, row.object_key));
+            self.after = Some((row.seq, row.chunk));
             events
         };
         let mut body = Vec::new();
@@ -288,6 +336,202 @@ impl StreamCursor {
         }
         Ok(Some(Bytes::from(body)))
     }
+
+    /// Rechecks that the row is still inside the secured view. A policy
+    /// change that makes the session mixed after the index page was fetched
+    /// removes this row before it can be decrypted.
+    async fn validate_row(&self, row: &IndexRow) -> Result<(), Problem> {
+        if !self.reader.is_restricted() {
+            return Ok(());
+        }
+        #[derive(Deserialize, Row)]
+        struct Found {
+            found: u8,
+        }
+        let found = self
+            .reader
+            .client()
+            .query(&format!(
+                "SELECT 1 AS found FROM {} WHERE project_id = ? \
+                 AND session_id = ? AND seq = ? AND chunk = ? LIMIT 1",
+                self.reader.sources().replay
+            ))
+            .bind(&self.project)
+            .bind(&self.session_id)
+            .bind(row.seq)
+            .bind(&row.chunk)
+            .fetch_optional::<Found>()
+            .await
+            .map_err(|error| {
+                tracing::error!(error = %error, "api: replay row revalidation failed");
+                Problem::internal()
+            })?;
+        if found.is_some_and(|row| row.found == 1) {
+            Ok(())
+        } else {
+            Err(missing())
+        }
+    }
+
+    /// Re-authenticates the request's own bearer token and replaces the reader
+    /// when the current authority still admits this stream. A deleted actor,
+    /// a revoked credential, a changed restriction or a newly hidden session
+    /// id stops the stream after the chunks already delivered and before the
+    /// next one is decrypted.
+    async fn reauthorize(&mut self) -> Result<(), Problem> {
+        self.reader = current_reader(
+            &self.state,
+            self.project_id,
+            &self.project,
+            &self.token,
+            &self.reader,
+        )
+        .await?;
+        self.checked = true;
+        Ok(())
+    }
+}
+
+/// Re-authenticates the token and preserves a closed 404 for a deleted actor.
+async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Problem> {
+    state.control.authenticate(token).await.map_err(|error| {
+        if matches!(error, turmeric_control::Error::Unauthorized) {
+            missing()
+        } else {
+            tracing::error!(error = %error, "api: replay reauthentication failed");
+            Problem::internal()
+        }
+    })
+}
+
+async fn resolve_project(
+    state: &AppState,
+    project: &str,
+    principal: &Principal,
+    project_id: uuid::Uuid,
+) -> Result<Project, Problem> {
+    match state
+        .control
+        .resolve_ch_project(project, principal, Role::Viewer, Scope::ReplayRead)
+        .await
+    {
+        Ok(resolved) if resolved.id == project_id => Ok(resolved),
+        Ok(_) => Err(missing()),
+        Err(turmeric_control::Error::Unauthorized | turmeric_control::Error::NotFound(_)) => {
+            Err(missing())
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "api: replay project resolution failed");
+            Err(Problem::internal())
+        }
+    }
+}
+
+async fn resolve_access(
+    state: &AppState,
+    principal: &Principal,
+    project_id: uuid::Uuid,
+) -> Result<EffectiveAccess, Problem> {
+    state
+        .control
+        .resolve_effective_access(principal, project_id)
+        .await
+        .map_err(|error| match error {
+            turmeric_control::Error::Unauthorized | turmeric_control::Error::NotFound(_) => {
+                missing()
+            }
+            turmeric_control::Error::AccessUnavailable(_) => {
+                Problem::restricted_reader_unavailable()
+            }
+            error => {
+                tracing::error!(error = %error, "api: replay access resolution failed");
+                Problem::internal()
+            }
+        })
+}
+
+/// The effective access current at a replay boundary, or `None` for a
+/// platform token.
+///
+/// A platform token carries no access-policy binding (decision 22), so the
+/// shared [`AppState::read_capability`] gives it the explicit no-policy
+/// project reader and there is no effective-access row to resolve. The
+/// authority that can change is the project-reader credential, re-read through
+/// [`AppState::read_capability`] at the same boundary. Item 611 owns the spec
+/// §15 denial in that shared method; this route adds no platform rule of its
+/// own.
+async fn current_access(
+    state: &AppState,
+    principal: &Principal,
+    project_id: uuid::Uuid,
+) -> Result<Option<EffectiveAccess>, Problem> {
+    if principal.actor.access_subject().is_none() {
+        return Ok(None);
+    }
+    resolve_access(state, principal, project_id).await.map(Some)
+}
+
+/// The reader that is current at a replay boundary.
+///
+/// Both delivery fences call this: each stream page before it is decrypted,
+/// and the asset route after the object bytes were read. It re-authenticates
+/// the request's own bearer token, re-resolves the project and the effective
+/// access, rechecks the mounted credential and the restriction the reader was
+/// issued under, and returns a freshly acquired capability that still admits
+/// this session. Any difference is the same closed `404`, so a boundary can
+/// never widen what the request started with and no authorization result
+/// outlives the boundary that read it.
+async fn current_reader(
+    state: &AppState,
+    project_id: uuid::Uuid,
+    project: &str,
+    token: &str,
+    reader: &ReadCapability,
+) -> Result<ReadCapability, Problem> {
+    let principal = authenticate(state, token).await?;
+    let resolved = resolve_project(state, project, &principal, project_id).await?;
+    let access = current_access(state, &principal, project_id).await?;
+    match &access {
+        Some(access) => reader.check(access).map_err(|error| {
+            tracing::warn!(error = %error, "api: replay capability is stale");
+            missing()
+        })?,
+        None => reader.check_current().map_err(|error| {
+            tracing::warn!(error = %error, "api: replay project credential was revoked");
+            missing()
+        })?,
+    }
+    let fresh = state.read_capability(&resolved, &principal).await?;
+    if fresh.is_restricted() != reader.is_restricted() {
+        return Err(missing());
+    }
+    refuse_hidden_session(&fresh)?;
+    if let Some(access) = &access {
+        fresh.check(access).map_err(|error| {
+            tracing::warn!(error = %error, "api: replay capability was replaced");
+            missing()
+        })?;
+    }
+    Ok(fresh)
+}
+
+/// A replay response structurally needs the session id for routing and for
+/// the index/asset queries. When the policy hides that column, the secured
+/// view projects a typed NULL; the route cannot honour the row view and fails
+/// closed rather than returning mixed or guessed session metadata.
+fn refuse_hidden_session(reader: &ReadCapability) -> Result<(), Problem> {
+    if reader.hides(ColumnSelector::EventsSessionId) {
+        Err(Problem::restricted_operation())
+    } else {
+        Ok(())
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
 }
 
 async fn load_index(
@@ -296,17 +540,23 @@ async fn load_index(
     session_id: &str,
     after: Option<&(u64, String)>,
 ) -> Result<Vec<IndexRow>, Problem> {
-    let mut sql = String::from(
-        "SELECT seq, object_key, asset_refs FROM turmeric.replay_index \
+    let projection = if reader.is_restricted() {
+        "seq, chunk, asset_refs"
+    } else {
+        "seq, arrayElement(splitByChar('/', object_key), -1) AS chunk, asset_refs"
+    };
+    let mut sql = format!(
+        "SELECT {projection} FROM {} \
         WHERE project_id = ? AND session_id = ?",
+        reader.sources().replay
     );
     if after.is_some() {
-        sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))");
+        sql.push_str(" AND (seq > ? OR (seq = ? AND chunk > ?))");
     }
-    sql.push_str(" ORDER BY seq, object_key LIMIT ?");
+    sql.push_str(" ORDER BY seq, chunk LIMIT ?");
     let mut query = reader.client().query(&sql).bind(project).bind(session_id);
-    if let Some((seq, key)) = after {
-        query = query.bind(seq).bind(seq).bind(key);
+    if let Some((seq, chunk)) = after {
+        query = query.bind(seq).bind(seq).bind(chunk);
     }
     query
         .bind(PAGE_SIZE as u64)
@@ -318,18 +568,12 @@ async fn load_index(
         })
 }
 
-fn chunk_ref(row: &IndexRow) -> Result<ChunkRef, Problem> {
-    let chunk = row
-        .object_key
-        .rsplit_once('/')
-        .map(|(_, name)| name)
-        .filter(|name| !name.is_empty() && *name != replay::KEY_SEGMENT)
-        .ok_or_else(Problem::internal)?;
-    Ok(ChunkRef {
+fn chunk_ref(row: &IndexRow) -> ChunkRef {
+    ChunkRef {
         seq: row.seq,
-        chunk: chunk.to_owned(),
+        chunk: row.chunk.clone(),
         asset_refs: row.asset_refs.clone(),
-    })
+    }
 }
 
 #[derive(Debug, Deserialize, Row)]
@@ -354,14 +598,15 @@ async fn load_gaps(
 ) -> Result<Gaps, Problem> {
     let rows = reader
         .client()
-        .query(concat!(
-            "SELECT toUInt64(if(rn = 1, 0, prev + 1)) AS first, ",
-            "toUInt64(seq - 1) AS last FROM (",
-            "SELECT seq, lagInFrame(seq, 1, 0) OVER (ORDER BY seq) AS prev, ",
-            "row_number() OVER (ORDER BY seq) AS rn ",
-            "FROM turmeric.replay_index WHERE project_id = ? AND session_id = ?",
-            ") WHERE (rn = 1 AND seq > 0) OR (rn > 1 AND seq - prev > 1) ",
-            "ORDER BY first LIMIT ?",
+        .query(&format!(
+            "SELECT toUInt64(if(rn = 1, 0, prev + 1)) AS first, \
+             toUInt64(seq - 1) AS last FROM ( \
+             SELECT seq, lagInFrame(seq, 1, 0) OVER (ORDER BY seq) AS prev, \
+             row_number() OVER (ORDER BY seq) AS rn \
+             FROM {} WHERE project_id = ? AND session_id = ? \
+             ) WHERE (rn = 1 AND seq > 0) OR (rn > 1 AND seq - prev > 1) \
+             ORDER BY first LIMIT ?",
+            reader.sources().replay
         ))
         .bind(project)
         .bind(session_id)
