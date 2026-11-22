@@ -6,6 +6,11 @@ default_branch = "main"
 # Two writers: each holds ~4 CPU (a 3-CPU ci_exec sandbox + a 1-CPU agent
 # pod); the cluster's amd64 nodes fit two, not three.
 max_writers = 2
+# Paused (2026-11-22, so/cicada decision 112): the factory works on
+# seven30/buyerfact alone until its milestone closes, and the owner is fixing
+# this repository's test time by hand. Items keep their claims and branches.
+# Remove this line to resume.
+paused = true
 
 # ci_exec runs commands in the image this repository's own pipeline built
 # for the commit under test: deploy/ci published as
