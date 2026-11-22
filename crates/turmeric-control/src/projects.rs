@@ -397,12 +397,8 @@ impl Control {
             },
         )
         .await?;
-        insert_test_account_filters(
-            &mut transaction,
-            project_id,
-            &settings.test_account_filters,
-        )
-        .await?;
+        insert_test_account_filters(&mut transaction, project_id, &settings.test_account_filters)
+            .await?;
         insert_signing_key(&mut transaction, project_id, &kid, &key_bytes, true).await?;
         emit(
             &mut transaction,
@@ -1168,9 +1164,9 @@ async fn settings_on<'e>(
     project_id: Uuid,
 ) -> Result<ProjectSettings> {
     let row = sqlx::query(SETTINGS_WITH_RULES)
-    .bind(project_id)
-    .fetch_optional(executor)
-    .await?;
+        .bind(project_id)
+        .fetch_optional(executor)
+        .await?;
     let Some(row) = row else {
         return Err(Error::NotFound("project settings"));
     };
