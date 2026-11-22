@@ -396,7 +396,12 @@ async fn events_counts_and_isolation_follow_the_token() {
         .await
         .expect("revocable token");
     control
-        .revoke_api_token(org_a.id, revocable.id, &Actor::Platform)
+        .revoke_api_token(
+            org_a.id,
+            revocable.id,
+            &turmeric_control::Precondition::unconditional(),
+            &Actor::Platform,
+        )
         .await
         .expect("revokes");
     assert_eq!(

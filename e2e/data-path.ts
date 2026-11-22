@@ -157,7 +157,9 @@ try {
   }
   const name = `virtual-${suffix}`;
   const definition = { matchers: [{ event: "acceptance", filters: [] }] };
-  await http("PUT", `/api/v1/projects/${a.id}/definitions/virtual-events/${name}`, platform, 200, { definition, rows: {} });
+  // A fresh name creates the definition (201). A precondition would fail on an
+  // absent resource, so this PUT sends none.
+  await http("PUT", `/api/v1/projects/${a.id}/definitions/virtual-events/${name}`, platform, 201, { definition, rows: {} });
   // Mutation occurs after the worker is live: exercise its scheduled poll, not startup backfill.
   await until(async () => (await query(a, `SELECT name FROM turmeric.virtual_events FINAL WHERE name = '${name}' AND deleted = 0`)).length === 1,
     65000, "virtual-event poll (60s plus query/scheduling allowance)");

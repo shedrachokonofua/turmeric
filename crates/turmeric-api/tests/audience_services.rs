@@ -219,6 +219,29 @@ async fn send(addr: SocketAddr, method: &str, path: &str, token: &str, body: &st
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
+    reply(addr, request).await
+}
+
+/// The same request with an unconditional `If-Match`, which the control
+/// PATCH requires.
+async fn send_if_match(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> Reply {
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\nIf-Match: *\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    reply(addr, request).await
+}
+
+/// Writes one request and parses its response.
+async fn reply(addr: SocketAddr, request: String) -> Reply {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     stream.write_all(request.as_bytes()).await.expect("write");
     let mut raw = Vec::new();
@@ -358,7 +381,7 @@ async fn settings(server: &Server, tenant: &Tenant) -> Value {
 async fn patch_filters(server: &Server, tenant: &Tenant, filters: Value) -> Reply {
     let mut document = settings(server, tenant).await;
     document["test_account_filters"] = filters;
-    send(
+    send_if_match(
         server.addr,
         "PATCH",
         &format!("/api/v1/projects/{}", tenant.id),
@@ -627,13 +650,13 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         "values": [{"type": "string", "value": "^/qa(/|$)"}]
     }]);
     let stored = patch_filters(&server, &a, accepted.clone()).await;
-    assert_eq!(stored.status, 204, "{}", stored.text());
+    assert_eq!(stored.status, 200, "{}", stored.text());
     assert_eq!(
         settings(&server, &a).await["test_account_filters"],
         accepted
     );
     let cleared = patch_filters(&server, &a, json!([])).await;
-    assert_eq!(cleared.status, 204, "{}", cleared.text());
+    assert_eq!(cleared.status, 200, "{}", cleared.text());
 
     // A misspelled settings key is a 400, not a silent default that would
     // replace a stored quota with unlimited.
@@ -658,7 +681,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     // A valid rule on A is stored and audited with its count.
     let rule = json!([person_email("ada@example.test")]);
     let stored = patch_filters(&server, &a, rule.clone()).await;
-    assert_eq!(stored.status, 204, "{}", stored.text());
+    assert_eq!(stored.status, 200, "{}", stored.text());
     assert_eq!(settings(&server, &a).await["test_account_filters"], rule);
 
     let audit = send(
@@ -692,7 +715,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     // does not reach B's ada rows. A keeps its count after B changes.
     let eve_rule = json!([person_email("eve@example.test")]);
     let b_stored = patch_filters(&server, &b, eve_rule).await;
-    assert_eq!(b_stored.status, 204, "{}", b_stored.text());
+    assert_eq!(b_stored.status, 200, "{}", b_stored.text());
     assert_eq!(count(&server, &b, &trends(None, true)).await, 5.0);
     assert_eq!(count(&server, &b, &trends(None, false)).await, 6.0);
     assert_eq!(count(&server, &a, &trends(None, true)).await, 6.0);
@@ -775,13 +798,13 @@ async fn test_account_rules_resolve_derived_definitions() {
 
     // The rule drops the two core rows only when the insight applies it.
     let applied = patch_filters(&server, &c, team_rule("derived:team_lower")).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
     assert_eq!(count(&server, &c, &trends(None, false)).await, 4.0);
     assert_eq!(count(&server, &c, &trends(None, true)).await, 2.0);
 
     // A rule naming no definition is refused at submit with a problem.
     let missing = patch_filters(&server, &c, team_rule("derived:team_missing")).await;
-    assert_eq!(missing.status, 204, "{}", missing.text());
+    assert_eq!(missing.status, 200, "{}", missing.text());
     let refused = send(
         server.addr,
         "POST",
@@ -970,7 +993,7 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
         .expect("rules")
         .push(person_email("ada@example.test"));
     let applied = patch_filters(&server, &project, rules).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
 
     let filtered = trends(Some("exclude"), true);
     // Twenty-one rows. Both core rows, the crawler and both of ada's rows
@@ -1315,7 +1338,7 @@ async fn paths_audience_filters_session_reads() {
         .expect("rules")
         .push(person_email("qa@example.test"));
     let applied = patch_filters(&server, &a, rules).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
 
     // Off, the rules never run. On, the derived rule drops `human-07` and
     // the person rule drops qa's session.
@@ -1329,7 +1352,7 @@ async fn paths_audience_filters_session_reads() {
     );
     // A person-only list drops qa alone.
     let applied = patch_filters(&server, &a, json!([person_email("qa@example.test")])).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
     assert_eq!(
         path_sessions(&server, &a, &paths_insight(None, true)).await,
         19.0
@@ -1340,7 +1363,7 @@ async fn paths_audience_filters_session_reads() {
         .expect("rules")
         .push(person_email("qa@example.test"));
     let applied = patch_filters(&server, &a, rules).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
 
     // Project isolation: B has no rules, so B's flag excludes nobody even
     // though B carries A's rule email. B's own rule drops only its `b-qa`
@@ -1350,7 +1373,7 @@ async fn paths_audience_filters_session_reads() {
         2.0
     );
     let applied = patch_filters(&server, &b, json!([person_email("bqa@example.test")])).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
     assert_eq!(
         path_sessions(&server, &b, &paths_insight(None, true)).await,
         1.0
@@ -1453,18 +1476,18 @@ async fn test_account_person_and_event_host_rules_do_not_alias() {
 
     // The event rule reads the event's `$host` and drops both rows.
     let applied = patch_filters(&server, &project, host("event", "event.test")).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
     assert_eq!(count(&server, &project, &trends(None, false)).await, 2.0);
     assert_eq!(count(&server, &project, &trends(None, true)).await, 0.0);
 
     // The person snapshot carries `person.test`, not the event's value. A
     // person rule that read the stored event column would drop both rows.
     let applied = patch_filters(&server, &project, host("person", "event.test")).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
     assert_eq!(count(&server, &project, &trends(None, true)).await, 2.0);
 
     let applied = patch_filters(&server, &project, host("person", "person.test")).await;
-    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(applied.status, 200, "{}", applied.text());
     assert_eq!(count(&server, &project, &trends(None, true)).await, 1.0);
 
     server.finish().await;

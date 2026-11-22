@@ -200,7 +200,10 @@ async fn project_keys_origins_and_ttl() {
     c.migrate().await.unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
     let actor = Actor::Platform;
-    let org = c.create_org(&suffix, "Test", &actor).await.unwrap();
+    let org = c
+        .create_org(&format!("org-{suffix}"), "Test", &actor)
+        .await
+        .unwrap();
     let mut projects = Vec::new();
     for name in ["a", "b"] {
         projects.push(
@@ -315,7 +318,15 @@ async fn project_keys_origins_and_ttl() {
     assert_eq!(isolated.0, StatusCode::FORBIDDEN);
     assert_eq!(isolated.2, None);
     claims.origin = "https://b.test".into();
-    let new = c.rotate_signing_key(b.project.id, &actor).await.unwrap();
+    let new = c
+        .rotate_signing_key(
+            b.project.id,
+            None,
+            &turmeric_control::Precondition::unconditional(),
+            &actor,
+        )
+        .await
+        .unwrap();
     claims.kid = new.kid.clone();
     let rotated = mint(&claims, &new.key_bytes);
     assert_eq!(post(&app, &rotated, "https://b.test").await, bad_signature);
@@ -328,9 +339,14 @@ async fn project_keys_origins_and_ttl() {
         post(&expiring_app, &valid, "https://b.test").await.0,
         StatusCode::OK
     );
-    c.revoke_signing_key(b.project.id, &b.signing_key.kid, &actor)
-        .await
-        .unwrap();
+    c.revoke_signing_key(
+        b.project.id,
+        &b.signing_key.kid,
+        &turmeric_control::Precondition::unconditional(),
+        &actor,
+    )
+    .await
+    .unwrap();
     assert_eq!(post(&app, &valid, "https://b.test").await.0, StatusCode::OK);
     c.patch_project(
         b.project.id,
@@ -338,6 +354,7 @@ async fn project_keys_origins_and_ttl() {
             origins: Some(vec!["https://new.test".into()]),
             ..Default::default()
         },
+        &turmeric_control::Precondition::unconditional(),
         &actor,
     )
     .await
@@ -578,7 +595,12 @@ async fn cold_resolution_does_not_wait_for_project_settings() {
             .await
             .unwrap();
         let rotated = c
-            .rotate_signing_key(created.project.id, &actor)
+            .rotate_signing_key(
+                created.project.id,
+                None,
+                &turmeric_control::Precondition::unconditional(),
+                &actor,
+            )
             .await
             .unwrap();
 

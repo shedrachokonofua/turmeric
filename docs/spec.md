@@ -1028,7 +1028,7 @@ executor (§8.3, §11). Still ahead, each named with the milestone that owns it:
 OIDC login (M6), SCIM (M6), property-level access and data views (M5), and
 scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
-Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
+Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> }, "managed_by": "<owner>" | null }`; rows default to empty and are only allowed for lookup tables. `managed_by` is optional: absent keeps the stored owner, `null` releases it, and a string claims the definition for that owner under the rule in §10. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes the PUT request, `managed_by` included, and its document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
 
 A project keeps at most 32 live endpoint patterns (`MAX_ENDPOINT_PATTERNS` in `turmeric-protocol`), at most 128 distinct names over its lifetime, live plus tombstones (`MAX_ENDPOINT_PATTERN_HISTORY`), and one name is at most 1024 bytes (`MAX_ENDPOINT_PATTERN_BYTES`). A PUT that would add a live name beyond the live count, add a name the project does not already hold beyond the history count, or whose name is longer than the byte cap, is refused with status 400. A name the project already holds is updated or resurrected even when the project is past the history count, which is the state an upgrade finds; reusing a live or deleted name updates that row instead of adding one. A tombstone frees its live slot but keeps its name. Every Paths query applies all live patterns and reads the project's endpoints mirror with `FINAL`; the live and history caps bound that scan, and the live cap bounds the applied set. The query side refuses a project over the live cap too, for patterns stored before these rules.
 
@@ -1451,7 +1451,9 @@ scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
 query_selects (100,000) per project reader. The quota is keyed by user name, so
 each project's reader has its own counters: one project's exhausted budget does
-not fail another project's reads. Readers of one project share that project's
+not fail another project's reads. A sync that finds the same limits but no key
+rewrites the quota with the key, so a quota created before the key existed does
+not stay one shared bucket. Readers of one project share that project's
 budget, which is the per-tenant hard cap in the platform rules above. Project
 reads run as this user, so the live UI's polling (events every 2 seconds, counts
 every 10) costs about 2,160 selects per open dashboard per hour; 100,000 admits
@@ -1707,20 +1709,22 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | Path | Methods |
 |---|---|
 | `/orgs` | GET visible orgs; POST platform-only create (`slug`, `name`) |
-| `/orgs/{org}` | GET; PATCH `slug`, `name` (owner) |
+| `/orgs/{org}` | GET; PUT `slug`, `name`, `managed_by`; PATCH `slug`, `name`, `managed_by` (owner) |
 | `/orgs/{org}/members` | GET; POST `user_id`, `email`, `role` |
-| `/orgs/{org}/members/{user_id}` | PATCH `role`; DELETE remove |
+| `/orgs/{org}/members/{member}` | GET; PUT `user_id`, `email`, `role`, `managed_by`; PATCH `role`; DELETE remove |
 | `/orgs/{org}/service-accounts` | GET; POST `name` |
-| `/orgs/{org}/service-accounts/{id}` | PATCH `disabled` boolean |
+| `/orgs/{org}/service-accounts/{account}` | GET; PUT `name`, `disabled`, `managed_by`; PATCH `disabled` |
 | `/orgs/{org}/api-tokens` | GET metadata; POST token issuance |
-| `/orgs/{org}/api-tokens/{id}` | DELETE revoke immediately |
+| `/orgs/{org}/api-tokens/{id}` | GET metadata; PUT issuance under that id; DELETE revoke immediately |
 | `/orgs/{org}/projects` | GET scoped projects; POST project |
+| `/orgs/{org}/projects/{project}` | GET; PUT project document |
 | `/projects/{project}` | GET details; PATCH project |
 | `/projects/{project}/signing-keys` | GET metadata only |
-| `/projects/{project}/signing-keys:rotate` | POST new active key metadata |
+| `/projects/{project}/signing-keys/{kid}` | GET metadata; PUT creates the key active (201) or reconciles it (200); PATCH `managed_by` |
+| `/projects/{project}/signing-keys:rotate` | POST new active key metadata; optional `managed_by` |
 | `/projects/{project}/signing-keys/{kid}/revoke` | POST remove inactive key |
 | `/projects/{project}/edge-credentials` | GET metadata; POST `name` |
-| `/projects/{project}/edge-credentials/{id}` | DELETE revoke immediately |
+| `/projects/{project}/edge-credentials/{id}` | GET metadata; PUT `name`, `managed_by`; DELETE revoke immediately |
 | `/projects/{project}/usage` | GET daily usage (`metering:read`) |
 | `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
 | `/projects/{project}/queries` | POST insight (`query:read`): 202 with the job, or the 400 insight problem |
@@ -1728,16 +1732,20 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | `/projects/{project}/erasures` | POST erasure request (`erasure:write`, admin): 202 new or 200 the live request |
 | `/projects/{project}/erasures/{id}` | GET request state, phase, counts and timestamps (`erasure:write`, admin) |
 
-Lists are JSON arrays; creates return 201, updates and revocations return 204
-(org PATCH returns the updated org). Project GET/create return `project`,
-`origins`, `settings`, `signing_key` metadata. Project creation accepts `slug`,
-`name`, globally unique `ch_project_id`, optional `origins` and `settings`.
-PATCH accepts `slug`, `name`, `origins`, `settings` and/or `remote_config`;
+Lists are JSON arrays. Creates return 201 with `Location`; updates return 200
+with the representation; revocations and deletes return 204. Project GET, PUT,
+PATCH and create return `project`, `origins`, `settings`, `signing_key`
+metadata. Project creation accepts `slug`, `name`, globally unique
+`ch_project_id`, optional `origins` and `settings`.
+PATCH accepts `slug`, `name`, `origins`, `settings`, `remote_config` and/or
+`managed_by`;
 origins and settings replace their documents, omitted fields remain unchanged.
 Settings documents default omitted keys, except `test_account_filters`: a
 document that omits that key keeps the stored rules, and one that names the
 key replaces them, including an explicit `[]`. `null` is not a list and is a
-400. A top-level `remote_config`
+400. A `PUT` replaces the whole document, so an omitted `settings` takes its
+defaults, an empty list, and a PUT without the key clears the rules. A
+top-level `remote_config`
 with no settings document is applied inside the project lock onto the stored
 settings, so it cannot rewrite rules from a snapshot read before the lock.
 Remote-config version is server-owned.
@@ -1872,9 +1880,127 @@ Control resource library prerequisites:
   pin cannot exceed the issuer's, and tenant actors cannot mint platform tokens.
   Actor-only `create_api_token` is the trusted bootstrap primitive. Composite
   foreign keys keep token subjects and project pins inside the token's org.
-  Token lists include actor, org, project, scopes, role ceiling and
-  timestamps, never hashes or plaintext. Authentication updates usage
-  timestamps best-effort outside mutation transactions.
+  Token lists include actor, org, project, scopes, role ceiling, expiry and
+  revocation timestamps, never hashes or plaintext. The last-used time is not
+  exposed: authentication records it best-effort outside mutation transactions,
+  and it changes with no version bump, so no representation may carry it.
+
+### IaC rules for control resources
+
+These rules apply to every control resource above (§11, "API rules for IaC").
+There is one convention and no parallel routes.
+
+- **Identifiers.** A path segment names a resource by stable UUID or natural
+  key: org by UUID or slug; project by UUID (under `/orgs/{org}/projects/` also
+  by slug); member by UUID or `user_id`, where `user_id` is the IdP subject and
+  may itself be UUID-shaped; service account by UUID or name;
+  signing key by `kid`; token and credential by UUID; definition by name, and
+  its UUID resolves for GET, PUT and DELETE, while creating needs the name form.
+  A natural key may not be a UUID, so ids and natural keys are separate
+  namespaces and a reference is never ambiguous; a member's `user_id` is exempt,
+  being an external subject, and a member row is always created with a minted
+  id. Responses carry the stable `id`. `GET` by that ID returns the
+  representation the create returned, so an import by ID round-trips.
+  Migration 010 refuses to apply while any stored natural key (org or project
+  slug, service-account or definition name, member `user_id`) resolves to another
+  row's id in its scope; such a row is repaired before the upgrade, and new
+  writes refuse such keys.
+- **Idempotent PUT.** `PUT` creates the resource its path names, or replaces
+  its document. A UUID segment creates under that UUID; a natural-key segment
+  creates under that key, and a body key, when given, must equal it. Creation
+  returns 201 with `Location`; replacement returns 200. A replay that changes
+  nothing returns 200 with the unchanged version and writes no audit row.
+  An API token is created once: its document (actor, scopes, role ceiling,
+  project pin, expiry) is fixed at creation, so a PUT that changes it, or that
+  names a revoked token, is 409 with the revocation advice; revoke and create
+  another.
+- **ETags.** Every single-resource response (GET, POST, PUT, PATCH) carries a
+  strong `ETag` naming the resource identity and its version. A first insert
+  starts at 1 and every value only increases in the same transaction as every
+  change to that resource's representation, including
+  child state it embeds. The representation includes `version` and
+  `managed_by`. Lists carry no ETag. A representation holds only state that
+  changes through a versioned mutation; reads never change a body an ETag names.
+  A write-only field (a token's `plaintext`, a credential's `secret`) is not part
+  of the representation an ETag names: it appears only in the response that
+  creates the resource, and the tag names the stored representation without it.
+  A service account created under a natural key takes one more than the highest
+  version in its org, so a tag read from an earlier row that held that name never
+  names the new row.
+  A project's `version` also advances on every change to its origins, settings or active
+  signing key: migration 009 triggers do that for every writer, in the same transaction.
+- **If-Match.** Updating, deleting or revoking an existing resource requires
+  `If-Match`; a missing header is 428. `*` alone matches any existing version, and
+  `*` inside a list is malformed; a comma-separated list of strong tags matches
+  any listed representation. A tag's payload is the resource identity and its
+  version (`"<id>:<version>"`, or `"<project id>/<kid>:<version>"` for a signing
+  key), so a version-one tag read from a row that a rename freed never authorizes
+  a later resource that reused the natural key. A weak or malformed tag matches
+  nothing. A stale tag, or any precondition on an absent resource, is 412.
+  Authorization runs first, so a forbidden request is 403 or 404 whatever its
+  `If-Match`. Signing-key rotation creates a key and needs no precondition. The
+  428 rule is strict on purpose: a writer always sends the ETag it read, and an
+  unconditional update cannot silently overwrite a change.
+- **Ownership (`managed_by`).** `managed_by` is a nullable owner tag matching
+  `^[a-z0-9_-]{1,64}$`. A PUT or PATCH body sets it; `null` releases it; an
+  absent key keeps it. While an owner is set, every mutation must present it as
+  `X-Turmeric-Managed-By: <owner>`. The marker must equal every owner that is
+  set among the stored owner and the requested owner, so a managed resource
+  rejects an unmarked or mismatched mutation, including a no-op, with 409
+  `urn:turmeric:problem:managed-by`. Claiming needs the new owner's marker;
+  releasing needs the current owner's marker; moving from one owner to another
+  is refused, so release first. Reads need no marker.
+  A create never replaces a row. A POST under a taken natural key is 409 and
+  writes nothing, with or without the marker; PUT is the only replace path. A
+  managed member's DELETE leaves a tombstone, and the subject is free afterwards.
+  Re-adding it creates a new member with a new id at version 1; the tombstone
+  keeps the old id, so access-policy bindings made to the removed member stay
+  inert and never resolve through the newcomer. A revoked signing key keeps its
+  row too: the kid is never reused, and a PUT naming it is 409. Org, project and
+  service-account rows have no delete route, so their keys stay taken.
+  A member whose live tokens are managed may be deleted only by a request that
+  presents those tokens' owners' markers. An already revoked token is inert and
+  does not block removal. The database refuses the delete (and so the foreign-key
+  cascade) otherwise, including from a replica from before this rule.
+  A signing key is a resource of its own: its owner governs rotation, update and
+  revocation, and the project's owner is not consulted. A key and its project may
+  therefore be claimed by different tools.
+  The OpenTofu provider (§16) claims with `managed_by: "opentofu"` and
+  `X-Turmeric-Managed-By: opentofu`, sends that marker on every later write to
+  the resource, and releases with `managed_by: null` and the marker.
+- **Secrets.** An API token's `plaintext` and an edge credential's `secret`
+  appear only in the response that creates it (POST, or the PUT that creates).
+  They are absent from GET, list, PATCH and replay responses, and are never
+  stored in plaintext.
+  A token whose member is tombstoned never authenticates; removal revokes every
+  token of the member, and both the writer and the database refuse a new token for
+  a member that is not live.
+- **Errors.** Problems are RFC 9457 documents. `type` is `about:blank` except
+  for the three IaC failures: `urn:turmeric:problem:precondition-failed` (412),
+  `urn:turmeric:problem:precondition-required` (428) and
+  `urn:turmeric:problem:managed-by` (409).
+  A unique-key violation is 409 and its `detail` is one fixed sentence; it never
+  quotes the database message and never names a constraint, table or stored value.
+- **Migrations.** Control migrations are forward-only, and each migration commits
+  in its own transaction. `011_iac.sql` adds `version` and `managed_by`, the
+  tombstones and the guards; `012_validate_iac.sql` runs the legacy-key
+  preflights and validates the checks without holding a DDL lock. The
+  pre-upgrade hook runs while old replicas serve, so `011_iac.sql` takes every
+  table it alters in one `NOWAIT` lock statement before any schema change: a
+  conflicting transaction fails the attempt instead of queueing readers behind
+  exclusive requests, the migrator rolls the attempt back and retries a bounded
+  number of times with nothing held, and a lock held for the whole window fails
+  the deploy rather than stalling ingest. The DDL after the lock is metadata-only
+  (fast defaults, `NOT VALID` checks and triggers), so readers wait only for that
+  short section. Those preflights refuse any stored org or project slug,
+  service-account or live definition name that parses as a UUID; a deleted
+  definition is a tombstone and does not fail the upgrade. A member subject is
+  refused only when it equals another member's id. `013_member_identity.sql`
+  replaces the token guard with one that locks the member row, so an insert
+  racing a removal re-reads the committed tombstone and is refused; it advances
+  a member's version for an old replica's role or email change; and it limits
+  subject uniqueness to live members, so a re-added subject is a new row. An
+  applied migration is never edited.
 
 ## 11. Query compiler and API
 

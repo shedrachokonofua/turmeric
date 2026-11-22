@@ -1,20 +1,26 @@
 //! Control resources. Authentication is shared with the read API; authorization
-//! stays explicit at each resource boundary. No credential material is listed.
+//! stays explicit at each resource boundary. Every resource follows the IaC
+//! conventions in `crate::iac` (spec §11): strong ETags, `If-Match` on updates,
+//! idempotent PUT by UUID or natural key, GET by ID for import, and the
+//! `managed_by` ownership rule. No credential material is listed.
+use crate::iac::{precondition, resource};
 use crate::{AppState, Problem};
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use turmeric_control::*;
+use turmeric_protocol::present::present;
 use uuid::Uuid;
 
 type ApiResult = Result<Response, Problem>;
@@ -42,9 +48,6 @@ fn db(s: &AppState) -> &Control {
 fn ok(value: Value) -> Response {
     Json(value).into_response()
 }
-fn created(value: Value) -> Response {
-    (StatusCode::CREATED, Json(value)).into_response()
-}
 fn empty() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
@@ -54,17 +57,16 @@ impl From<Error> for Problem {
             Error::NotFound(_) => Self::not_found(),
             Error::Unauthorized => Self::forbidden(),
             Error::Invalid(detail) => Self::bad_request(detail),
-            Error::Conflict(detail) => Self {
-                status: StatusCode::CONFLICT,
-                title: "Conflict",
-                detail,
-            },
+            Error::Conflict(detail) => Self::new(StatusCode::CONFLICT, "Conflict", detail),
             Error::Unavailable | Error::AccessUnavailable(_) => Self::unavailable(),
-            Error::LeaseLost => Self {
-                status: StatusCode::CONFLICT,
-                title: "Conflict",
-                detail: "the query lease is no longer held".into(),
-            },
+            Error::LeaseLost => Self::new(
+                StatusCode::CONFLICT,
+                "Conflict",
+                "the query lease is no longer held",
+            ),
+            Error::PreconditionFailed => Self::precondition_failed(),
+            Error::PreconditionRequired => Self::precondition_required(),
+            Error::ManagedBy(owner) => Self::managed_by(&owner),
             Error::Database(_) => Self::internal(),
         }
     }
@@ -84,40 +86,97 @@ fn identity_access(p: &Principal, org: Uuid, scope: Scope) -> Result<(), Problem
     }
     Ok(())
 }
+/// Creating an org is a platform operation, whatever the scopes say.
+fn platform_only(p: &Principal) -> Result<(), Problem> {
+    if p.actor == Actor::Platform && p.project.is_none() {
+        Ok(())
+    } else {
+        Err(Problem::forbidden())
+    }
+}
+
+/// Resolves an `{org}` segment, which is an org UUID or its slug. A missing org
+/// is `404`; authorization is the caller's next step.
+async fn org_of(s: &AppState, raw: &str) -> Result<Org, Problem> {
+    Ok(db(s).org_by_reference(&Reference::parse(raw)).await?)
+}
+
+/// An `{org}` segment for a tenant route, after the org-level role and scope.
+async fn tenant_org(
+    s: &AppState,
+    p: &Principal,
+    raw: &str,
+    role: Role,
+    scope: Scope,
+) -> Result<Uuid, Problem> {
+    let org = org_of(s, raw).await?;
+    org_access(p, org.id, role, scope)?;
+    Ok(org.id)
+}
+
+/// An `{org}` segment for an identity route (members, service accounts, tokens).
+async fn identity_org(
+    s: &AppState,
+    p: &Principal,
+    raw: &str,
+    scope: Scope,
+) -> Result<Uuid, Problem> {
+    let org = org_of(s, raw).await?;
+    identity_access(p, org.id, scope)?;
+    Ok(org.id)
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(crate::definitions::routes())
         .merge(crate::queries::routes())
         .merge(crate::erasures_http::routes())
         .route("/api/v1/orgs", get(orgs).post(create_org))
-        .route("/api/v1/orgs/{org}", get(read_org).patch(update_org))
+        .route(
+            "/api/v1/orgs/{org}",
+            get(read_org).put(put_org).patch(update_org),
+        )
         .route("/api/v1/orgs/{org}/members", get(members).post(add_member))
         .route(
-            "/api/v1/orgs/{org}/members/{user}",
-            patch(update_member).delete(delete_member),
+            "/api/v1/orgs/{org}/members/{member}",
+            get(read_member)
+                .put(put_member)
+                .patch(update_member)
+                .delete(delete_member),
         )
         .route(
             "/api/v1/orgs/{org}/service-accounts",
             get(accounts).post(create_account),
         )
         .route(
-            "/api/v1/orgs/{org}/service-accounts/{id}",
-            patch(disable_account),
+            "/api/v1/orgs/{org}/service-accounts/{account}",
+            get(read_account).put(put_account).patch(disable_account),
         )
         .route(
             "/api/v1/orgs/{org}/api-tokens",
             get(tokens).post(create_token),
         )
-        .route("/api/v1/orgs/{org}/api-tokens/{id}", delete(revoke_token))
+        .route(
+            "/api/v1/orgs/{org}/api-tokens/{id}",
+            get(read_token).put(put_token).delete(revoke_token),
+        )
         .route(
             "/api/v1/orgs/{org}/projects",
             get(projects).post(create_project),
+        )
+        .route(
+            "/api/v1/orgs/{org}/projects/{project}",
+            get(read_org_project).put(put_project),
         )
         .route(
             "/api/v1/projects/{project}",
             get(read_project).patch(update_project),
         )
         .route("/api/v1/projects/{project}/signing-keys", get(keys))
+        .route(
+            "/api/v1/projects/{project}/signing-keys/{kid}",
+            get(read_key).put(put_key).patch(update_key),
+        )
         .route(
             "/api/v1/projects/{project}/signing-keys:rotate",
             post(rotate),
@@ -132,42 +191,56 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/projects/{project}/edge-credentials/{id}",
-            delete(revoke_credential),
+            get(read_credential)
+                .put(put_credential)
+                .delete(revoke_credential),
         )
         .route("/api/v1/projects/{project}/usage", get(usage))
         .route("/api/v1/orgs/{org}/audit", get(audit))
         .method_not_allowed_fallback(|| async {
-            Problem {
-                status: StatusCode::METHOD_NOT_ALLOWED,
-                title: "Method Not Allowed",
-                detail: "method not allowed".into(),
-            }
+            Problem::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Method Not Allowed",
+                "method not allowed",
+            )
         })
 }
-fn org_json(o: Org) -> Value {
-    json!({"id":o.id,"slug":o.slug,"name":o.name,"created_at":o.created_at})
+
+fn org_json(o: &Org) -> Value {
+    json!({"id":o.id,"slug":o.slug,"name":o.name,"version":o.version,"managed_by":o.managed_by,"created_at":o.created_at})
 }
-fn project_json(p: Project) -> Value {
-    json!({"id":p.id,"org_id":p.org_id,"slug":p.slug,"name":p.name,"ch_project_id":p.ch_project_id,"created_at":p.created_at})
+fn project_json(p: &Project) -> Value {
+    json!({"id":p.id,"org_id":p.org_id,"slug":p.slug,"name":p.name,"ch_project_id":p.ch_project_id,"version":p.version,"managed_by":p.managed_by,"created_at":p.created_at})
 }
-fn member_json(m: Member) -> Value {
-    json!({"id":m.id,"org":m.org,"user_id":m.user_id,"email":m.email,"role":m.role.as_str()})
+/// A project's full read: the project, its origins, settings and active key.
+fn project_document(d: &ProjectDetails) -> Value {
+    json!({"project":project_json(&d.project),"origins":d.origins,"settings":d.settings,"signing_key":key_json(&d.signing_key)})
 }
-fn account_json(a: ServiceAccount) -> Value {
-    json!({"id":a.id,"org":a.org,"name":a.name,"disabled":a.disabled})
+fn member_json(m: &Member) -> Value {
+    json!({"id":m.id,"org":m.org,"user_id":m.user_id,"email":m.email,"role":m.role.as_str(),"version":m.version,"managed_by":m.managed_by})
 }
-fn key_json(k: SigningKey) -> Value {
-    json!({"project_id":k.project_id,"kid":k.kid,"active":k.active,"created_at":k.created_at})
+fn account_json(a: &ServiceAccount) -> Value {
+    json!({"id":a.id,"org":a.org,"name":a.name,"disabled":a.disabled,"version":a.version,"managed_by":a.managed_by})
 }
-fn credential_json(c: EdgeCredential) -> Value {
-    json!({"id":c.id,"project_id":c.project_id,"name":c.name,"created_at":c.created_at,"revoked_at":c.revoked_at})
+/// Token metadata. Never the hash or plaintext, and never the last-used time: that
+/// changes on authentication without a version bump, so it would change the body
+/// under an unchanged ETag.
+fn token_json(t: &ApiTokenSummary) -> Value {
+    json!({"id":t.id,"prefix":t.prefix,"org":t.org,"actor":actor_json(&t.actor),"project":t.project,"scopes":t.scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),"min_role":t.min_role.as_str(),"expires_at":t.expires_at,"revoked_at":t.revoked_at,"version":t.version,"managed_by":t.managed_by})
 }
+fn key_json(k: &SigningKey) -> Value {
+    json!({"project_id":k.project_id,"kid":k.kid,"active":k.active,"created_at":k.created_at,"version":k.version,"managed_by":k.managed_by})
+}
+fn credential_json(c: &EdgeCredential) -> Value {
+    json!({"id":c.id,"project_id":c.project_id,"name":c.name,"created_at":c.created_at,"revoked_at":c.revoked_at,"version":c.version,"managed_by":c.managed_by})
+}
+
 async fn orgs(State(s): State<AppState>, Extension(p): Extension<Principal>) -> ApiResult {
     Ok(ok(json!(
         db(&s)
             .list_orgs(&p)
             .await?
-            .into_iter()
+            .iter()
             .map(org_json)
             .collect::<Vec<_>>()
     )))
@@ -184,66 +257,134 @@ async fn create_org(
     input: Body<Named>,
 ) -> ApiResult {
     org_access(&p, p.org, Role::Owner, Scope::ProjectsWrite)?;
-    if p.actor != Actor::Platform || p.project.is_some() {
-        return Err(Problem::forbidden());
-    }
+    platform_only(&p)?;
     let n = body(input)?;
-    Ok(created(org_json(
-        db(&s).create_org(&n.slug, &n.name, &p.actor).await?,
-    )))
+    let org = db(&s).create_org(&n.slug, &n.name, &p.actor).await?;
+    Ok(resource(
+        true,
+        Some(format!("/api/v1/orgs/{}", org.id)),
+        org.version,
+        org_json(&org),
+    ))
 }
 async fn read_org(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
 ) -> ApiResult {
-    let org = path(param)?;
-    org_access(&p, org, Role::Viewer, Scope::ProjectsRead)?;
-    Ok(ok(org_json(db(&s).read_org(org).await?)))
+    let org = org_of(&s, &path(param)?).await?;
+    org_access(&p, org.id, Role::Viewer, Scope::ProjectsRead)?;
+    Ok(resource(false, None, org.version, org_json(&org)))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OrgUpdate {
     slug: Option<String>,
     name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
 }
+/// Partial update of an org. Needs `If-Match`.
 async fn update_org(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
+    headers: HeaderMap,
     input: Body<OrgUpdate>,
 ) -> ApiResult {
-    let org = path(param)?;
-    org_access(&p, org, Role::Owner, Scope::ProjectsWrite)?;
+    let org = org_of(&s, &path(param)?).await?;
+    org_access(&p, org.id, Role::Owner, Scope::ProjectsWrite)?;
     if p.project.is_some() {
         return Err(Problem::forbidden());
     }
     let n = body(input)?;
-    Ok(ok(org_json(
-        db(&s)
-            .patch_org(
-                org,
-                OrgPatch {
-                    slug: n.slug,
-                    name: n.name,
-                },
-                &p.actor,
-            )
-            .await?,
-    )))
+    let pre = precondition(&headers)?;
+    let org = db(&s)
+        .patch_org(
+            org.id,
+            OrgPatch {
+                slug: n.slug,
+                name: n.name,
+                managed_by: n.managed_by,
+            },
+            &pre,
+            &p.actor,
+        )
+        .await?;
+    Ok(resource(false, None, org.version, org_json(&org)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgPutInput {
+    #[serde(default)]
+    slug: Option<String>,
+    name: String,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
+}
+/// Creates the org a slug or UUID names (platform only), or replaces it. Without
+/// an existing org this is a creation; with one it needs `If-Match`.
+async fn put_org(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<String>,
+    headers: HeaderMap,
+    input: Body<OrgPutInput>,
+) -> ApiResult {
+    let reference = Reference::parse(&path(param)?);
+    // The org this caller is authorized for, checked before the write. The library locks the
+    // org the path names and refuses a write to any other, and it keeps the path reference, so
+    // the natural-key rename rule still sees how the org was reached.
+    let authorized = match db(&s).org_by_reference(&reference).await {
+        Ok(org) => {
+            org_access(&p, org.id, Role::Owner, Scope::ProjectsWrite)?;
+            if p.project.is_some() {
+                return Err(Problem::forbidden());
+            }
+            Some(org.id)
+        }
+        Err(Error::NotFound(_)) => {
+            org_access(&p, p.org, Role::Owner, Scope::ProjectsWrite)?;
+            platform_only(&p)?;
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let n = body(input)?;
+    let pre = precondition(&headers)?;
+    let outcome = db(&s)
+        .put_org(
+            &reference,
+            authorized,
+            OrgPut {
+                slug: n.slug,
+                name: n.name,
+                managed_by: n.managed_by,
+            },
+            &pre,
+            &p.actor,
+        )
+        .await?;
+    let created = outcome.created();
+    let org = outcome.into_inner();
+    Ok(resource(
+        created,
+        created.then(|| format!("/api/v1/orgs/{}", org.id)),
+        org.version,
+        org_json(&org),
+    ))
 }
 async fn members(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
 ) -> ApiResult {
-    let org = path(param)?;
-    identity_access(&p, org, Scope::MembersWrite)?;
+    let org = identity_org(&s, &p, &path(param)?, Scope::MembersWrite).await?;
     Ok(ok(json!(
         db(&s)
             .list_members(org)
             .await?
-            .into_iter()
+            .iter()
             .map(member_json)
             .collect::<Vec<_>>()
     )))
@@ -258,69 +399,164 @@ struct MemberInput {
 async fn add_member(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
     input: Body<MemberInput>,
 ) -> ApiResult {
-    let org = path(param)?;
-    identity_access(&p, org, Scope::MembersWrite)?;
+    let org = identity_org(&s, &p, &path(param)?, Scope::MembersWrite).await?;
     let n = body(input)?;
-    let role = n.role.parse()?;
+    let role: Role = n.role.parse()?;
     if role == Role::Owner {
         require(&p, Role::Owner, Scope::MembersWrite, org)?;
     }
-    Ok(created(member_json(
-        db(&s)
-            .add_member(org, &n.user_id, &n.email, role, &p.actor)
-            .await?,
-    )))
+    let member = db(&s)
+        .add_member(org, &n.user_id, &n.email, role, &p.actor)
+        .await?;
+    Ok(resource(
+        true,
+        Some(format!("/api/v1/orgs/{org}/members/{}", member.id)),
+        member.version,
+        member_json(&member),
+    ))
+}
+async fn read_member(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, String)>,
+) -> ApiResult {
+    let (org, member) = path(param)?;
+    let org = identity_org(&s, &p, &org, Scope::MembersWrite).await?;
+    let member = db(&s)
+        .member_by_reference(org, &Reference::parse(&member))
+        .await?;
+    Ok(resource(false, None, member.version, member_json(&member)))
+}
+/// Whether the member a reference names is an owner; a missing one is not.
+async fn is_owner(s: &AppState, org: Uuid, reference: &Reference) -> Result<bool, Problem> {
+    match db(s).member_by_reference(org, reference).await {
+        Ok(member) => Ok(member.role == Role::Owner),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberPutInput {
+    #[serde(default)]
+    user_id: Option<String>,
+    email: String,
+    role: String,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
+}
+/// Creates the member a `user_id` or UUID names, or replaces it. Owner grants
+/// and owner demotions need an owner.
+async fn put_member(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, String)>,
+    headers: HeaderMap,
+    input: Body<MemberPutInput>,
+) -> ApiResult {
+    let (org, member) = path(param)?;
+    let org = identity_org(&s, &p, &org, Scope::MembersWrite).await?;
+    let n = body(input)?;
+    let role: Role = n.role.parse()?;
+    let reference = Reference::parse(&member);
+    if role == Role::Owner || is_owner(&s, org, &reference).await? {
+        require(&p, Role::Owner, Scope::MembersWrite, org)?;
+    }
+    let pre = precondition(&headers)?;
+    // A target promoted to owner after the check above is refused under the write lock.
+    let owner_only = !(p.role == Role::Owner || p.actor == Actor::Platform);
+    let outcome = db(&s)
+        .put_member(
+            org,
+            &reference,
+            MemberPut {
+                user_id: n.user_id,
+                email: n.email,
+                role,
+                managed_by: n.managed_by,
+            },
+            &pre,
+            owner_only,
+            &p.actor,
+        )
+        .await?;
+    let created = outcome.created();
+    let member = outcome.into_inner();
+    Ok(resource(
+        created,
+        created.then(|| format!("/api/v1/orgs/{org}/members/{}", member.id)),
+        member.version,
+        member_json(&member),
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoleInput {
     role: String,
 }
+/// Changes one member's role. Needs `If-Match`.
 async fn update_member(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<(Uuid, String)>,
+    param: Params<(String, String)>,
+    headers: HeaderMap,
     input: Body<RoleInput>,
 ) -> ApiResult {
-    let (org, user) = path(param)?;
-    identity_access(&p, org, Scope::MembersWrite)?;
-    let role = body(input)?.role.parse()?;
-    let m = db(&s).member_by_user_id(org, &user).await?;
-    if m.role == Role::Owner || role == Role::Owner {
+    let (org, member) = path(param)?;
+    let org = identity_org(&s, &p, &org, Scope::MembersWrite).await?;
+    let role: Role = body(input)?.role.parse()?;
+    let current = db(&s)
+        .member_by_reference(org, &Reference::parse(&member))
+        .await?;
+    if current.role == Role::Owner || role == Role::Owner {
         require(&p, Role::Owner, Scope::MembersWrite, org)?;
     }
-    db(&s).change_member_role(org, m.id, role, &p.actor).await?;
-    Ok(empty())
+    let pre = precondition(&headers)?;
+    let owner_only = !(p.role == Role::Owner || p.actor == Actor::Platform);
+    db(&s)
+        .change_member_role(org, current.id, role, &pre, owner_only, &p.actor)
+        .await?;
+    let member = db(&s)
+        .member_by_reference(org, &Reference::by_id(current.id))
+        .await?;
+    Ok(resource(false, None, member.version, member_json(&member)))
 }
+/// Removes one member. Needs `If-Match`.
 async fn delete_member(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<(Uuid, String)>,
+    param: Params<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    let (org, user) = path(param)?;
-    identity_access(&p, org, Scope::MembersWrite)?;
-    let m = db(&s).member_by_user_id(org, &user).await?;
-    if m.role == Role::Owner {
+    let (org, member) = path(param)?;
+    let org = identity_org(&s, &p, &org, Scope::MembersWrite).await?;
+    let current = db(&s)
+        .member_by_reference(org, &Reference::parse(&member))
+        .await?;
+    if current.role == Role::Owner {
         require(&p, Role::Owner, Scope::MembersWrite, org)?;
     }
-    db(&s).remove_member(org, m.id, &p.actor).await?;
+    let pre = precondition(&headers)?;
+    let owner_only = !(p.role == Role::Owner || p.actor == Actor::Platform);
+    db(&s)
+        .remove_member(org, current.id, &pre, owner_only, &p.actor)
+        .await?;
     Ok(empty())
 }
 async fn accounts(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
 ) -> ApiResult {
-    let org = path(param)?;
-    identity_access(&p, org, Scope::MembersWrite)?;
+    let org = identity_org(&s, &p, &path(param)?, Scope::MembersWrite).await?;
     Ok(ok(json!(
         db(&s)
             .list_service_accounts(org)
             .await?
-            .into_iter()
+            .iter()
             .map(account_json)
             .collect::<Vec<_>>()
     )))
@@ -333,34 +569,112 @@ struct NameInput {
 async fn create_account(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
     input: Body<NameInput>,
 ) -> ApiResult {
-    let org = path(param)?;
-    identity_access(&p, org, Scope::MembersWrite)?;
-    Ok(created(account_json(
-        db(&s)
-            .create_service_account(org, &body(input)?.name, &p.actor)
-            .await?,
-    )))
+    let org = identity_org(&s, &p, &path(param)?, Scope::MembersWrite).await?;
+    let account = db(&s)
+        .create_service_account(org, &body(input)?.name, &p.actor)
+        .await?;
+    Ok(resource(
+        true,
+        Some(format!(
+            "/api/v1/orgs/{org}/service-accounts/{}",
+            account.id
+        )),
+        account.version,
+        account_json(&account),
+    ))
+}
+async fn read_account(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, String)>,
+) -> ApiResult {
+    let (org, account) = path(param)?;
+    let org = identity_org(&s, &p, &org, Scope::MembersWrite).await?;
+    let account = db(&s)
+        .service_account_by_reference(org, &Reference::parse(&account))
+        .await?;
+    Ok(resource(
+        false,
+        None,
+        account.version,
+        account_json(&account),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountPutInput {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
+}
+async fn put_account(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, String)>,
+    headers: HeaderMap,
+    input: Body<AccountPutInput>,
+) -> ApiResult {
+    let (org, account) = path(param)?;
+    let org = identity_org(&s, &p, &org, Scope::MembersWrite).await?;
+    let n = body(input)?;
+    let reference = Reference::parse(&account);
+    let pre = precondition(&headers)?;
+    let outcome = db(&s)
+        .put_service_account(
+            org,
+            &reference,
+            ServiceAccountPut {
+                name: n.name,
+                disabled: n.disabled,
+                managed_by: n.managed_by,
+            },
+            &pre,
+            &p.actor,
+        )
+        .await?;
+    let created = outcome.created();
+    let account = outcome.into_inner();
+    Ok(resource(
+        created,
+        created.then(|| format!("/api/v1/orgs/{org}/service-accounts/{}", account.id)),
+        account.version,
+        account_json(&account),
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DisabledInput {
     disabled: bool,
 }
+/// Disables or enables one service account. Needs `If-Match`.
 async fn disable_account(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<(Uuid, Uuid)>,
+    param: Params<(String, String)>,
+    headers: HeaderMap,
     input: Body<DisabledInput>,
 ) -> ApiResult {
-    let (org, id) = path(param)?;
-    identity_access(&p, org, Scope::MembersWrite)?;
-    db(&s)
-        .set_service_account_disabled(org, id, body(input)?.disabled, &p.actor)
+    let (org, account) = path(param)?;
+    let org = identity_org(&s, &p, &org, Scope::MembersWrite).await?;
+    let current = db(&s)
+        .service_account_by_reference(org, &Reference::parse(&account))
         .await?;
-    Ok(empty())
+    let pre = precondition(&headers)?;
+    let account = db(&s)
+        .set_service_account_disabled(org, current.id, body(input)?.disabled, &pre, &p.actor)
+        .await?;
+    Ok(resource(
+        false,
+        None,
+        account.version,
+        account_json(&account),
+    ))
 }
 fn actor_json(a: &Actor) -> Value {
     json!({"type":a.kind(),"id":a.id()})
@@ -368,11 +682,16 @@ fn actor_json(a: &Actor) -> Value {
 async fn tokens(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
 ) -> ApiResult {
-    let org = path(param)?;
-    org_access(&p, org, Role::Admin, Scope::TokensWrite)?;
-    let rows=db(&s).list_api_tokens(org).await?.into_iter().filter(|t| p.project.is_none() || p.project==t.project).map(|t| json!({"id":t.id,"prefix":t.prefix,"org":t.org,"actor":actor_json(&t.actor),"project":t.project,"scopes":t.scopes.iter().map(|s|s.as_str()).collect::<Vec<_>>(),"min_role":t.min_role.as_str(),"expires_at":t.expires_at,"last_used_at":t.last_used_at,"revoked_at":t.revoked_at})).collect::<Vec<_>>();
+    let org = tenant_org(&s, &p, &path(param)?, Role::Admin, Scope::TokensWrite).await?;
+    let rows = db(&s)
+        .list_api_tokens(org)
+        .await?
+        .iter()
+        .filter(|t| p.project.is_none() || p.project == t.project)
+        .map(token_json)
+        .collect::<Vec<_>>();
     Ok(ok(json!(rows)))
 }
 #[derive(Deserialize)]
@@ -399,39 +718,31 @@ impl ActorInput {
         }
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TokenInput {
+
+/// The actor a token names and the project it is pinned to must both belong to
+/// the org. The principal must be allowed to administer that project.
+async fn token_subject(
+    s: &AppState,
+    p: &Principal,
+    org: Uuid,
     actor: ActorInput,
-    scopes: Vec<String>,
     project: Option<Uuid>,
-    min_role: String,
-    expires_at: Option<DateTime<Utc>>,
-}
-async fn create_token(
-    State(s): State<AppState>,
-    Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
-    input: Body<TokenInput>,
-) -> ApiResult {
-    let org = path(param)?;
-    org_access(&p, org, Role::Admin, Scope::TokensWrite)?;
-    let n = body(input)?;
-    if let Some(project) = n.project {
-        let target = db(&s)
-            .resolve_project(project, &p, Role::Admin, Scope::TokensWrite)
+) -> Result<Actor, Problem> {
+    if let Some(project) = project {
+        let target = db(s)
+            .resolve_project(project, p, Role::Admin, Scope::TokensWrite)
             .await?;
         if target.org_id != org {
             return Err(Problem::not_found());
         }
     }
-    let actor = n.actor.parse()?;
+    let actor = actor.parse()?;
     match &actor {
-        Actor::Member(id) if !db(&s).list_members(org).await?.iter().any(|m| m.id == *id) => {
+        Actor::Member(id) if !db(s).list_members(org).await?.iter().any(|m| m.id == *id) => {
             return Err(Problem::not_found());
         }
         Actor::ServiceAccount(id)
-            if !db(&s)
+            if !db(s)
                 .list_service_accounts(org)
                 .await?
                 .iter()
@@ -441,7 +752,34 @@ async fn create_token(
         }
         _ => {}
     }
-    let t = db(&s)
+    Ok(actor)
+}
+
+/// A pinned token sees only its own project's token metadata.
+fn hidden_by_pin(p: &Principal, token: &ApiTokenSummary) -> bool {
+    p.project.is_some() && p.project != token.project
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenInput {
+    actor: ActorInput,
+    scopes: Vec<String>,
+    project: Option<Uuid>,
+    min_role: String,
+    expires_at: Option<DateTime<Utc>>,
+}
+/// Issues a token. The plaintext appears in this response and nowhere else.
+async fn create_token(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<String>,
+    input: Body<TokenInput>,
+) -> ApiResult {
+    let org = tenant_org(&s, &p, &path(param)?, Role::Admin, Scope::TokensWrite).await?;
+    let n = body(input)?;
+    let actor = token_subject(&s, &p, org, n.actor, n.project).await?;
+    let issued = db(&s)
         .issue_api_token(
             NewApiToken {
                 org,
@@ -449,7 +787,7 @@ async fn create_token(
                 scopes: n
                     .scopes
                     .iter()
-                    .map(|s| s.parse())
+                    .map(|scope| scope.parse())
                     .collect::<turmeric_control::Result<_>>()?,
                 project: n.project,
                 min_role: n.min_role.parse()?,
@@ -458,40 +796,123 @@ async fn create_token(
             &p,
         )
         .await?;
-    Ok(created(
-        json!({"id":t.id,"prefix":t.prefix,"plaintext":t.plaintext}),
+    let token = issued.summary;
+    let mut value = token_json(&token);
+    value["plaintext"] = json!(issued.plaintext);
+    Ok(resource(
+        true,
+        Some(format!("/api/v1/orgs/{org}/api-tokens/{}", token.id)),
+        token.version,
+        value,
     ))
 }
+async fn read_token(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, Uuid)>,
+) -> ApiResult {
+    let (org, id) = path(param)?;
+    let org = tenant_org(&s, &p, &org, Role::Admin, Scope::TokensWrite).await?;
+    let token = db(&s).api_token(org, id).await?;
+    if hidden_by_pin(&p, &token) {
+        return Err(Problem::not_found());
+    }
+    Ok(resource(false, None, token.version, token_json(&token)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenPutInput {
+    actor: ActorInput,
+    scopes: Vec<String>,
+    project: Option<Uuid>,
+    min_role: String,
+    expires_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
+}
+/// Creates the token with this id, or confirms it. Only creation returns the
+/// plaintext; a replay returns the same metadata and no secret. A token's
+/// configuration is fixed, so only its owner tag can change.
+async fn put_token(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, Uuid)>,
+    headers: HeaderMap,
+    input: Body<TokenPutInput>,
+) -> ApiResult {
+    let (raw_org, id) = path(param)?;
+    let org = tenant_org(&s, &p, &raw_org, Role::Admin, Scope::TokensWrite).await?;
+    match db(&s).api_token(org, id).await {
+        Ok(existing) if hidden_by_pin(&p, &existing) => return Err(Problem::not_found()),
+        Ok(_) | Err(Error::NotFound(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let n = body(input)?;
+    let actor = token_subject(&s, &p, org, n.actor, n.project).await?;
+    let scopes = n
+        .scopes
+        .iter()
+        .map(|scope| scope.parse())
+        .collect::<turmeric_control::Result<Vec<Scope>>>()?;
+    let pre = precondition(&headers)?;
+    let outcome = db(&s)
+        .put_api_token(
+            id,
+            NewApiToken {
+                org,
+                actor,
+                scopes,
+                project: n.project,
+                min_role: n.min_role.parse()?,
+                expires_at: n.expires_at,
+            },
+            n.managed_by,
+            &pre,
+            &p,
+        )
+        .await?;
+    let created = outcome.written.created();
+    let token = outcome.written.into_inner();
+    let mut value = token_json(&token);
+    if let Some(plaintext) = outcome.plaintext {
+        value["plaintext"] = json!(plaintext);
+    }
+    Ok(resource(
+        created,
+        created.then(|| format!("/api/v1/orgs/{org}/api-tokens/{}", token.id)),
+        token.version,
+        value,
+    ))
+}
+/// Revokes a token immediately. Needs `If-Match`; revoking a revoked token is a
+/// no-op.
 async fn revoke_token(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<(Uuid, Uuid)>,
+    param: Params<(String, Uuid)>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    let (org, id) = path(param)?;
-    org_access(&p, org, Role::Admin, Scope::TokensWrite)?;
-    if !db(&s)
-        .list_api_tokens(org)
-        .await?
-        .iter()
-        .any(|t| t.id == id && (p.project.is_none() || p.project == t.project))
-    {
+    let (raw_org, id) = path(param)?;
+    let org = tenant_org(&s, &p, &raw_org, Role::Admin, Scope::TokensWrite).await?;
+    let token = db(&s).api_token(org, id).await?;
+    if hidden_by_pin(&p, &token) {
         return Err(Problem::not_found());
     }
-    db(&s).revoke_api_token(org, id, &p.actor).await?;
+    let pre = precondition(&headers)?;
+    db(&s).revoke_api_token(org, id, &pre, &p.actor).await?;
     Ok(empty())
 }
 async fn projects(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
 ) -> ApiResult {
-    let org = path(param)?;
-    org_access(&p, org, Role::Viewer, Scope::ProjectsRead)?;
+    let org = tenant_org(&s, &p, &path(param)?, Role::Viewer, Scope::ProjectsRead).await?;
     Ok(ok(json!(
         db(&s)
             .list_projects(org, &p)
             .await?
-            .into_iter()
+            .iter()
             .map(project_json)
             .collect::<Vec<_>>()
     )))
@@ -556,17 +977,16 @@ async fn validate_test_accounts(
 async fn create_project(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
     input: Body<ProjectInput>,
 ) -> ApiResult {
-    let org = path(param)?;
-    org_access(&p, org, Role::Admin, Scope::ProjectsWrite)?;
+    let org = tenant_org(&s, &p, &path(param)?, Role::Admin, Scope::ProjectsWrite).await?;
     if p.project.is_some() {
         return Err(Problem::forbidden());
     }
     let n = body(input)?;
     validate_test_accounts(&s.clickhouse, &n.settings.test_account_filters).await?;
-    let c = db(&s)
+    let created = db(&s)
         .create_project(
             NewProject {
                 org_id: org,
@@ -579,8 +999,97 @@ async fn create_project(
             &p.actor,
         )
         .await?;
-    Ok(created(
-        json!({"project":project_json(c.project),"origins":c.origins,"settings":c.settings,"signing_key":key_json(c.signing_key)}),
+    let details = ProjectDetails {
+        project: created.project,
+        origins: created.origins,
+        settings: created.settings,
+        signing_key: created.signing_key,
+    };
+    Ok(resource(
+        true,
+        Some(format!("/api/v1/projects/{}", details.project.id)),
+        details.project.version,
+        project_document(&details),
+    ))
+}
+/// One project addressed through its org, by UUID or slug.
+async fn read_org_project(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, String)>,
+) -> ApiResult {
+    let (org, project) = path(param)?;
+    let org = org_of(&s, &org).await?;
+    let project = db(&s)
+        .project_by_reference(org.id, &Reference::parse(&project))
+        .await?;
+    db(&s)
+        .resolve_project(project.id, &p, Role::Viewer, Scope::ProjectsRead)
+        .await?;
+    let details = db(&s).read_project(project.id).await?;
+    Ok(resource(
+        false,
+        None,
+        details.project.version,
+        project_document(&details),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectPutInput {
+    #[serde(default)]
+    slug: Option<String>,
+    name: String,
+    #[serde(default)]
+    ch_project_id: Option<String>,
+    #[serde(default)]
+    origins: Vec<String>,
+    #[serde(default)]
+    settings: Option<ProjectSettings>,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
+}
+/// Creates the project a slug or UUID names within the org, or replaces its
+/// document. Settings omitted from the body take their defaults.
+async fn put_project(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(String, String)>,
+    headers: HeaderMap,
+    input: Body<ProjectPutInput>,
+) -> ApiResult {
+    let (org, project) = path(param)?;
+    let org = tenant_org(&s, &p, &org, Role::Admin, Scope::ProjectsWrite).await?;
+    if p.project.is_some() {
+        return Err(Problem::forbidden());
+    }
+    let n = body(input)?;
+    let settings = n.settings.unwrap_or_default();
+    validate_test_accounts(&s.clickhouse, &settings.test_account_filters).await?;
+    let pre = precondition(&headers)?;
+    let outcome = db(&s)
+        .put_project(
+            org,
+            &Reference::parse(&project),
+            ProjectPut {
+                slug: n.slug,
+                name: n.name,
+                ch_project_id: n.ch_project_id,
+                origins: n.origins,
+                settings,
+                managed_by: n.managed_by,
+            },
+            &pre,
+            &p.actor,
+        )
+        .await?;
+    let created = outcome.created();
+    let details = outcome.into_inner();
+    Ok(resource(
+        created,
+        created.then(|| format!("/api/v1/projects/{}", details.project.id)),
+        details.project.version,
+        project_document(&details),
     ))
 }
 async fn read_project(
@@ -592,9 +1101,12 @@ async fn read_project(
     db(&s)
         .resolve_project(id, &p, Role::Viewer, Scope::ProjectsRead)
         .await?;
-    let c = db(&s).read_project(id).await?;
-    Ok(ok(
-        json!({"project":project_json(c.project),"origins":c.origins,"settings":c.settings,"signing_key":key_json(c.signing_key)}),
+    let details = db(&s).read_project(id).await?;
+    Ok(resource(
+        false,
+        None,
+        details.project.version,
+        project_document(&details),
     ))
 }
 #[derive(Deserialize)]
@@ -605,11 +1117,15 @@ struct ProjectUpdate {
     origins: Option<Vec<String>>,
     settings: Option<ProjectSettings>,
     remote_config: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
 }
+/// Partial update of a project. Needs `If-Match`.
 async fn update_project(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     param: Params<Uuid>,
+    headers: HeaderMap,
     input: Body<ProjectUpdate>,
 ) -> ApiResult {
     let id = path(param)?;
@@ -620,7 +1136,8 @@ async fn update_project(
     if let Some(settings) = &n.settings {
         validate_test_accounts(&s.clickhouse, &settings.test_account_filters).await?;
     }
-    db(&s)
+    let pre = precondition(&headers)?;
+    let details = db(&s)
         .patch_project(
             id,
             ProjectPatch {
@@ -629,11 +1146,18 @@ async fn update_project(
                 origins: n.origins,
                 settings: n.settings,
                 remote_config: n.remote_config,
+                managed_by: n.managed_by,
             },
+            &pre,
             &p.actor,
         )
         .await?;
-    Ok(empty())
+    Ok(resource(
+        false,
+        None,
+        details.project.version,
+        project_document(&details),
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -721,34 +1245,124 @@ async fn keys(
         db(&s)
             .signing_keys(id)
             .await?
-            .into_iter()
+            .iter()
             .map(key_json)
             .collect::<Vec<_>>()
     )))
 }
-async fn rotate(
-    State(s): State<AppState>,
-    Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
-) -> ApiResult {
-    let id = path(param)?;
-    db(&s)
-        .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
-        .await?;
-    Ok(created(key_json(
-        db(&s).rotate_signing_key(id, &p.actor).await?,
-    )))
-}
-async fn revoke_key(
+async fn read_key(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     param: Params<(Uuid, String)>,
 ) -> ApiResult {
     let (id, kid) = path(param)?;
     db(&s)
+        .resolve_project(id, &p, Role::Viewer, Scope::ProjectsRead)
+        .await?;
+    let key = db(&s).signing_key(id, &kid).await?;
+    Ok(resource(false, None, key.version, key_json(&key)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyUpdate {
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
+}
+/// Sets or releases a signing key's owner. Needs `If-Match`.
+async fn update_key(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(Uuid, String)>,
+    headers: HeaderMap,
+    input: Body<KeyUpdate>,
+) -> ApiResult {
+    let (id, kid) = path(param)?;
+    db(&s)
         .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
         .await?;
-    db(&s).revoke_signing_key(id, &kid, &p.actor).await?;
+    let n = body(input)?;
+    let pre = precondition(&headers)?;
+    let key = db(&s)
+        .update_signing_key(id, &kid, n.managed_by, &pre, &p.actor)
+        .await?;
+    Ok(resource(false, None, key.version, key_json(&key)))
+}
+
+async fn put_key(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(Uuid, String)>,
+    headers: HeaderMap,
+    input: Body<KeyUpdate>,
+) -> ApiResult {
+    let (id, kid) = path(param)?;
+    db(&s)
+        .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
+        .await?;
+    let n = body(input)?;
+    let pre = precondition(&headers)?;
+    let outcome = db(&s)
+        .put_signing_key(id, &kid, n.managed_by, &pre, &p.actor)
+        .await?;
+    let created = outcome.created();
+    let key = outcome.into_inner();
+    Ok(resource(
+        created,
+        created.then(|| format!("/api/v1/projects/{id}/signing-keys/{kid}")),
+        key.version,
+        key_json(&key),
+    ))
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RotateInput {
+    #[serde(default)]
+    managed_by: Option<String>,
+}
+/// The rotation body is optional. Absent, empty or `null` means no owner claim.
+fn rotate_input(bytes: &[u8]) -> Result<RotateInput, Problem> {
+    let bytes = bytes.trim_ascii();
+    if bytes.is_empty() || bytes == b"null" {
+        return Ok(RotateInput::default());
+    }
+    serde_json::from_slice(bytes).map_err(|error| Problem::bad_request(error.to_string()))
+}
+/// Rotates the active signing key. The new key may be claimed for an owner.
+async fn rotate(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<Uuid>,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> ApiResult {
+    let id = path(param)?;
+    db(&s)
+        .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
+        .await?;
+    let request = rotate_input(&raw)?;
+    let pre = precondition(&headers)?;
+    let key = db(&s)
+        .rotate_signing_key(id, request.managed_by, &pre, &p.actor)
+        .await?;
+    Ok(resource(
+        true,
+        Some(format!("/api/v1/projects/{id}/signing-keys/{}", key.kid)),
+        key.version,
+        key_json(&key),
+    ))
+}
+async fn revoke_key(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(Uuid, String)>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let (id, kid) = path(param)?;
+    db(&s)
+        .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
+        .await?;
+    let pre = precondition(&headers)?;
+    db(&s).revoke_signing_key(id, &kid, &pre, &p.actor).await?;
     Ok(empty())
 }
 async fn credentials(
@@ -764,11 +1378,12 @@ async fn credentials(
         db(&s)
             .edge_credentials(id)
             .await?
-            .into_iter()
+            .iter()
             .map(credential_json)
             .collect::<Vec<_>>()
     )))
 }
+/// Creates a credential. The secret appears in this response and nowhere else.
 async fn create_credential(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -779,24 +1394,100 @@ async fn create_credential(
     db(&s)
         .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
         .await?;
-    let c = db(&s)
+    let created = db(&s)
         .create_edge_credential(id, &body(input)?.name, &p.actor)
         .await?;
-    Ok(created(
-        json!({"credential":credential_json(c.credential),"secret":c.secret}),
+    let mut value = credential_json(&created.credential);
+    value["secret"] = json!(created.secret);
+    Ok(resource(
+        true,
+        Some(format!(
+            "/api/v1/projects/{id}/edge-credentials/{}",
+            created.credential.id
+        )),
+        created.credential.version,
+        value,
     ))
 }
-async fn revoke_credential(
+async fn read_credential(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     param: Params<(Uuid, Uuid)>,
 ) -> ApiResult {
     let (id, credential) = path(param)?;
     db(&s)
+        .resolve_project(id, &p, Role::Admin, Scope::ProjectsRead)
+        .await?;
+    let credential = db(&s).edge_credential(id, credential).await?;
+    Ok(resource(
+        false,
+        None,
+        credential.version,
+        credential_json(&credential),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialPutInput {
+    name: String,
+    #[serde(default, deserialize_with = "present")]
+    managed_by: Option<Option<String>>,
+}
+/// Creates the credential with this UUID, or updates it. Only creation returns
+/// the secret.
+async fn put_credential(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    input: Body<CredentialPutInput>,
+) -> ApiResult {
+    let (id, credential) = path(param)?;
+    db(&s)
         .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
         .await?;
+    let n = body(input)?;
+    let pre = precondition(&headers)?;
+    let outcome = db(&s)
+        .put_edge_credential(
+            id,
+            credential,
+            EdgeCredentialPut {
+                name: n.name,
+                managed_by: n.managed_by,
+            },
+            &pre,
+            &p.actor,
+        )
+        .await?;
+    let created = outcome.written.created();
+    let credential = outcome.written.into_inner();
+    let mut value = credential_json(&credential);
+    if let Some(secret) = outcome.secret {
+        value["secret"] = json!(secret);
+    }
+    Ok(resource(
+        created,
+        created.then(|| format!("/api/v1/projects/{id}/edge-credentials/{}", credential.id)),
+        credential.version,
+        value,
+    ))
+}
+/// Revokes a credential immediately. Needs `If-Match`; revoking a revoked
+/// credential is a no-op.
+async fn revoke_credential(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let (id, credential) = path(param)?;
     db(&s)
-        .revoke_edge_credential(id, credential, &p.actor)
+        .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
+        .await?;
+    let pre = precondition(&headers)?;
+    db(&s)
+        .revoke_edge_credential(id, credential, &pre, &p.actor)
         .await?;
     Ok(empty())
 }
@@ -812,11 +1503,10 @@ struct AuditQuery {
 async fn audit(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    param: Params<Uuid>,
+    param: Params<String>,
     search: Search<AuditQuery>,
 ) -> ApiResult {
-    let org = path(param)?;
-    org_access(&p, org, Role::Admin, Scope::AuditRead)?;
+    let org = tenant_org(&s, &p, &path(param)?, Role::Admin, Scope::AuditRead).await?;
     let q = query(search)?;
     if let Some(project) = q.project {
         db(&s)
@@ -850,8 +1540,20 @@ async fn audit(
         })
         .await?;
     match q.format.as_deref() {
-        Some("ocsf")=> { let mut bytes=Vec::new(); export_ocsf_jsonl(&rows,&mut bytes).map_err(|_|Problem::internal())?; Ok(([(axum::http::header::CONTENT_TYPE,"application/x-ndjson")],bytes).into_response()) },
-        None | Some("json")=>Ok(ok(json!(rows.into_iter().map(|r|json!({"id":r.id,"at":r.at,"org":r.org,"project":r.project,"actor_type":r.actor_type,"actor_id":r.actor_id,"action":r.action,"resource_type":r.resource_type,"resource_id":r.resource_id,"details":r.details})).collect::<Vec<_>>()))),
-        _=>Err(Problem::bad_request("format must be json or ocsf")),
+        Some("ocsf") => {
+            let mut bytes = Vec::new();
+            export_ocsf_jsonl(&rows, &mut bytes).map_err(|_| Problem::internal())?;
+            Ok((
+                [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                bytes,
+            )
+                .into_response())
+        }
+        None | Some("json") => Ok(ok(json!(
+            rows.into_iter()
+                .map(|r| json!({"id":r.id,"at":r.at,"org":r.org,"project":r.project,"actor_type":r.actor_type,"actor_id":r.actor_id,"action":r.action,"resource_type":r.resource_type,"resource_id":r.resource_id,"details":r.details}))
+                .collect::<Vec<_>>()
+        ))),
+        _ => Err(Problem::bad_request("format must be json or ocsf")),
     }
 }

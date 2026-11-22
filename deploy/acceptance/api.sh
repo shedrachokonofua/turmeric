@@ -52,6 +52,14 @@ http() {
   fi
 }
 
+# Updates and deletes of existing control resources need a precondition; `*`
+# matches whichever version exists, so no read comes first.
+http_if_match() {
+  local method=$1 path=$2 token=$3
+  curl -sS -o "$resp" -w '%{http_code}' -X "$method" \
+    -H "Authorization: Bearer $token" -H 'If-Match: *' "$api$path"
+}
+
 expect() {
   local label=$1 want=$2 got=$3
   [ "$got" = "$want" ] || fail "$label expected $want, got $got"
@@ -179,7 +187,7 @@ done
 echo "ok audit covers replay shred and sourcemap mutations"
 
 expect "revoke member token" 204 \
-  "$(http DELETE "/api/v1/orgs/$org_a_id/api-tokens/$member_token_id" "$platform")"
+  "$(http_if_match DELETE "/api/v1/orgs/$org_a_id/api-tokens/$member_token_id" "$platform")"
 expect "revoked token is 401" 401 "$(http GET "/api/v1/projects/$project_a_id" "$member_token")"
 
 echo "acceptance passed: $org_a_slug / $org_b_slug"
