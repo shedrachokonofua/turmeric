@@ -82,6 +82,7 @@ default:
         - sdk/**/*
         - ui/**/*
         - rust-toolchain.toml
+        - ci/**/*
         - deploy/ci/**/*
         - .gitlab-ci.yml
 
@@ -147,6 +148,7 @@ default:
         - rust-toolchain.toml
         - edge/**/*
         - e2e/**/*
+        - ci/**/*
         - deploy/**/*
         - Taskfile.yml
         - .gitlab-ci.yml
@@ -351,19 +353,42 @@ helm-test:
     - helm lint deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml
     - sh deploy/helm/render-test.sh
 
+# `cargo test --workspace --locked`, built once and run as separate test
+# executables over several complete service stacks inside this one job
+# (ci/rust-test.ts): wall-clock and runner slots fall together. The script
+# starts its own Postgres/NATS/ClickHouse/MinIO per stack, so this job does not
+# extend .services, and it fails if any workspace test target or doctest is not
+# assigned to a stack. Pod size: the stacks need CPUs and memory the 2 CPU /
+# 4 GiB default does not give (see ci/rust-test.ts for the measured numbers).
 rust-test:
   stage: test
-  extends: [.cargo-job, .services, .on-rust]
+  extends: [.cargo-job, .on-rust]
   needs:
     - job: build:ci
       optional: true
     - job: fmt
       optional: true
+  variables:
+    KUBERNETES_CPU_REQUEST: "4"
+    KUBERNETES_CPU_LIMIT: "8"
+    KUBERNETES_MEMORY_REQUEST: "8Gi"
+    KUBERNETES_MEMORY_LIMIT: "16Gi"
+    # The container sees the host's CPUs (16-32), not its limit.
+    CARGO_BUILD_JOBS: "8"
+    RUST_TEST_STACKS: "4"
+    RUST_TEST_THREADS_PER_STACK: "4"
   # The one cache writer: two writers of one cache key race.
   cache:
     policy: pull-push
   script:
-    - cargo test --workspace --locked
+    - bun ci/rust-test.ts
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - rust-test-results/results.json
+      - rust-test-results/timings.json
+      - rust-test-results/logs
 
 sdk:
   stage: test

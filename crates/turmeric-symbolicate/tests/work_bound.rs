@@ -16,6 +16,11 @@ use turmeric_telemetry::Metrics;
 /// not move with this number.
 const FRAMES: usize = 2_000;
 
+/// Cache age for the expiry tests. Production keeps `CACHE_MAX_AGE` (30 s).
+/// The 2,000-frame reload batch must finish inside it so that its later frames
+/// hit the freshly parsed entry; the tests then sleep just past it.
+const SHORT_CACHE_AGE: Duration = Duration::from_secs(2);
+
 struct CountingStore<'a> {
     maps: BTreeMap<String, &'a [u8]>,
     fetches: Cell<usize>,
@@ -226,7 +231,8 @@ async fn spent_batch_keeps_expired_cache_entries() {
         ("sourcemaps/p/a/assets/one.js.map", large.as_slice()),
         ("sourcemaps/p/a/assets/two.js.map", large.as_slice()),
     ]);
-    let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory());
+    let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory())
+        .with_cache_max_age(SHORT_CACHE_AGE);
     let mut first = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let cached = frame("https://app.test/assets/app.js");
     run(
@@ -241,7 +247,7 @@ async fn spent_batch_keeps_expired_cache_entries() {
     let retained = symbolicator.cache_bytes();
     assert!(retained > 0);
 
-    tokio::time::sleep(turmeric_symbolicate::CACHE_MAX_AGE + Duration::from_millis(50)).await;
+    tokio::time::sleep(SHORT_CACHE_AGE + Duration::from_millis(50)).await;
 
     let mut second = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let mut stack: Vec<_> = (0..MAX_MAP_FETCHES_PER_BATCH)
@@ -274,7 +280,8 @@ async fn spent_batch_keeps_expired_cache_entries() {
 async fn expired_entry_is_reloaded_once_per_batch() {
     let body = map_with_tokens(1);
     let mut store = CountingStore::new([("sourcemaps/p/a/assets/app.js.map", body.as_slice())]);
-    let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory());
+    let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory())
+        .with_cache_max_age(SHORT_CACHE_AGE);
     let stack = vec![frame("https://app.test/assets/app.js"); FRAMES];
     let mut warm = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     run(&mut symbolicator, &mut store, "a", &stack, &mut warm).await;
@@ -282,7 +289,7 @@ async fn expired_entry_is_reloaded_once_per_batch() {
     let one = symbolicator.cache_bytes();
     assert!(one > 0);
 
-    tokio::time::sleep(turmeric_symbolicate::CACHE_MAX_AGE + Duration::from_millis(50)).await;
+    tokio::time::sleep(SHORT_CACHE_AGE + Duration::from_millis(50)).await;
 
     let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let result = run(&mut symbolicator, &mut store, "a", &stack, &mut budget).await;

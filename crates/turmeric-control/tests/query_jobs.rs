@@ -17,8 +17,15 @@ use uuid::Uuid;
 const TTL: Duration = Duration::from_secs(30);
 /// The lease TTL for tests that let a lease expire.
 const SHORT_TTL: Duration = Duration::from_secs(1);
-/// Sleeps past `SHORT_TTL`, as a crashed runner would leave its lease.
-const PAST_EXPIRY: Duration = Duration::from_millis(1500);
+/// Sleeps past `SHORT_TTL`, as a crashed runner would leave its lease. The
+/// minimum lease TTL is one second, so this is just over it.
+const PAST_EXPIRY: Duration = Duration::from_millis(1100);
+/// The orphan fence the test `Control` handles are configured with; production
+/// uses `turmeric_control::ORPHAN_FENCE`. Every wait for a fence sleeps past
+/// this value, so the fenced and unfenced orderings are tested as before. Two
+/// seconds leaves the "not yet listed" assertions, which run right after the
+/// expiry is recovered, a margin against a stalled CI runner.
+const TEST_ORPHAN_FENCE: Duration = Duration::from_secs(2);
 
 /// A fresh database on the configured server, or `None` when services are
 /// not configured.
@@ -50,7 +57,8 @@ async fn fresh() -> Option<(String, Control)> {
     let url = fresh_database_url().await?;
     let control = Control::connect(&url)
         .await
-        .expect("connect to the test database");
+        .expect("connect to the test database")
+        .with_orphan_fence(TEST_ORPHAN_FENCE);
     control.migrate().await.expect("migrate the control schema");
     Some((url, control))
 }
@@ -320,7 +328,7 @@ async fn cancelling_a_running_attempt_keeps_its_query_until_it_is_killed() {
     );
 
     // The fence runs from the lease's expiry, at most one lease TTL after cancel.
-    let fence = SHORT_TTL + turmeric_control::ORPHAN_FENCE;
+    let fence = SHORT_TTL + TEST_ORPHAN_FENCE;
     tokio::time::sleep(fence + Duration::from_millis(500)).await;
     let orphan = control
         .next_orphan_query()
@@ -490,7 +498,7 @@ async fn an_expired_lease_is_fenced_and_its_query_is_killed_before_another_attem
             .is_none(),
         "the expired attempt's query is fenced"
     );
-    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
+    tokio::time::sleep(TEST_ORPHAN_FENCE + Duration::from_millis(500)).await;
     let orphan = control
         .next_orphan_query()
         .await
@@ -536,7 +544,7 @@ async fn a_job_whose_leases_all_expire_fails_with_a_problem() {
         tokio::time::sleep(PAST_EXPIRY).await;
         // The next claim recovers the expiry and leaves the orphan blocking.
         assert!(try_lease(&control, "runner-b", TTL).await.is_none());
-        tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
+        tokio::time::sleep(TEST_ORPHAN_FENCE + Duration::from_millis(500)).await;
         let orphan = control
             .next_orphan_query()
             .await

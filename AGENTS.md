@@ -28,6 +28,14 @@ clickhouse), and the sandbox persists for the session. Push first.
   `TURMERIC_S3_ENDPOINT`, `TURMERIC_S3_BUCKET`, `TURMERIC_S3_REGION`,
   `TURMERIC_S3_ACCESS_KEY_ID`, `TURMERIC_S3_SECRET_ACCESS_KEY` and
   `TURMERIC_REQUIRE_SERVICES=1` for service tests and the e2e.
+  The `.services` template (shared by `e2e` and `runtime-budget`) is unchanged
+  and these steps stay correct. CI's `rust-test` does not use it: `bun
+  ci/rust-test.ts` builds once and starts its own stacks on other ports (see
+  the header of that file). `RUST_TEST_STACKS=1` runs the whole workspace on
+  one stack of its own (no hand-started services needed), and
+  `RUST_TEST_ONLY=<substring of a unit id>` runs a subset. Test-only
+  ClickHouse probes read `TURMERIC_CLICKHOUSE_NATIVE_PORT` (default 9000)
+  when ClickHouse's native port is not the default.
 - Caddy for the e2e: the xcaddy line in the `e2e` job of `.gitlab-ci.yml`,
   then `TURMERIC_CADDY_BIN=<path>`.
 - Long runs: pass a larger `timeout` to `ci_exec` (up to 4 h).
