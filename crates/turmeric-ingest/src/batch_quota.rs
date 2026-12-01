@@ -46,7 +46,7 @@ use turmeric_token::Claims;
 use uuid::Uuid;
 
 use crate::{
-    normalize::{self, Channels, RequestFacts},
+    normalize::{Channels, RequestFacts},
     pipeline::{self, Validated},
     quota::{
         Charge, Clock, Counters, Decision, Evaluator, Fingerprint, Outcome, RETENTION, RequestId,
@@ -64,6 +64,26 @@ pub struct Prepared {
     charges: Vec<Charge>,
     reasons: Vec<WarningReason>,
     received_at: DateTime<Utc>,
+    /// The batch-id spellings whose pre-scoping message ids this publication
+    /// looks up, canonical first. Set for every attempt while the window is
+    /// open: the shipped SDK replays an unload batch still at attempt 1, so
+    /// the attempt says nothing about whether a pre-scoping copy exists. None
+    /// once every channel of the acceptance is held under its scoped id, so a
+    /// replay of a published acceptance looks up nothing.
+    probe: Option<Vec<String>>,
+    /// Every spelling the size preflight may probe, canonical first. Kept even
+    /// for a published acceptance, whose dedupe probe is off but whose landed
+    /// oversize channels still need the preflight.
+    spellings: Vec<String>,
+    /// Channels whose scoped header exceeds the NATS cap but whose pre-scoping
+    /// copy the size preflight found stored. They are claimed and marked
+    /// published without a scoped channel publish.
+    landed: Vec<SubjectKind>,
+    /// Oversize channels no probe could prove stored while the window was
+    /// open. They are not published, and the request is answered `413` after
+    /// every channel that can publish has its PubAck. Empty when nothing was
+    /// refused.
+    refused: Vec<SubjectKind>,
 }
 
 impl Prepared {
@@ -83,13 +103,33 @@ impl Prepared {
         &self.channels.events.batch_id
     }
 
+    /// The batch id normalization already parsed; warnings use it directly.
+    pub fn batch_uuid(&self) -> uuid::Uuid {
+        self.channels.batch_uuid
+    }
+
     pub fn received_at(&self) -> DateTime<Utc> {
         self.received_at
+    }
+
+    /// The oversize channels this request refused. Non-empty means the batch
+    /// is answered `413` even though the other channels published.
+    pub fn refused(&self) -> &[SubjectKind] {
+        &self.refused
     }
 }
 
 /// One preparation lock per `(project, ch_project)`.
 type Projects = HashMap<(Uuid, String), Arc<Mutex<()>>>;
+
+/// The shared pre-scoping probe: the JetStream context plus the slot `serve`
+/// opens while the stream's duplicate window is live and closes after it.
+type ProbeStream = Arc<std::sync::Mutex<Option<async_nats::jetstream::stream::Stream>>>;
+
+struct LegacyProbe {
+    js: async_nats::jetstream::Context,
+    stream: ProbeStream,
+}
 
 /// Serializes preparation within each project, including concurrent first
 /// retries. Retention is process-wide and byte-bounded: a request decision
@@ -102,6 +142,8 @@ pub struct Adapter {
     /// One preparation lock per project. The evaluator serializes admission;
     /// this keeps a first preparation and its retained insertion one step.
     projects: Mutex<Projects>,
+    /// Installed by `serve`; also gates the prepare-time size preflight.
+    legacy_probe: std::sync::Mutex<Option<LegacyProbe>>,
 }
 
 /// The charges and decision a matching retry rebuilds its projection from.
@@ -116,6 +158,75 @@ enum Projection {
     },
 }
 
+/// The batch-id spelling whose pre-scoping id is probed: this request's, and
+/// the spelling the acceptance was first admitted under when one is retained.
+/// Both name the same UUID; a duplicate collapses, so one channel stores at
+/// most two markers.
+///
+/// Only the spellings a client actually sent are probed. A pre-upgrade channel
+/// was stored under the spelling its own request carried, and the SDK retries
+/// that batch verbatim, so the request spelling finds it. Guessing the other
+/// forms stores a marker per channel for every fresh batch, and a marker lives
+/// for the stream's max age (72 h) rather than the probe window (24 h): at the
+/// sustained rate the runtime budget measures, that fills the JetStream volume.
+///
+/// Only colon-free spellings are probed. A marker id is `<spelling>:<channel>`,
+/// and a spelling that carries a colon can equal another project's message id:
+/// `urn:uuid:<V>:events` is exactly the warning id of project `urn`, batch `V`,
+/// channel `events`, reason `events_rejected`, and `urn` is a legal project id.
+/// `Uuid::parse_str` accepts that URN, so a request spelling with a colon is
+/// not probed. A colon-free marker has fewer segments than a scoped id or a
+/// warning id and never the `warnings` segment.
+fn probe_spellings(admitted: Option<&str>, request: &str) -> Vec<String> {
+    let mut spellings: Vec<String> = Vec::with_capacity(2);
+    for spelling in admitted.into_iter().chain(std::iter::once(request)) {
+        if spelling.contains(':') || Uuid::parse_str(spelling).is_err() {
+            continue;
+        }
+        if !spellings.iter().any(|seen| seen.as_str() == spelling) {
+            spellings.push(spelling.to_owned());
+        }
+    }
+    spellings
+}
+
+/// The spellings the size preflight probes for a stored copy: the canonical
+/// lowercase forms `parse_str` accepts without a colon (hyphenated, 32-hex,
+/// braced) plus the uppercase hyphenated variant, beside the spellings the
+/// request and the admission carried.
+///
+/// This is a bounded set, not a case enumeration: a copy stored under mixed
+/// case or uppercase 32-hex is not found, and the caller must not treat a miss
+/// as proof that nothing is stored. While the window is open that costs the
+/// oversize channel, which is refused on its own after the batch's other
+/// channels publish; it does not refuse them. The dedupe probe relies on the
+/// two spellings a client sent, because a dedupe miss costs one metered
+/// duplicate. These markers are stored only for an oversize channel, which
+/// makes the cost negligible against the steady state. Colon-bearing forms
+/// stay unprobed, for the reason [`probe_spellings`] states.
+fn size_spellings(canonical: &str, sent: &[String]) -> Vec<String> {
+    let mut spellings: Vec<String> = Vec::with_capacity(sent.len() + 4);
+    let mut add = |spelling: String| {
+        if spelling.contains(':') || Uuid::parse_str(&spelling).is_err() {
+            return;
+        }
+        if !spellings.iter().any(|seen| seen.as_str() == spelling) {
+            spellings.push(spelling);
+        }
+    };
+    if let Ok(parsed) = Uuid::parse_str(canonical) {
+        let hyphenated = parsed.hyphenated().to_string();
+        add(hyphenated.clone());
+        add(hyphenated.to_uppercase());
+        add(parsed.simple().to_string());
+        add(format!("{{{hyphenated}}}"));
+    }
+    for spelling in sent {
+        add(spelling.clone());
+    }
+    spellings
+}
+
 impl Adapter {
     pub fn new(
         evaluator: Arc<Evaluator>,
@@ -127,7 +238,110 @@ impl Adapter {
             clock,
             retention,
             projects: Mutex::new(HashMap::new()),
+            legacy_probe: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Installs the shared pre-scoping probe. `serve` calls this once; the
+    /// same slot the request path reads gates the prepare-time size preflight.
+    pub fn set_legacy_probe(&self, js: async_nats::jetstream::Context, stream: ProbeStream) {
+        *self.legacy_probe.lock().expect("legacy probe lock") = Some(LegacyProbe { js, stream });
+    }
+
+    /// The probe pair, or none once the slot has closed.
+    fn probe_handle(
+        &self,
+    ) -> Option<(
+        async_nats::jetstream::Context,
+        async_nats::jetstream::stream::Stream,
+    )> {
+        let (js, stream) = {
+            let guard = self.legacy_probe.lock().expect("legacy probe lock");
+            let probe = guard.as_ref()?;
+            (probe.js.clone(), Arc::clone(&probe.stream))
+        };
+        let stream = stream.lock().expect("legacy probe stream lock").clone()?;
+        Some((js, stream))
+    }
+
+    /// Whether every non-empty channel fits the scoped header. `false` is a
+    /// size miss the ladder can still degrade past; it stores nothing and
+    /// claims no id. The projection that will be published is the one
+    /// `preflight_sizes` probes.
+    fn fits(channels: &Channels, max_payload: usize, spellings: &[String]) -> Result<bool> {
+        let messages = match pipeline::outbound(channels, max_payload, spellings) {
+            Ok(messages) => messages,
+            Err(error) if error.error_key() == "payload_too_large" => return Ok(false),
+            Err(error) => return Err(anyhow::anyhow!("{}", error.error_key())),
+        };
+        Ok(messages.iter().all(|message| {
+            pipeline::check_publishable(message.payload.len(), &message.msg_id, max_payload).is_ok()
+        }))
+    }
+
+    /// Probes every channel whose scoped id exceeds the NATS cap, once the
+    /// caller has chosen the projection it will publish. Returns the channels
+    /// a stored copy proves (`landed`) and the oversize channels no probe could
+    /// prove (`refused`): a pre-scoping copy under a probed spelling, or the
+    /// scoped copy of an earlier attempt whose serialization has since grown
+    /// past the cap, is landed. A probe error stays an error: an unproven
+    /// lookup is a retryable 503, never a terminal 413.
+    ///
+    /// With the lookup closed every oversize channel is refused: a fenced
+    /// process never looks an id up.
+    ///
+    /// The scoped lookup only reads: a publish under the scoped id, however
+    /// conditional, would claim it, and a claim turns a concurrent or later
+    /// fitting publish of the same channel into a duplicate, losing it while
+    /// answering success. The pre-scoping lookup still claims, because only
+    /// the old id is claimed and this process never publishes under it again.
+    /// The degradation ladder likewise checks a body-bearing projection with
+    /// `fits` and never this probe, so a channel it strips is not looked up
+    /// under its full-size serialization.
+    async fn preflight_sizes(
+        &self,
+        ch_project: &str,
+        messages: &[pipeline::Outbound],
+        max_payload: usize,
+        spellings: &[String],
+        lookup: bool,
+        scoped: bool,
+    ) -> Result<(Vec<SubjectKind>, Vec<SubjectKind>)> {
+        let mut landed = Vec::new();
+        let mut refused = Vec::new();
+        for message in messages {
+            if pipeline::check_publishable(message.payload.len(), &message.msg_id, max_payload)
+                .is_ok()
+            {
+                continue;
+            }
+            let probe = lookup.then(|| self.probe_handle()).flatten();
+            let Some((js, stream)) = probe else {
+                refused.push(message.kind);
+                continue;
+            };
+            let subject = turmeric_protocol::ingest_subject(ch_project, message.kind);
+            let mut found = false;
+            for spelling in spellings {
+                let id = pipeline::legacy_msg_id(spelling, message.kind);
+                if pipeline::legacy_landed(&js, &stream, ch_project, &subject, &id).await? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found
+                && scoped
+                && pipeline::scoped_landed(&stream, &subject, &message.msg_id).await?
+            {
+                found = true;
+            }
+            if found {
+                landed.push(message.kind);
+            } else {
+                refused.push(message.kind);
+            }
+        }
+        Ok((landed, refused))
     }
 
     /// Call only with pipeline-validated input. `prepare` never reads usage
@@ -155,7 +369,15 @@ impl Adapter {
         max_payload: usize,
     ) -> Result<Prepared> {
         let ch_project = input.claims.project.clone();
-        let batch_id = input.batch.batch_id.clone();
+        // The spelling the client sent is not the identity: `parse_str` folds
+        // hyphenated, 32-hex, braced and URN forms into one UUID, and the
+        // published `Nats-Msg-Id` is built from that canonical form. Keying
+        // retention and admission on the raw string would reserve a second
+        // spelling as a new request while JetStream drops its channels.
+        let batch_id = Uuid::parse_str(&input.batch.batch_id)
+            .map_err(|_| anyhow::anyhow!("malformed_batch"))?
+            .to_string();
+        let probe = input.batch.batch_id.clone();
         let timing_batch_id = batch_id.clone();
         let fingerprint_started = Instant::now();
         let fingerprint = logical_fingerprint(&input.batch, &input.claims)?;
@@ -183,12 +405,14 @@ impl Adapter {
                     "batch payload conflict"
                 );
                 self.rebuild(
+                    project,
                     input,
                     facts,
                     received_at,
                     max_payload,
                     Projection::Retained(retained),
                 )
+                .await
             }
             None => {
                 let request = RequestId::Batch(batch_id.clone());
@@ -197,13 +421,17 @@ impl Adapter {
                     .retained_variant(project, &ch_project, &request, fingerprint)
                     .await
                 {
-                    Some((charges, decision)) => self.rebuild(
-                        input,
-                        facts,
-                        received_at,
-                        max_payload,
-                        Projection::Recovered { charges, decision },
-                    ),
+                    Some((charges, decision)) => {
+                        self.rebuild(
+                            project,
+                            input,
+                            facts,
+                            received_at,
+                            max_payload,
+                            Projection::Recovered { charges, decision },
+                        )
+                        .await
+                    }
                     None => {
                         self.admit_new(
                             project,
@@ -214,6 +442,7 @@ impl Adapter {
                             max_payload,
                             fingerprint,
                             batch_id,
+                            probe,
                             now,
                         )
                         .await
@@ -248,8 +477,15 @@ impl Adapter {
         max_payload: usize,
         fingerprint: Fingerprint,
         batch_id: String,
+        probe: String,
         now: DateTime<Utc>,
     ) -> Result<Prepared> {
+        // Every request probes while the window is open. The shipped SDK
+        // replays a batch that left the page on unload still at attempt 1
+        // (delivery.ts mints it at 1; transport.ts increments only after a
+        // retryable fetch outcome, which the sendBeacon path never gets), so
+        // an attempt gate would store that replay a second time under the
+        // scoped id.
         let (limits, usage) = self.evaluator.projected(project, ch_project).await?;
         // A surviving reservation is the first attempt's charge for a logical
         // record, and it outlives both the record metadata and the retained
@@ -411,22 +647,34 @@ impl Adapter {
         if stripped {
             reasons.push(WarningReason::NetworkBodiesRemoved);
         }
-        // The projection that will be admitted is the one that would be
-        // published, so it must fit the NATS cap before any reservation.
-        pipeline::outbound(&channels, max_payload)
-            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
-        let mut decision = self
-            .evaluator
-            .admit(
-                project,
-                ch_project,
-                RequestId::Batch(batch_id.clone()),
-                fingerprint,
-                charges.clone(),
-            )
-            .await?;
+        // The size check runs before any reservation, and on every projection
+        // the ladder might publish: a body-bearing channel that does not fit
+        // the scoped header can still fit once the body is stripped, and a
+        // console channel the same way once it is dropped. This check stores
+        // nothing. The probe runs once, on the projection the ladder settles,
+        // so a marker can never claim the scoped id of a projection that is
+        // then stripped and published.
+        let probes = probe_spellings(None, &probe);
+        let size = size_spellings(&batch_id, &probes);
+        let mut sized = Self::fits(&channels, max_payload, &size)?;
+        let mut decision = if sized {
+            self.evaluator
+                .admit(
+                    project,
+                    ch_project,
+                    RequestId::Batch(batch_id.clone()),
+                    fingerprint,
+                    charges.clone(),
+                )
+                .await?
+        } else {
+            Decision::Rejected
+        };
         if decision == Decision::Rejected
-            && charges.iter().any(|charge| matches!(&charge.identity, Contribution::Network(id) if !reserved_network.contains_key(id)) && charge.amount.network_bytes > 0)
+            && charges.iter().any(|charge| {
+                matches!(&charge.identity, Contribution::Network(id) if !reserved_network.contains_key(id))
+                    && charge.amount.network_bytes > 0
+            })
         {
             reasons.push(WarningReason::NetworkBodiesRemoved);
             for record in &mut channels.network.records {
@@ -436,20 +684,24 @@ impl Adapter {
                 }
             }
             for charge in &mut charges {
-                if matches!(&charge.identity, Contribution::Network(id) if !reserved_network.contains_key(id)) {
+                if matches!(&charge.identity, Contribution::Network(id) if !reserved_network.contains_key(id))
+                {
                     charge.amount.network_bytes = 0;
                 }
             }
-            decision = self
-                .evaluator
-                .admit(
-                    project,
-                    ch_project,
-                    RequestId::Batch(batch_id.clone()),
-                    fingerprint,
-                    charges.clone(),
-                )
-                .await?;
+            sized = Self::fits(&channels, max_payload, &size)?;
+            if sized {
+                decision = self
+                    .evaluator
+                    .admit(
+                        project,
+                        ch_project,
+                        RequestId::Batch(batch_id.clone()),
+                        fingerprint,
+                        charges.clone(),
+                    )
+                    .await?;
+            }
         }
         if decision == Decision::Rejected
             && channels
@@ -471,6 +723,48 @@ impl Adapter {
                 .records
                 .retain(|record| record.kind != "console");
             charges.retain(|charge| !console.contains(&charge.identity));
+            sized = Self::fits(&channels, max_payload, &size)?;
+            if sized {
+                decision = self
+                    .evaluator
+                    .admit(
+                        project,
+                        ch_project,
+                        RequestId::Batch(batch_id.clone()),
+                        fingerprint,
+                        charges.clone(),
+                    )
+                    .await?;
+            }
+        }
+        // A settled projection that still does not fit is probed before it is
+        // answered: a copy an earlier attempt stored counts as landed, and the
+        // channels that fit publish. Nothing else is probed on admission, so
+        // no marker can claim the scoped id of a projection this request does
+        // not publish under. A projected rejection that fits publishes
+        // nothing and is not probed: its retry keeps the retained 429 even
+        // when a later attempt's serialization grows past the cap.
+        //
+        // An oversize channel no probe can prove is refused on its own: the
+        // batch is admitted and the channels that fit publish, and the handler
+        // answers 413 for the refused channel once their PubAcks land. A batch
+        // with nothing publishable is still refused before any reservation.
+        // With the lookup closed a fenced process refuses the whole batch, as
+        // it must: it cannot tell a stored copy from a missing one.
+        let mut landed = Vec::new();
+        let mut refused = Vec::new();
+        if decision == Decision::Rejected && !sized {
+            let messages = pipeline::outbound(&channels, max_payload, &size)
+                .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+            let open = self.probe_handle().is_some();
+            let (found, denied) = self
+                .preflight_sizes(ch_project, &messages, max_payload, &size, open, false)
+                .await?;
+            if !denied.is_empty() && (!open || denied.len() == messages.len()) {
+                anyhow::bail!("payload_too_large");
+            }
+            landed = found;
+            refused = denied;
             decision = self
                 .evaluator
                 .admit(
@@ -491,6 +785,10 @@ impl Adapter {
             charges,
             reasons,
             received_at,
+            probe: Some(probes),
+            spellings: size,
+            landed,
+            refused,
         };
         records.push(Entry {
             key: Key::batch(project, ch_project, &batch_id),
@@ -500,6 +798,8 @@ impl Adapter {
                 charges: prepared.charges.clone(),
                 reasons: prepared.reasons.clone(),
                 received_at,
+                published: false,
+                probe_spelling: probe,
             }),
             expires: now + RETENTION,
         });
@@ -511,22 +811,42 @@ impl Adapter {
     /// normalized again so its attempt, enrichment and bodies come from this
     /// delivery, while the projection (dropped records, stripped bodies),
     /// charges, days, record timestamps and decision stay as first admitted.
-    fn rebuild(
+    async fn rebuild(
         &self,
+        project: Uuid,
         input: Validated,
         facts: RequestFacts<'_>,
         received_at: DateTime<Utc>,
         max_payload: usize,
         projection: Projection,
     ) -> Result<Prepared> {
-        let (charges, decision, reasons, received_at) = match projection {
-            Projection::Retained(retained) => (
-                retained.charges,
-                retained.decision,
-                Some(retained.reasons),
-                retained.received_at,
-            ),
-            Projection::Recovered { charges, decision } => (charges, decision, None, received_at),
+        let request = input.batch.batch_id.clone();
+        // See `admit_new`: the probe is not gated on the attempt. The shipped
+        // SDK replays an unload batch still at attempt 1, and a pre-scoping
+        // copy stored for it must be found.
+        let (charges, decision, reasons, received_at, wanted, admitted) = match projection {
+            Projection::Retained(retained) => {
+                // A retained acceptance published in full needs no lookup: every
+                // channel is held under its scoped id. Otherwise the spelling it
+                // was admitted under is probed beside the canonical and the
+                // request's spelling.
+                let wanted = !retained.published;
+                (
+                    retained.charges,
+                    retained.decision,
+                    Some(retained.reasons),
+                    retained.received_at,
+                    wanted,
+                    Some(retained.probe_spelling),
+                )
+            }
+            // Recovered after eviction: nothing records which spelling the
+            // acceptance's pre-scoping copies used. The canonical and this
+            // request's spelling are both probed, which covers a legacy copy
+            // stored in either form.
+            Projection::Recovered { charges, decision } => {
+                (charges, decision, None, received_at, true, None)
+            }
         };
         let by_identity: HashMap<_, _> = charges
             .iter()
@@ -566,6 +886,8 @@ impl Adapter {
         let mut channels = input
             .normalize_retained(facts, received_at)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+        let spellings = probe_spellings(admitted.as_deref(), &request);
+        let probe = wanted.then(|| spellings.clone());
         // Only the adapter's own entry carries the first attempt's reasons.
         // A recovered projection re-derives them from what it drops.
         let reasons =
@@ -575,14 +897,82 @@ impl Adapter {
             kept == by_identity.len(),
             "retained batch cannot be rebuilt"
         );
-        pipeline::outbound(&channels, max_payload)
+        let size = size_spellings(&channels.events.batch_id, &spellings);
+        let messages = pipeline::outbound(&channels, max_payload, &size)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+        // A rejected batch publishes nothing, so a retry whose serialization
+        // has grown past the cap still returns the retained 429 and is never
+        // probed.
+        //
+        // A channel whose PubAck was recorded is stored whatever its current
+        // serialization, so it is landed without a probe: a partially
+        // published acceptance still answers its retry, even after the probe
+        // window has closed. The remaining oversize channels are probed, so a
+        // copy stored under a pre-scoping id or under the scoped id of an
+        // earlier attempt is landed instead of refused 413.
+        //
+        // A published acceptance stored every channel, so every one of them is
+        // landed: the retry claims the scoped ids instead of publishing their
+        // data again. That keeps a retry's 200 truthful: each channel has a
+        // recorded PubAck, and the claim trusts neither a duplicate
+        // acknowledgement nor a probe for data it does not publish.
+        let mut landed = Vec::new();
+        for message in &messages {
+            if pipeline::check_publishable(message.payload.len(), &message.msg_id, max_payload)
+                .is_ok()
+            {
+                continue;
+            }
+            let identities = channel_identities(&charges, message.kind);
+            if self
+                .evaluator
+                .channel_stored(project, &channels.events.project_id, &identities)
+                .await
+            {
+                landed.push(message.kind);
+            }
+        }
+        let mut refused = Vec::new();
+        if decision != Decision::Rejected && wanted {
+            let open = self.probe_handle().is_some();
+            let pending: Vec<_> = messages
+                .iter()
+                .filter(|message| !landed.contains(&message.kind))
+                .cloned()
+                .collect();
+            let (mut found, denied) = self
+                .preflight_sizes(
+                    &channels.events.project_id,
+                    &pending,
+                    max_payload,
+                    &size,
+                    open,
+                    true,
+                )
+                .await?;
+            // A fenced process cannot prove a stored copy, so it keeps the
+            // post-window answer: the whole retry is refused before anything
+            // publishes.
+            if !open && !denied.is_empty() {
+                anyhow::bail!("payload_too_large");
+            }
+            landed.append(&mut found);
+            refused = denied;
+        } else if decision != Decision::Rejected {
+            // The retained acceptance was published in full: every channel is
+            // stored and landed.
+            landed = messages.iter().map(|message| message.kind).collect();
+        }
         Ok(Prepared {
             channels,
             decision,
             charges,
             reasons,
             received_at,
+            probe,
+            spellings: size,
+            landed,
+            refused,
         })
     }
 
@@ -593,27 +983,96 @@ impl Adapter {
     /// is reported on the acknowledgement, so only this order leaves every
     /// later channel proven unattempted. A definite failure is terminal and
     /// rejects the whole retry.
+    ///
+    /// `legacy_stream` is the stream a retried batch's pre-scoping message ids
+    /// are looked up in before publishing. The ingest process supplies it while
+    /// a pre-scoping copy can still be in the duplicate window. `Prepared::probe`
+    /// names the spellings those ids use, and is none once every channel of the
+    /// acceptance is held under its scoped id.
+    ///
+    /// Every unheld channel of the acceptance is looked up in one wave before
+    /// the serial data publications: the markers of all channels and spellings
+    /// go out together, so the lookup costs one acknowledgement round trip
+    /// instead of one per channel and spelling. Probes publish only on the
+    /// migration subject, so they do not weaken the proven-unattempted order
+    /// below; a wave failure leaves every data channel unattempted.
     pub async fn publish(
         &self,
         project: Uuid,
         batch: &Prepared,
         js: &async_nats::jetstream::Context,
         max_payload: usize,
+        legacy_stream: Option<&async_nats::jetstream::stream::Stream>,
     ) -> Result<()> {
-        for message in self.outbound(project, batch, max_payload).await? {
+        let probe = batch.probe.as_deref().zip(legacy_stream);
+        let messages = self.outbound(project, batch, max_payload).await?;
+        let mut found = Vec::new();
+        if let Some((spellings, stream)) = probe {
+            let mut lookups = Vec::new();
+            for message in &messages {
+                if batch.landed.contains(&message.kind) || batch.refused.contains(&message.kind) {
+                    continue;
+                }
+                let project_id = batch.channels.project_id.clone();
+                let subject = turmeric_protocol::ingest_subject(&project_id, message.kind);
+                let ids: Vec<String> = spellings
+                    .iter()
+                    .map(|spelling| pipeline::legacy_msg_id(spelling, message.kind))
+                    .collect();
+                let kind = message.kind;
+                lookups.push(async move {
+                    pipeline::probe_legacy(js, stream, &project_id, &subject, &ids)
+                        .await
+                        .map(|landed| (kind, landed))
+                });
+            }
+            for result in futures_util::future::join_all(lookups).await {
+                let (kind, landed) = result?;
+                if landed {
+                    found.push(kind);
+                }
+            }
+        }
+        for message in messages {
+            if batch.refused.contains(&message.kind) {
+                // No probe could prove this channel stored and its scoped
+                // header cannot fit, so it is not published. Its reservation
+                // keeps the outcome unset: the channel is neither proved
+                // stored nor proved unattempted.
+                continue;
+            }
+            if batch.landed.contains(&message.kind) || found.contains(&message.kind) {
+                // The channel is already stored, under a pre-scoping id or
+                // its scoped one, and cannot fit the scoped header in its
+                // current serialization. Claiming its scoped id keeps a later
+                // or concurrent publish from storing a second copy; the data
+                // it deduplicates is proven stored above.
+                pipeline::publish_marker(js, &batch.channels.project_id, &message.msg_id).await?;
+                self.finish(project, batch, message.kind, Outcome::Published)
+                    .await?;
+                continue;
+            }
             self.finish(project, batch, message.kind, Outcome::Ambiguous)
                 .await?;
-            let mut headers = async_nats::HeaderMap::new();
-            headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
-            js.publish_with_headers(
+            pipeline::publish_scoped(
+                js,
                 turmeric_protocol::ingest_subject(&batch.channels.project_id, message.kind),
-                headers,
-                message.payload.into(),
+                &message,
+                max_payload,
             )
-            .await?
             .await?;
             self.finish(project, batch, message.kind, Outcome::Published)
                 .await?;
+        }
+        // A batch with a refused channel is not published in full: a retry
+        // must probe again and repeat the refusal instead of being treated as
+        // an acknowledged acceptance.
+        if batch.refused.is_empty() {
+            self.retention.mark_batch_published(&Key::batch(
+                project,
+                &batch.channels.project_id,
+                batch.batch_id(),
+            ));
         }
         Ok(())
     }
@@ -631,7 +1090,7 @@ impl Adapter {
             self.publishable(project, batch).await,
             "batch is not publishable"
         );
-        pipeline::outbound(&batch.channels, max_payload)
+        pipeline::outbound(&batch.channels, max_payload, &batch.spellings)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))
     }
 
@@ -646,7 +1105,7 @@ impl Adapter {
         outcome: Outcome,
     ) -> Result<()> {
         ensure!(batch.decision == Decision::Accepted, "batch was rejected");
-        let identities = channel_identities(batch, channel);
+        let identities = channel_identities(&batch.charges, channel);
         if identities.is_empty() {
             return Ok(());
         }
@@ -672,9 +1131,8 @@ impl Adapter {
     }
 }
 
-fn channel_identities(batch: &Prepared, channel: SubjectKind) -> Vec<(Contribution, NaiveDate)> {
-    batch
-        .charges
+fn channel_identities(charges: &[Charge], channel: SubjectKind) -> Vec<(Contribution, NaiveDate)> {
+    charges
         .iter()
         .filter(|charge| {
             matches!(
@@ -919,7 +1377,9 @@ fn logical_fingerprint(batch: &Batch, claims: &Claims) -> Result<Fingerprint> {
             *ts = batch.sent_at.clone();
         }
     }
-    let channels = normalize::normalize_batch(batch, claims, RequestFacts::default(), epoch)?;
+    let channels =
+        crate::pipeline::normalize_checked(batch, claims, RequestFacts::default(), epoch)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
     let mut records = [
         serde_json::to_value(&channels.events.events)?,
         serde_json::to_value(&channels.network.records)?,
@@ -1045,7 +1505,7 @@ mod tests {
         let adapter = Adapter::new(evaluator, clock, retention.clone());
         let marker = "plaintext-marker-4a8ff1";
         let body = json!({
-            "batch_id": "b", "sent_at": at.to_rfc3339(), "attempt": 1,
+            "batch_id": "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14", "sent_at": at.to_rfc3339(), "attempt": 1,
             "sdk": {"name": "test", "version": "1"},
             "events": [{
                 "uuid": Uuid::new_v4(), "event": marker, "ts": at.to_rfc3339(),
@@ -1077,5 +1537,145 @@ mod tests {
         assert!(retention.retained_bytes() > 0);
         let dump = retention.debug_entries().join("\n");
         assert!(!dump.contains(marker), "retained payload escaped: {dump}");
+    }
+
+    #[test]
+    fn probed_spellings_are_the_ones_the_client_sent() {
+        let canonical = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+        let simple = "1b4e28ba2fa111d2883f0016d3cca427";
+        // A fresh canonical request probes only itself: guessing the other
+        // forms would store a marker per channel for every batch.
+        assert_eq!(probe_spellings(None, canonical), vec![canonical]);
+        // A 32-hex request probes the form its pre-upgrade copy was stored under.
+        assert_eq!(probe_spellings(None, simple), vec![simple]);
+        // A colon-bearing request is not probed: its marker can name another
+        // project's warning id. Braces carry no colon, so they are probed.
+        assert!(probe_spellings(None, &format!("urn:uuid:{canonical}")).is_empty());
+        assert_eq!(
+            probe_spellings(None, &format!("{{{canonical}}}")),
+            vec![format!("{{{canonical}}}")]
+        );
+        // A retained acceptance also probes the spelling it was admitted under,
+        // and a repeat collapses.
+        assert_eq!(
+            probe_spellings(Some(simple), canonical),
+            vec![simple, canonical]
+        );
+        assert_eq!(probe_spellings(Some(canonical), canonical), vec![canonical]);
+        // A raw string carrying a project and a warning suffix must never be
+        // probed: its marker would be named like another project's warning.
+        let hostile = "victim:1b4e28ba-2fa1-11d2-883f-0016d3cca427:events:events_rejected";
+        let spellings = probe_spellings(Some(hostile), hostile);
+        assert!(spellings.is_empty());
+    }
+
+    #[test]
+    fn size_probe_spellings_cover_the_canonical_forms() {
+        let canonical = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+        let simple = "1b4e28ba2fa111d2883f0016d3cca427";
+        let upper = canonical.to_uppercase();
+        let braced = format!("{{{canonical}}}");
+        // The canonical lowercase forms, plus the uppercase hyphenated
+        // variant. Case variants beyond that are not generated on purpose:
+        // the set is bounded, and a miss refuses only the oversize channel.
+        let spellings = size_spellings(canonical, &[simple.to_owned()]);
+        assert_eq!(spellings[0], canonical);
+        for spelling in [&upper, &simple.to_owned(), &braced] {
+            assert!(
+                spellings.contains(spelling),
+                "{spelling} is not probed: {spellings:?}"
+            );
+        }
+        assert_eq!(
+            spellings.iter().filter(|seen| *seen == canonical).count(),
+            1,
+            "a repeated spelling is probed once"
+        );
+        // The URN form stays unprobed: its marker can name project `urn`'s
+        // warning id.
+        let urn = format!("urn:uuid:{canonical}");
+        let spellings = size_spellings(canonical, &[urn]);
+        assert!(
+            spellings.iter().all(|seen| !seen.contains(':')),
+            "a colon-bearing spelling was probed: {spellings:?}"
+        );
+    }
+
+    #[test]
+    fn the_size_probe_does_not_enumerate_case_variants() {
+        let canonical = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+        let upper = canonical.to_uppercase();
+        let mixed = format!("{}{}", upper[..8].to_lowercase(), &upper[8..]);
+        let upper_simple = canonical.replace('-', "").to_uppercase();
+        let spellings = size_spellings(canonical, &[]);
+        assert!(
+            !spellings.contains(&mixed),
+            "the probe is bounded; mixed case is not a probed form: {spellings:?}"
+        );
+        assert!(
+            !spellings.contains(&upper_simple),
+            "the probe is bounded; uppercase 32-hex is not a probed form: {spellings:?}"
+        );
+    }
+
+    #[test]
+    fn a_probe_id_cannot_name_a_warning_or_a_scoped_channel() {
+        use turmeric_protocol::warnings::{IngestionWarning, WarningChannel};
+
+        let batch = Uuid::parse_str("1b4e28ba-2fa1-11d2-883f-0016d3cca427").unwrap();
+        let project = "victim";
+        // The URN form is the one that collides: `urn:uuid:<V>:events` is the
+        // warning id of project `urn`. It must not be probed at all.
+        let urn = format!("urn:uuid:{batch}");
+        let spellings = probe_spellings(Some(urn.as_str()), &urn);
+        assert!(
+            !spellings.iter().any(|seen| seen.contains(':')),
+            "a colon-bearing spelling was probed: {spellings:?}"
+        );
+        let warnings: Vec<String> = [
+            (WarningChannel::Events, WarningReason::EventsRejected),
+            (WarningChannel::Network, WarningReason::NetworkBodiesRemoved),
+            (WarningChannel::Console, WarningReason::ConsoleDropped),
+            (WarningChannel::Replay, WarningReason::ReplayDisabled),
+        ]
+        .into_iter()
+        .map(|(channel, reason)| {
+            IngestionWarning {
+                project_id: project.to_owned(),
+                ts: Utc::now(),
+                channel,
+                reason,
+                batch_id: batch,
+            }
+            .message_id()
+        })
+        .collect();
+        let scoped: Vec<String> = [
+            SubjectKind::Events,
+            SubjectKind::Network,
+            SubjectKind::Errors,
+            SubjectKind::Vitals,
+        ]
+        .into_iter()
+        .map(|kind| format!("{project}:{batch}:{}:v2", kind.as_str()))
+        .collect();
+        for spelling in &spellings {
+            for kind in [
+                SubjectKind::Events,
+                SubjectKind::Network,
+                SubjectKind::Errors,
+                SubjectKind::Vitals,
+            ] {
+                let probe = crate::pipeline::legacy_msg_id(spelling, kind);
+                assert!(
+                    !warnings.iter().any(|id| id == &probe),
+                    "{probe} claims a warning id"
+                );
+                assert!(
+                    !scoped.iter().any(|id| id == &probe),
+                    "{probe} claims a scoped id"
+                );
+            }
+        }
     }
 }

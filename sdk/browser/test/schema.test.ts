@@ -47,7 +47,7 @@ describe("SDK-built batches conform to spec/wire.schema.json", () => {
 
   test("a batch with attempt 0 is rejected by the schema's uint32 minimum", async () => {
     const validate = await loadValidator();
-    const invalid = { batch_id: "b", sent_at: "t", attempt: 0, sdk: { name: "n", version: "v" }, events: [] };
+    const invalid = { batch_id: "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14", sent_at: "t", attempt: 0, sdk: { name: "n", version: "v" }, events: [] };
     expect(validate(invalid)).toBe(false);
     expect(validate.errors?.map((e) => e.message)).toEqual(["must be >= 1"]);
   });

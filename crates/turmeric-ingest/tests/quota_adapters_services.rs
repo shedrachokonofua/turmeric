@@ -440,7 +440,7 @@ async fn batch_and_replay_share_project_day_accounting() {
     )
     .await;
     let event_one = Uuid::new_v4();
-    let batch_one = format!("b-{suffix}");
+    let batch_one = Uuid::new_v4().to_string();
     let (batch_prepared, replay_prepared) = tokio::join!(
         batches.prepare(
             project,
@@ -475,7 +475,7 @@ async fn batch_and_replay_share_project_day_accounting() {
         Decision::Rejected
     );
     let event_two = Uuid::new_v4();
-    let batch_two = format!("bb-{suffix}");
+    let batch_two = Uuid::new_v4().to_string();
     assert_eq!(
         batches
             .prepare(
@@ -566,7 +566,7 @@ async fn batch_and_replay_share_project_day_accounting() {
         Decision::Rejected
     );
     let event_three = Uuid::new_v4();
-    let batch_three = format!("bbb-{suffix}");
+    let batch_three = Uuid::new_v4().to_string();
     let prepared_three = batches
         .prepare(
             project,
@@ -579,7 +579,7 @@ async fn batch_and_replay_share_project_day_accounting() {
         .unwrap();
     assert_eq!(prepared_three.decision(), Decision::Accepted);
     let event_four = Uuid::new_v4();
-    let batch_four = format!("bbbb-{suffix}");
+    let batch_four = Uuid::new_v4().to_string();
     assert_eq!(
         batches
             .prepare(
@@ -617,7 +617,7 @@ async fn batch_and_replay_share_project_day_accounting() {
                 project,
                 batch::validated(
                     &ch,
-                    &format!("bbbbb-{suffix}"),
+                    &batch::batch_uuid(&format!("bbbbb-{suffix}")),
                     event_five,
                     "a",
                     start,
@@ -673,11 +673,11 @@ async fn batch_and_replay_share_project_day_accounting() {
 
     // Batch publication and its real event row retire only the events
     // residual; the replay residual stays until the chunk stores.
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
     batches
-        .publish(project, &batch_prepared, &js, 65536)
+        .publish(project, &batch_prepared, &js, 65536, Some(&stream))
         .await
         .unwrap();
-    let stream = js.get_stream(STREAM_NAME).await.unwrap();
     let subject = turmeric_protocol::ingest_subject(&ch, SubjectKind::Events);
     let stored = stream
         .get_last_raw_message_by_subject(&subject)
@@ -688,7 +688,7 @@ async fn batch_and_replay_share_project_day_accounting() {
             .headers
             .get("Nats-Msg-Id")
             .map(|value| value.as_str()),
-        Some(format!("{batch_one}:events").as_str())
+        Some(format!("{ch}:{batch_one}:events:v2").as_str())
     );
     insert_event(
         &clickhouse,

@@ -153,6 +153,13 @@ pub fn batch(
     })
 }
 
+/// Wire batch ids must be UUIDs, so a test label maps to the UUIDv5 of its
+/// bytes: the same label keeps one batch identity across retries and different
+/// labels differ. Services tests build run-unique ids instead.
+pub fn batch_uuid(label: &str) -> String {
+    Uuid::new_v5(&Uuid::nil(), label.as_bytes()).to_string()
+}
+
 pub fn validated(
     project: &str,
     batch_id: &str,
@@ -193,7 +200,7 @@ pub fn validated_wire(
         "s",
         received,
         batch(
-            batch_id,
+            &batch_uuid(batch_id),
             sent,
             attempt,
             vec![event(id, wire_ts, name)],

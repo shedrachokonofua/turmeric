@@ -683,7 +683,9 @@ impl Evaluator {
     /// Records one contribution/day's publication outcome. A moved retry
     /// never releases another day's residual. Mark PubAck-confirmed records
     /// `Published`, uncertain attempts `Ambiguous`, and only proven unattempted
-    /// publications `DefiniteFailure`.
+    /// publications `DefiniteFailure`. `Published` is monotonic: a later
+    /// attempt that lost its own acknowledgement cannot un-store data the
+    /// first one proved stored, so `Ambiguous` never overwrites it.
     pub async fn finish(
         &self,
         id: Uuid,
@@ -706,6 +708,9 @@ impl Evaluator {
             (Some(_), Outcome::DefiniteFailure) => {
                 bail!("a publication attempt cannot become a definite failure")
             }
+            // The channel's PubAck was observed; a retry that cannot prove its
+            // own outcome must not erase that proof.
+            (Some(Outcome::Published), Outcome::Ambiguous) => return Ok(()),
             _ => {}
         }
         let (previous, next) = {
@@ -745,6 +750,9 @@ impl Evaluator {
                 (Some(_), Outcome::DefiniteFailure) => {
                     bail!("a publication attempt cannot become a definite failure")
                 }
+                // `Published` is monotonic here too: a retry that lost its own
+                // acknowledgement keeps the proof the first one recorded.
+                (Some(Outcome::Published), Outcome::Ambiguous) => {}
                 _ => {}
             }
         }
@@ -753,7 +761,10 @@ impl Evaluator {
                 .reservations
                 .get_mut(&(identity.clone(), *day))
                 .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
-            if reservation.outcome == Some(Outcome::DefiniteFailure) {
+            if reservation.outcome == Some(Outcome::DefiniteFailure)
+                || (reservation.outcome == Some(Outcome::Published)
+                    && outcome == Outcome::Ambiguous)
+            {
                 continue;
             }
             let (previous, next) = {
@@ -783,6 +794,30 @@ impl Evaluator {
                 .reservations
                 .get(&(identity.clone(), *day))
                 .is_some_and(|reservation| reservation.outcome != Some(Outcome::DefiniteFailure))
+        })
+    }
+
+    /// Whether every identity of one channel is PubAck-confirmed stored.
+    ///
+    /// A channel that reached `Published` needs no probe: its scoped message is
+    /// in the stream, so a retry whose serialization has since grown past the
+    /// cap counts it as landed even after the probe window has closed.
+    pub async fn channel_stored(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identities: &[(Contribution, NaiveDate)],
+    ) -> bool {
+        if identities.is_empty() {
+            return false;
+        }
+        let project = self.project(id, ch_project).await;
+        let state = project.state.lock().await;
+        identities.iter().all(|(identity, day)| {
+            state
+                .reservations
+                .get(&(identity.clone(), *day))
+                .is_some_and(|reservation| reservation.outcome == Some(Outcome::Published))
         })
     }
 

@@ -40,4 +40,4 @@ turmeric-api.workspace = true
 sqlx.workspace = true
 clickhouse.workspace = true
 turmeric-store.workspace = true
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "v5"] }

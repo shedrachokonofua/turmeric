@@ -107,6 +107,7 @@ async fn state() -> Option<AppState> {
         quota,
         batch_gate: Default::default(),
         replay_quota,
+        legacy_probe: Arc::new(std::sync::Mutex::new(None)),
     })
 }
 
@@ -415,9 +416,15 @@ async fn blocking_state() -> Option<(AppState, BlockingSource)> {
     Some((state, source))
 }
 
-fn empty_batch(batch_id: &str) -> String {
+/// The wire contract fixes `batch_id` to a UUID (spec §7 step 2), so a fixture
+/// label becomes a stable UUID: distinct labels stay distinct batch identities.
+fn batch_uuid(label: &str) -> String {
+    Uuid::new_v5(&Uuid::nil(), label.as_bytes()).to_string()
+}
+
+fn empty_batch(label: &str) -> String {
     serde_json::json!({
-        "batch_id": batch_id,
+        "batch_id": batch_uuid(label),
         "sent_at": chrono::Utc::now().to_rfc3339(),
         "attempt": 1,
         "sdk": {"name": "turmeric-js", "version": "0.1.0"},
@@ -426,9 +433,9 @@ fn empty_batch(batch_id: &str) -> String {
     .to_string()
 }
 
-fn event_batch(batch_id: &str) -> String {
+fn event_batch(label: &str) -> String {
     serde_json::json!({
-        "batch_id": batch_id,
+        "batch_id": batch_uuid(label),
         "sent_at": chrono::Utc::now().to_rfc3339(),
         "attempt": 1,
         "sdk": {"name": "turmeric-js", "version": "0.1.0"},

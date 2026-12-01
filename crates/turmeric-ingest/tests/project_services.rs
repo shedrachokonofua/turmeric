@@ -249,6 +249,7 @@ async fn project_keys_origins_and_ttl() {
         replay: None,
         quota,
         replay_quota,
+        legacy_probe: Arc::new(std::sync::Mutex::new(None)),
         batch_gate: Default::default(),
     };
     let app = router(state.clone());

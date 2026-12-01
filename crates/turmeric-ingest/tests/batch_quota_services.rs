@@ -1,6 +1,7 @@
 #[path = "batch_quota_support/mod.rs"]
 mod batch;
 use chrono::{Duration, Utc};
+use futures_util::TryStreamExt;
 use serde_json::Value;
 use std::sync::Arc;
 use turmeric_control::{Actor, AuditFilter, Control, NewProject, ProjectPatch, ProjectSettings};
@@ -66,7 +67,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     let ch = created.project.ch_project_id;
     // The stream outlives the test; a fresh batch id keeps this run's message
     // ids out of the 24 h duplicate window of an earlier run.
-    let batch = format!("b-{suffix}");
+    let batch = Uuid::new_v4().to_string();
     let now = Utc::now();
     let clock = Arc::new(batch::Time(std::sync::atomic::AtomicI64::new(
         now.timestamp(),
@@ -114,10 +115,11 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     evaluator.refresh(project, &ch).await.unwrap();
     assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.events, 1);
     let reject_id = Uuid::new_v4();
+    let rejected_batch = Uuid::new_v4().to_string();
     let rejected = adapter
         .prepare(
             project,
-            batch::validated(&ch, "r", reject_id, "a", now, now, 1),
+            batch::validated(&ch, &rejected_batch, reject_id, "a", now, now, 1),
             RequestFacts::default(),
             now,
             65536,
@@ -127,7 +129,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     assert_eq!(rejected.decision(), Decision::Rejected);
     assert!(
         adapter
-            .publish(project, &rejected, &js, 65536)
+            .publish(project, &rejected, &js, 65536, None)
             .await
             .is_err()
     );
@@ -149,7 +151,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
         adapter
             .prepare(
                 project,
-                batch::validated(&ch, "repacked", id, "changed", now, now, 1),
+                batch::validated(&ch, &Uuid::new_v4().to_string(), id, "changed", now, now, 1),
                 RequestFacts::default(),
                 now,
                 65536
@@ -157,17 +159,17 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
             .await
             .is_err()
     );
+    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.unwrap();
     adapter
-        .publish(project, &accepted, &js, 65536)
+        .publish(project, &accepted, &js, 65536, Some(&stream))
         .await
         .unwrap();
-    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.unwrap();
     let subject = turmeric_protocol::ingest_subject(&ch, SubjectKind::Events);
     let stored = stream
         .get_last_raw_message_by_subject(&subject)
         .await
         .unwrap();
-    let message_id = format!("{batch}:events");
+    let message_id = format!("{ch}:{batch}:events:v2");
     assert_eq!(
         stored
             .headers
@@ -203,7 +205,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     let retry = adapter
         .prepare(
             project,
-            batch::validated(&ch, "r", reject_id, "a", now, clock.now(), 2),
+            batch::validated(&ch, &rejected_batch, reject_id, "a", now, clock.now(), 2),
             RequestFacts::default(),
             clock.now(),
             65536,
@@ -259,7 +261,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     let mut exception = batch::error(Uuid::new_v4(), now);
     exception["kind"] = Value::String("exception".into());
     let degraded_body = batch::batch(
-        &format!("degraded-{suffix}"),
+        &Uuid::new_v4().to_string(),
         now,
         1,
         vec![batch::event(Uuid::new_v4(), now, "kept")],
@@ -301,9 +303,13 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     );
     assert_eq!(first.channels().errors.records.len(), 1);
     assert_eq!(first.channels().errors.records[0].kind, "exception");
-    adapter.publish(project, &first, &js, 65536).await.unwrap();
+    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.unwrap();
+    adapter
+        .publish(project, &first, &js, 65536, Some(&stream))
+        .await
+        .unwrap();
     let mut body_only = degraded_body.clone();
-    body_only["batch_id"] = Value::String(format!("body-only-{suffix}"));
+    body_only["batch_id"] = Value::String(Uuid::new_v4().to_string());
     body_only["events"] = serde_json::json!([]);
     body_only["errors"] = serde_json::json!([]);
     body_only["network"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
@@ -349,7 +355,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     assert_eq!(retained.channels(), first.channels());
     assert_eq!(retained.reasons(), first.reasons());
     let mut rejected_body = degraded_body.clone();
-    rejected_body["batch_id"] = Value::String(format!("final-{suffix}"));
+    rejected_body["batch_id"] = Value::String(Uuid::new_v4().to_string());
     rejected_body["events"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
     rejected_body["network"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
     rejected_body["errors"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
@@ -462,16 +468,18 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
         .unwrap();
     let same_project = same.project.id;
     let same_ch = same.project.ch_project_id;
+    let same_batch = Uuid::new_v4().to_string();
     let event = Uuid::new_v4();
     let mut tasks = Vec::new();
     for _ in 0..4 {
         let adapter = adapter.clone();
+        let batch = same_batch.clone();
         let ch = same_ch.clone();
         tasks.push(tokio::spawn(async move {
             adapter
                 .prepare(
                     same_project,
-                    batch::validated(&ch, "same", event, "a", start, start, 1),
+                    batch::validated(&ch, batch.as_str(), event, "a", start, start, 1),
                     RequestFacts::default(),
                     start,
                     65536,
@@ -550,7 +558,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         .unwrap();
     let project = created.project.id;
     let ch = created.project.ch_project_id;
-    let multi = format!("multi-{suffix}");
+    let multi = Uuid::new_v4().to_string();
     let now = Utc::now();
     let clock = Arc::new(batch::Time(std::sync::atomic::AtomicI64::new(
         now.timestamp(),
@@ -589,11 +597,11 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         .await
         .unwrap();
     assert_eq!(published.decision(), Decision::Accepted);
+    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.unwrap();
     adapter
-        .publish(project, &published, &js, 65536)
+        .publish(project, &published, &js, 65536, Some(&stream))
         .await
         .unwrap();
-    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.unwrap();
     for kind in [
         SubjectKind::Events,
         SubjectKind::Network,
@@ -604,7 +612,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             .get_last_raw_message_by_subject(&subject)
             .await
             .unwrap();
-        let message_id = format!("{multi}:{}", kind.as_str());
+        let message_id = format!("{ch}:{multi}:{}:v2", kind.as_str());
         assert_eq!(
             stored
                 .headers
@@ -650,10 +658,11 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             })
             .await
             .unwrap();
+        let partial_id = Uuid::new_v4().to_string();
         let partial = adapter
             .prepare(
                 project,
-                channels("partial"),
+                channels(&partial_id),
                 RequestFacts::default(),
                 now,
                 65536,
@@ -663,7 +672,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         // Events land, network has no stream and fails, errors are never sent.
         assert!(
             adapter
-                .publish(project, &partial, &failing, 65536)
+                .publish(project, &partial, &failing, 65536, None)
                 .await
                 .is_err()
         );
@@ -673,7 +682,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             .await
             .unwrap();
         let payload: Value = serde_json::from_slice(&stored.payload).unwrap();
-        assert_eq!(payload["batch_id"], "partial");
+        assert_eq!(payload["batch_id"], partial_id);
         assert!(
             adapter
                 .finish(
@@ -709,7 +718,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         assert!(!adapter.publishable(project, &partial).await);
         assert!(
             adapter
-                .publish(project, &partial, &failing, 65536)
+                .publish(project, &partial, &failing, 65536, None)
                 .await
                 .is_err()
         );
@@ -724,19 +733,22 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             })
             .await
             .unwrap();
+        let lost_id = Uuid::new_v4().to_string();
         let lost = adapter
             .prepare(
                 project,
-                channels("lost-ack"),
+                channels(&lost_id),
                 RequestFacts::default(),
                 now,
                 65536,
             )
             .await
             .unwrap();
+        // The lookup is disabled on a fresh stream, as the ingest process
+        // does, and a `no_ack` stream still stores the channel.
         assert!(
             adapter
-                .publish(project, &lost, &failing, 65536)
+                .publish(project, &lost, &failing, 65536, None)
                 .await
                 .is_err()
         );
@@ -745,7 +757,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             .await
             .unwrap();
         let payload: Value = serde_json::from_slice(&stored.payload).unwrap();
-        assert_eq!(payload["batch_id"], "lost-ack");
+        assert_eq!(payload["batch_id"], lost_id);
         assert!(adapter.publishable(project, &lost).await);
         assert!(
             adapter
@@ -834,7 +846,7 @@ async fn batch_adapter_utc_reset_keeps_late_records_on_their_day() {
     let late = adapter
         .prepare(
             project,
-            batch::validated(&ch, "late", id, "a", start, start, 1),
+            batch::validated(&ch, &Uuid::new_v4().to_string(), id, "a", start, start, 1),
             RequestFacts::default(),
             start,
             65536,
@@ -855,7 +867,7 @@ async fn batch_adapter_utc_reset_keeps_late_records_on_their_day() {
     let repacked = adapter
         .prepare(
             project,
-            batch::validated(&ch, "repacked", id, "a", after, after, 1),
+            batch::validated(&ch, &Uuid::new_v4().to_string(), id, "a", after, after, 1),
             RequestFacts::default(),
             after,
             65536,
@@ -868,7 +880,15 @@ async fn batch_adapter_utc_reset_keeps_late_records_on_their_day() {
     let fresh = adapter
         .prepare(
             project,
-            batch::validated(&ch, "fresh", fresh_id, "a", after, after, 1),
+            batch::validated(
+                &ch,
+                &Uuid::new_v4().to_string(),
+                fresh_id,
+                "a",
+                after,
+                after,
+                1,
+            ),
             RequestFacts::default(),
             after,
             65536,
@@ -884,4 +904,388 @@ async fn batch_adapter_utc_reset_keeps_late_records_on_their_day() {
     println!(
         "batch adapter: UTC reset; retained late ts stays on day D; day D+1 admits and counts only its own event"
     );
+}
+
+/// `Published` is monotonic: a retry marks every channel it is about to
+/// republish `Ambiguous`, and when its own acknowledgement is lost that mark
+/// used to erase the proof of an earlier PubAck. The retry then could not tell
+/// the channel was stored: with the serialization grown past a smaller cap and
+/// the probe window closed (retention outlives it), the whole retry was
+/// refused 413 and the batch's remaining channel was never published. The
+/// proof must survive, so the retry recovers: the acknowledged channel is not
+/// duplicated and the remaining channel stores once.
+#[tokio::test]
+async fn a_lost_later_ack_cannot_unstore_an_acknowledged_channel() {
+    let Ok(url) = std::env::var("TURMERIC_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let control = Control::connect(&url).await.unwrap();
+    control.migrate().await.unwrap();
+    let clickhouse =
+        clickhouse::Client::default().with_url(std::env::var("TURMERIC_CLICKHOUSE_URL").unwrap());
+    turmeric_store::migrate(&clickhouse, &control)
+        .await
+        .unwrap();
+    let client = async_nats::connect(std::env::var("TURMERIC_NATS_URL").unwrap())
+        .await
+        .unwrap();
+    let js = async_nats::jetstream::new(client);
+    turmeric_ingest::stream::ensure_stream(
+        &js,
+        &turmeric_ingest::stream::StreamSettings {
+            replicas: 1,
+            duplicate_window: std::time::Duration::from_secs(86400),
+            max_age: std::time::Duration::from_secs(259200),
+        },
+    )
+    .await
+    .unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = control
+        .create_org(
+            &format!("monotonic-{suffix}"),
+            "Monotonic",
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let created = control
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "monotonic".into(),
+                name: "Monotonic".into(),
+                ch_project_id: format!("monotonic-{suffix}"),
+                origins: vec!["https://q.test".into()],
+                settings: ProjectSettings::default(),
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let project = created.project.id;
+    let ch = created.project.ch_project_id;
+    let now = Utc::now();
+    let clock = Arc::new(batch::Time(std::sync::atomic::AtomicI64::new(
+        now.timestamp(),
+    )));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(DatabaseSource {
+            control: control.clone(),
+            clickhouse: clickhouse.clone(),
+        }),
+        clock.clone(),
+    ));
+    // No probe slot is installed: this adapter serves with the window closed,
+    // which is the state a retained acceptance meets once duplicate_window
+    // has elapsed while retention (48 h) is still live.
+    let adapter = Arc::new(Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        batch::retention(batch::DEFAULT_RETENTION),
+    ));
+    let batch_id = Uuid::new_v4().to_string();
+    let mut padded = batch::event(Uuid::new_v4(), now, "$pageview");
+    padded["properties"]["pad"] = Value::String("x".repeat(2000));
+    // A record identity is part of the logical payload, so the retry reuses
+    // the first attempt's records; only the attempt counter differs.
+    let network_record = batch::network(Uuid::new_v4(), now, "https://api.example/v1", None);
+    let wire = |attempt: u32| {
+        batch::batch(
+            &batch_id,
+            now,
+            attempt,
+            vec![padded.clone()],
+            vec![network_record.clone()],
+            vec![],
+        )
+    };
+    // The first attempt fits the default cap: events publishes and its PubAck
+    // is observed; the network channel never gets that far in this scenario.
+    let first = adapter
+        .prepare(
+            project,
+            batch::validated_json(&ch, "s", now, wire(9)),
+            RequestFacts::default(),
+            now,
+            1_048_576,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    let events = turmeric_protocol::ingest_subject(&ch, SubjectKind::Events);
+    let scoped = format!("{ch}:{batch_id}:events:v2");
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Nats-Msg-Id", scoped.as_str());
+    js.publish_with_headers(
+        events.clone(),
+        headers,
+        serde_json::to_vec(&wire(9)).unwrap().into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+    adapter
+        .finish(project, &first, SubjectKind::Events, Outcome::Published)
+        .await
+        .unwrap();
+    // A retry marks the channel Ambiguous before republishing it and then
+    // loses its own acknowledgement.
+    adapter
+        .finish(project, &first, SubjectKind::Events, Outcome::Ambiguous)
+        .await
+        .unwrap();
+    // DefiniteFailure accounting is unchanged: a publication cannot become
+    // one, whether or not a later uncertainty intervened.
+    assert!(
+        adapter
+            .finish(
+                project,
+                &first,
+                SubjectKind::Events,
+                Outcome::DefiniteFailure
+            )
+            .await
+            .is_err()
+    );
+    // The retry's serialization has grown past a smaller cap while the probe
+    // window is closed. The acknowledged channel must still count as stored,
+    // so the retry prepares instead of refusing the whole batch.
+    let retry = adapter
+        .prepare(
+            project,
+            batch::validated_json(&ch, "s", now, wire(10)),
+            RequestFacts::default(),
+            now,
+            1500,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    adapter
+        .publish(project, &retry, &js, 1500, None)
+        .await
+        .unwrap();
+    let network = turmeric_protocol::ingest_subject(&ch, SubjectKind::Network);
+    let count = |subject: String| {
+        let js = js.clone();
+        async move {
+            let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.unwrap();
+            let mut per_subject = stream.info_with_subjects(&subject).await.unwrap();
+            let mut stored = 0;
+            while let Some((name, count)) = per_subject.try_next().await.unwrap() {
+                if name == subject {
+                    stored += count;
+                }
+            }
+            stored
+        }
+    };
+    assert_eq!(
+        count(events.clone()).await,
+        1,
+        "the acknowledged channel is claimed, not duplicated"
+    );
+    assert_eq!(
+        count(network).await,
+        1,
+        "the remaining channel stored once on the recovery"
+    );
+}
+
+/// A retry that cannot fit its channel must not claim the channel's scoped
+/// id: a fitting delivery of the same batch that is still in flight would get
+/// a duplicate acknowledgement, record the channel `Published`, and answer
+/// success with no data stored. The scoped lookup is therefore a conditional
+/// publish that stores nothing. The scenario is driven in the order that
+/// matters: the grown retry prepares (and refuses its channel) while the
+/// fitting delivery has not published yet, then that delivery publishes.
+#[tokio::test]
+async fn a_grown_retry_leaves_the_scoped_id_to_the_fitting_delivery() {
+    let Ok(url) = std::env::var("TURMERIC_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let control = Control::connect(&url).await.unwrap();
+    control.migrate().await.unwrap();
+    let clickhouse =
+        clickhouse::Client::default().with_url(std::env::var("TURMERIC_CLICKHOUSE_URL").unwrap());
+    turmeric_store::migrate(&clickhouse, &control)
+        .await
+        .unwrap();
+    let client = async_nats::connect(std::env::var("TURMERIC_NATS_URL").unwrap())
+        .await
+        .unwrap();
+    let js = async_nats::jetstream::new(client);
+    turmeric_ingest::stream::ensure_stream(
+        &js,
+        &turmeric_ingest::stream::StreamSettings {
+            replicas: 1,
+            duplicate_window: std::time::Duration::from_secs(86400),
+            max_age: std::time::Duration::from_secs(259200),
+        },
+    )
+    .await
+    .unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = control
+        .create_org(&format!("window-{suffix}"), "Window", &Actor::Platform)
+        .await
+        .unwrap();
+    let created = control
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "window".into(),
+                name: "Window".into(),
+                ch_project_id: format!("window-{suffix}"),
+                origins: vec!["https://q.test".into()],
+                settings: ProjectSettings::default(),
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let project = created.project.id;
+    let ch = created.project.ch_project_id;
+    let now = Utc::now();
+    let clock = Arc::new(batch::Time(std::sync::atomic::AtomicI64::new(
+        now.timestamp(),
+    )));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(DatabaseSource {
+            control: control.clone(),
+            clickhouse: clickhouse.clone(),
+        }),
+        clock.clone(),
+    ));
+    let adapter = Arc::new(Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        batch::retention(batch::DEFAULT_RETENTION),
+    ));
+    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.unwrap();
+    let slot = Arc::new(std::sync::Mutex::new(Some(stream.clone())));
+    adapter.set_legacy_probe(js.clone(), Arc::clone(&slot));
+    let batch_id = Uuid::new_v4().to_string();
+    let mut padded = batch::event(Uuid::new_v4(), now, "$pageview");
+    padded["properties"]["pad"] = Value::String("x".repeat(2000));
+    let network_record = batch::network(Uuid::new_v4(), now, "https://api.example/v1", None);
+    let wire = |attempt: u32| {
+        batch::batch(
+            &batch_id,
+            now,
+            attempt,
+            vec![padded.clone()],
+            vec![network_record.clone()],
+            vec![],
+        )
+    };
+    // The fitting delivery: admitted, not published yet.
+    let first = adapter
+        .prepare(
+            project,
+            batch::validated_json(&ch, "s", now, wire(9)),
+            RequestFacts::default(),
+            now,
+            1_048_576,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    // Its retry serializes one byte more per digit of the attempt number and
+    // no longer fits a smaller cap. The scoped lookup runs with the window
+    // open and must find nothing without claiming the id.
+    let grown = adapter
+        .prepare(
+            project,
+            batch::validated_json(&ch, "s", now, wire(10)),
+            RequestFacts::default(),
+            now,
+            1500,
+        )
+        .await
+        .unwrap();
+    assert_eq!(grown.decision(), Decision::Accepted);
+    assert_eq!(grown.refused(), &[SubjectKind::Events]);
+    // The fitting delivery publishes after the lookup: it must store the
+    // channel, not be deduplicated by a claim.
+    adapter
+        .publish(project, &first, &js, 1_048_576, Some(&stream))
+        .await
+        .unwrap();
+    let events = turmeric_protocol::ingest_subject(&ch, SubjectKind::Events);
+    let network = turmeric_protocol::ingest_subject(&ch, SubjectKind::Network);
+    assert_eq!(stored_on(&js, &events).await, 1, "the channel stored once");
+    let scoped = format!("{ch}:{batch_id}:events:v2");
+    assert_eq!(
+        stored_id_on(&js, &events).await.as_deref(),
+        Some(scoped.as_str())
+    );
+    // A later retry finds the recorded acknowledgement: landed, no refusal,
+    // and no second data message.
+    let retry = adapter
+        .prepare(
+            project,
+            batch::validated_json(&ch, "s", now, wire(11)),
+            RequestFacts::default(),
+            now,
+            1500,
+        )
+        .await
+        .unwrap();
+    assert!(retry.refused().is_empty());
+    adapter
+        .publish(project, &retry, &js, 1500, Some(&stream))
+        .await
+        .unwrap();
+    assert_eq!(stored_on(&js, &events).await, 1, "no duplicate channel");
+    assert_eq!(
+        stored_on(&js, &network).await,
+        1,
+        "the remaining channel stored"
+    );
+}
+
+async fn stored_on(js: &async_nats::jetstream::Context, subject: &str) -> usize {
+    let stream = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream exists");
+    let mut per_subject = stream
+        .info_with_subjects(subject)
+        .await
+        .expect("subject info");
+    let mut stored = 0;
+    while let Some((name, count)) = per_subject.try_next().await.expect("subject entry") {
+        if name == subject {
+            stored += count;
+        }
+    }
+    stored
+}
+
+async fn stored_id_on(js: &async_nats::jetstream::Context, subject: &str) -> Option<String> {
+    let stream = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream exists");
+    let stored = stream
+        .get_last_raw_message_by_subject(subject)
+        .await
+        .expect("stored message");
+    stored
+        .headers
+        .get("Nats-Msg-Id")
+        .map(|value| value.as_str().to_string())
 }

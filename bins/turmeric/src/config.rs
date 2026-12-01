@@ -18,6 +18,7 @@ const NATS_URL_ENV: &str = "TURMERIC_NATS_URL";
 const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
 const DEFAULT_STREAM_REPLICAS: usize = 3;
 const DEFAULT_DUPLICATE_WINDOW_SECS: u64 = 86_400;
+const DEFAULT_LEGACY_PROBE: bool = true;
 const DEFAULT_MAX_AGE_SECS: u64 = 259_200;
 const DEFAULT_LISTEN: &str = "127.0.0.1:8081";
 const DEFAULT_API_LISTEN: &str = "127.0.0.1:8082";
@@ -186,6 +187,10 @@ pub struct IngestConfig {
     /// used sooner.
     pub quota_retention_bytes: usize,
     pub body_timeout_ms: u64,
+    /// Whether this process looks up pre-scoping message ids (spec §7 step 4).
+    /// On by default. Off is the downgrade fence: a replica that never claims
+    /// a pre-scoping id lets an older release run once the claims expire.
+    pub legacy_probe: bool,
 }
 
 /// `[replay]`: caps for one chunk and the project KEKs that wrap session DEKs.
@@ -360,6 +365,7 @@ struct RawIngest {
     max_json_depth: Option<usize>,
     body_timeout_ms: Option<u64>,
     quota_retention_bytes: Option<usize>,
+    legacy_probe: Option<bool>,
 }
 
 impl Config {
@@ -771,6 +777,7 @@ impl IngestConfig {
                 .quota_retention_bytes
                 .unwrap_or(DEFAULT_QUOTA_RETENTION_BYTES),
             body_timeout_ms: raw.body_timeout_ms.unwrap_or(DEFAULT_BODY_TIMEOUT_MS),
+            legacy_probe: raw.legacy_probe.unwrap_or(DEFAULT_LEGACY_PROBE),
         };
         let positive = [
             ("ingest.max_raw_bytes", config.max_raw_bytes as u64),
@@ -1050,6 +1057,21 @@ mod tests {
             let text = format!("[control]\ndatabase_url = 'postgres://localhost/db'\n{table}");
             assert!(Config::load_with_env(&text, &|_| None).is_err());
         }
+    }
+
+    #[test]
+    fn legacy_probe_is_on_by_default_and_the_downgrade_fence_can_turn_it_off() {
+        let base = "[control]\ndatabase_url = 'postgres://localhost/db'\n";
+        let on = Config::load_with_env(base, &|_| None).unwrap();
+        assert!(on.ingest.legacy_probe);
+        let fenced = format!("{base}[ingest]\nlegacy_probe = false");
+        let off = Config::load_with_env(&fenced, &|_| None).unwrap();
+        assert!(!off.ingest.legacy_probe);
+        let not_a_bool = format!("{base}[ingest]\nlegacy_probe = 0");
+        assert!(
+            Config::load_with_env(&not_a_bool, &|_| None).is_err(),
+            "a non-boolean fence value is a config error"
+        );
     }
 
     #[test]

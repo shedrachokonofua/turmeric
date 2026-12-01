@@ -47,6 +47,15 @@ config:
   clickhouse:
     url: ""
     user: default
+  ingest:
+    # Downgrade fence (spec §7 step 4). Turn off to let an older release run
+    # after the claims of probing replicas have expired.
+    legacyProbe: true
+    # The rollout that introduces scoped message ids must not overlap a
+    # pre-scoping replica, so it recreates the pods. Two replicas of this
+    # release may serve together: they only claim ids and publish scoped data,
+    # so a deployment past the migration window may roll later upgrades.
+    rolloutStrategy: Recreate
 turmeric:
   nats:
     # Aether-owned Secret with one NATS connection URL per role. A URL may

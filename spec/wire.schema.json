@@ -11,7 +11,8 @@
     },
     "batch_id": {
       "description": "SDK-generated UUID, reused on every retry of the same batch.",
-      "type": "string"
+      "type": "string",
+      "format": "uuid"
     },
     "errors": {
       "description": "Absent on an old SDK batch, which is the same as an empty channel.",

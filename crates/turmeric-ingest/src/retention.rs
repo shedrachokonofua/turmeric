@@ -106,6 +106,12 @@ pub struct BatchRetained {
     pub charges: Vec<Charge>,
     pub reasons: Vec<WarningReason>,
     pub received_at: DateTime<Utc>,
+    /// Every channel of the acceptance is held under its scoped id: by its own
+    /// copy, or by a claim after a copy under the pre-scoping id was found. Set
+    /// by [`Retention::mark_batch_published`].
+    pub published: bool,
+    /// The spelling the first admission probed for pre-scoping copies.
+    pub probe_spelling: String,
 }
 
 /// The first logical payload and charge time of one contribution identity.
@@ -241,6 +247,19 @@ impl Retention {
         match self.get(key, now) {
             Some(Retained::Batch(batch)) => Some(batch),
             Some(Retained::Record(_) | Retained::Replay(_)) | None => None,
+        }
+    }
+
+    /// Records that every channel of the retained acceptance is durable. A
+    /// missing entry (evicted or expired) is a no-op: the next retry probes
+    /// again, which is the conservative answer.
+    pub fn mark_batch_published(&self, key: &Key) {
+        if let Some(Slot {
+            value: Retained::Batch(batch),
+            ..
+        }) = self.lock().entries.get_mut(key)
+        {
+            batch.published = true;
         }
     }
 
@@ -456,6 +475,7 @@ fn accounted(key: &Key, value: &Retained) -> usize {
         Retained::Batch(batch) => {
             batch.charges.capacity() * size_of::<Charge>()
                 + batch.reasons.capacity() * size_of::<WarningReason>()
+                + batch.probe_spelling.capacity()
         }
         Retained::Record(_) => 0,
         Retained::Replay(replay) => {
@@ -599,6 +619,8 @@ mod tests {
                     charges: vec![],
                     reasons: vec![WarningReason::NetworkBodiesRemoved],
                     received_at: at(5),
+                    published: false,
+                    probe_spelling: String::new(),
                 }),
                 expires: at(100),
             }],
