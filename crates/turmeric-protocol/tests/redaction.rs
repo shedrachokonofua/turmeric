@@ -83,6 +83,22 @@ fn the_header_floor_matches_names_not_values() {
     }
 }
 
+#[test]
+fn an_opaque_url_and_header_stay_linear() {
+    let filler = "a".repeat(80_000);
+    let url = format!("https://app.example/search?q={filler}&code=secret&page=2");
+    let redacted = redact_url(&url);
+    assert!(
+        redacted.contains("code=[REDACTED:oauth]&page=2"),
+        "{redacted}"
+    );
+    assert_eq!(redact_url(&redacted), redacted);
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Debug".to_owned(), format!("{filler}%40"));
+    let once = redact_headers(&headers);
+    assert_eq!(redact_headers(&once), once);
+}
+
 fn map_of(value: &Value) -> BTreeMap<String, String> {
     value
         .as_object()
