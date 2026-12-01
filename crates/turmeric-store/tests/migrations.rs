@@ -170,3 +170,62 @@ async fn concurrent_migrations_serialize_on_an_empty_database() {
     assert!(shipped > 0, "the schema directory contains migrations");
     assert_eq!(applied.rows, shipped);
 }
+
+#[derive(clickhouse::Row, Deserialize)]
+struct Version {
+    version: u32,
+}
+
+/// A database that already recorded version 12, the last migration on main
+/// before `013_replay_distinct.sql`, must apply 13 without a checksum error.
+/// The shared CI database is in that state on an upgrade; this reproduces it
+/// on a private instance by dropping only the version-13 record after a full
+/// migrate and running the migrator again.
+#[tokio::test]
+async fn an_upgrade_from_recorded_12_applies_13() {
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    let Some(server) = PrivateClickHouse::start().await else {
+        return;
+    };
+    let client = turmeric_store::client(
+        &format!("http://127.0.0.1:{}", server.http_port),
+        "default",
+        "",
+    );
+    turmeric_store::migrate(&client, &control)
+        .await
+        .expect("fresh migrate applies 012 then 013");
+    let fresh: Vec<Version> = client
+        .query("SELECT version FROM turmeric.schema_migrations FINAL WHERE version IN (12, 13) ORDER BY version")
+        .fetch_all()
+        .await
+        .expect("reads the fresh versions");
+    assert_eq!(
+        fresh.iter().map(|row| row.version).collect::<Vec<_>>(),
+        vec![12, 13]
+    );
+    // Keep 12 and its checksum, forget 13: the state of a database upgraded
+    // from main. Reapplying 13 succeeds and records it once.
+    client
+        .query("ALTER TABLE turmeric.schema_migrations DELETE WHERE version = 13 SETTINGS mutations_sync = 2")
+        .execute()
+        .await
+        .expect("drops the version-13 record");
+    let recorded: Count = client
+        .query("SELECT count() AS rows FROM turmeric.schema_migrations FINAL WHERE version = 13")
+        .fetch_one()
+        .await
+        .expect("counts version 13");
+    assert_eq!(recorded.rows, 0);
+    turmeric_store::migrate(&client, &control)
+        .await
+        .expect("upgrade with 12 recorded applies 013");
+    let applied: Vec<Version> = client
+        .query("SELECT version FROM turmeric.schema_migrations FINAL WHERE version = 13")
+        .fetch_all()
+        .await
+        .expect("reads version 13");
+    assert_eq!(applied.len(), 1);
+}

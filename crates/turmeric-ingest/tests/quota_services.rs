@@ -82,6 +82,7 @@ async fn limit(control: &Control, project: Uuid, events: Option<i64>) {
                 settings: Some(settings),
                 ..ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -147,7 +148,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
 
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Quota", &Actor::Platform)
+        .create_org(&format!("quota-{suffix}"), "Quota", &Actor::Platform)
         .await
         .unwrap();
     let created = control

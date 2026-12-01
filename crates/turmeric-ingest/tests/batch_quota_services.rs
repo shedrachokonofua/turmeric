@@ -1,4 +1,4 @@
-#[path = "batch_quota.rs"]
+#[path = "batch_quota_support/mod.rs"]
 mod batch;
 use chrono::{Duration, Utc};
 use serde_json::Value;
@@ -45,7 +45,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     .unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Batch", &Actor::Platform)
+        .create_org(&format!("batch-{suffix}"), "Batch", &Actor::Platform)
         .await
         .unwrap();
     let created = control
@@ -94,6 +94,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
                 settings: Some(settings),
                 ..ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -189,6 +190,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
                 settings: Some(ProjectSettings::default()),
                 ..ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -239,6 +241,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
                 }),
                 ..ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -336,6 +339,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
                 }),
                 ..ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -527,7 +531,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
     .unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Multi", &Actor::Platform)
+        .create_org(&format!("multi-{suffix}"), "Multi", &Actor::Platform)
         .await
         .unwrap();
     let created = control
@@ -784,7 +788,7 @@ async fn batch_adapter_utc_reset_keeps_late_records_on_their_day() {
         .unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Reset", &Actor::Platform)
+        .create_org(&format!("reset-{suffix}"), "Reset", &Actor::Platform)
         .await
         .unwrap();
     let created = control

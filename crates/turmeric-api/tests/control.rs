@@ -20,6 +20,8 @@ fn app(control: Control) -> Router {
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     })
 }
 async fn send(
@@ -29,17 +31,38 @@ async fn send(
     token: &str,
     body: Value,
 ) -> (StatusCode, Value) {
+    send_with(app, method, path, token, None, body).await
+}
+/// [`send`] with `If-Match: *`, the precondition an update, delete or revoke of an
+/// existing resource needs when the test does not pin a version.
+async fn send_if_match(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    send_with(app, method, path, token, Some("*"), body).await
+}
+async fn send_with(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    if_match: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(if_match) = if_match {
+        request = request.header(header::IF_MATCH, if_match);
+    }
     let response = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -123,7 +146,7 @@ async fn resource_lifecycle_and_isolation() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "DELETE",
             &format!("{base}/members/owner"),
@@ -141,10 +164,10 @@ async fn resource_lifecycle_and_isolation() {
     assert_eq!(project["settings"]["timezone"], "UTC");
     let timezone_patch = json!({"settings":{"timezone":"Europe/Berlin"}});
     assert_eq!(
-        send(&a, "PATCH", &project_path, &token, timezone_patch.clone())
+        send_if_match(&a, "PATCH", &project_path, &token, timezone_patch.clone())
             .await
             .0,
-        StatusCode::NO_CONTENT
+        StatusCode::OK
     );
     let (status, read) = send(&a, "GET", &project_path, &token, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
@@ -159,7 +182,8 @@ async fn resource_lifecycle_and_isolation() {
     assert!(audit.iter().any(|row| row.action == "project.update"
         && row.details["timezone"] == "Europe/Berlin"));
     let invalid_zone = json!({"settings":{"timezone":"Mars/Olympus"}});
-    let (status, problem) = send(&a, "PATCH", &project_path, &token, invalid_zone.clone()).await;
+    let (status, problem) =
+        send_if_match(&a, "PATCH", &project_path, &token, invalid_zone.clone()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(problem["status"], 400);
     assert!(problem["detail"].as_str().unwrap().contains("timezone"));
@@ -331,7 +355,7 @@ async fn resource_lifecycle_and_isolation() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "PATCH",
             &format!(
@@ -343,7 +367,7 @@ async fn resource_lifecycle_and_isolation() {
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::OK
     );
     let (status,issued)=send(&a,"POST",&format!("{base}/api-tokens"),&token,json!({"actor":{"type":"member","id":member["id"]},"scopes":["projects:read"],"min_role":"viewer","project":id})).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -355,7 +379,7 @@ async fn resource_lifecycle_and_isolation() {
         StatusCode::OK
     );
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "PATCH",
             &project_path,
@@ -367,7 +391,7 @@ async fn resource_lifecycle_and_isolation() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "PATCH",
             &format!("/api/v1/projects/{}", foreign.project.id),
@@ -388,7 +412,7 @@ async fn resource_lifecycle_and_isolation() {
     .await;
     assert!(!listing.to_string().contains(plaintext));
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "DELETE",
             &format!("{base}/api-tokens/{}", issued["id"].as_str().unwrap()),
@@ -406,7 +430,7 @@ async fn resource_lifecycle_and_isolation() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "PATCH",
             &project_path,
@@ -415,7 +439,7 @@ async fn resource_lifecycle_and_isolation() {
         )
         .await
         .0,
-        StatusCode::NO_CONTENT
+        StatusCode::OK
     );
     let (_, updated) = send(&a, "GET", &project_path, &token, Value::Null).await;
     assert_eq!(updated["project"]["name"], "Renamed");
@@ -436,7 +460,7 @@ async fn resource_lifecycle_and_isolation() {
             .all(|row| row["project"] == id)
     );
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "POST",
             &format!(
@@ -451,12 +475,12 @@ async fn resource_lifecycle_and_isolation() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        send(
+        send_if_match(
             &a,
             "DELETE",
             &format!(
                 "{project_path}/edge-credentials/{}",
-                credential["credential"]["id"].as_str().unwrap()
+                credential["id"].as_str().unwrap()
             ),
             &token,
             Value::Null
@@ -621,7 +645,7 @@ async fn definitions_crud() {
             json!({"definition":definition(kind, "test"),"rows":rows}),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::CREATED);
         assert_eq!(first["name"], name);
         assert_eq!(first["version"], 1);
         assert_eq!(send(&a, "GET", &path, &token, Value::Null).await.1, first);
@@ -645,7 +669,10 @@ async fn definitions_crud() {
             send(&a, "GET", &base, &token, Value::Null).await.1,
             json!([first.clone()])
         );
-        let (_, second) = send(
+        // An endpoint pattern's document is always `{}`, so restating it replays the
+        // stored one: same version, same stamp.
+        let replay = kind == "endpoint-patterns";
+        let (status, second) = send_if_match(
             &a,
             "PUT",
             &path,
@@ -653,10 +680,17 @@ async fn definitions_crud() {
             json!({"definition":definition(kind, "updated")}),
         )
         .await;
-        assert_eq!(second["version"], 2);
-        assert!(second["updated_at"].as_str().unwrap() > first["updated_at"].as_str().unwrap());
+        assert_eq!(status, StatusCode::OK);
+        if replay {
+            assert_eq!(second, first);
+        } else {
+            assert_eq!(second["version"], 2);
+            assert!(second["updated_at"].as_str().unwrap() > first["updated_at"].as_str().unwrap());
+        }
         assert_eq!(
-            send(&a, "DELETE", &path, &token, Value::Null).await.0,
+            send_if_match(&a, "DELETE", &path, &token, Value::Null)
+                .await
+                .0,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
@@ -676,9 +710,9 @@ async fn definitions_crud() {
         )
         .await;
         assert_eq!(again["id"], first["id"]);
-        assert_eq!(again["version"], 4);
+        assert_eq!(again["version"], if replay { 3 } else { 4 });
         let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE resource_id = $1 AND action IN ('definition.put', 'definition.delete')").bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap()).fetch_one(c.pool()).await.unwrap();
-        assert_eq!(audits, 4);
+        assert_eq!(audits, if replay { 3 } else { 4 });
         if kind == "lookup-tables" {
             let tombstones: i64 = sqlx::query_scalar("SELECT count(*) FROM definition_lookup_rows WHERE definition_id = $1 AND deleted AND version = 4").bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap()).fetch_one(c.pool()).await.unwrap();
             assert_eq!(tombstones, 2);
@@ -761,30 +795,42 @@ async fn http_definition_mirror_and_row_policies() {
         // Exceed ClickHouse's 256 KiB formatted-insert buffer for both parent
         // definitions and lookup values, while staying within the HTTP limit.
         let payload = format!("/search?q=??fields{}", "x".repeat(300_000));
+        // Version 2 changes the document, so it is an update, not an identical replay.
+        let revised = format!("{payload}&v=2");
+        // An endpoint pattern's document is always `{}`: restating it replays the stored
+        // one and writes no version, so every later version is one lower.
+        let replay = kind == "endpoint-patterns";
         for (version, method) in [(1, "PUT"), (2, "PUT"), (3, "DELETE"), (4, "PUT")] {
+            let sent = if version == 2 { &revised } else { &payload };
             let rows = if kind == "lookup-tables" && version == 1 {
-                json!({"removed": {"type":"string","value":"removed"}, "kept": {"type":"string","value":payload}})
+                json!({"removed": {"type":"string","value":"removed"}, "kept": {"type":"string","value":sent}})
             } else if kind == "lookup-tables" {
-                json!({"kept": {"type":"string","value":payload}})
+                json!({"kept": {"type":"string","value":sent}})
             } else {
                 json!({})
             };
-            let (status, _) = send(
-                &app,
-                method,
-                &path,
-                &token,
-                json!({"definition":definition(kind, &payload), "rows":rows}),
-            )
-            .await;
+            let body = json!({"definition":definition(kind, sent), "rows":rows});
+            // Versions 2 and 3 act on the live definition, so they name its version with
+            // `*`. The creates (1 and 4) address an absent definition, where a
+            // precondition never holds.
+            let (status, _) = if matches!(version, 2 | 3) {
+                send_if_match(&app, method, &path, &token, body).await
+            } else {
+                send(&app, method, &path, &token, body).await
+            };
             assert_eq!(
                 status,
-                if method == "DELETE" {
-                    StatusCode::NO_CONTENT
-                } else {
-                    StatusCode::OK
+                match version {
+                    1 | 4 => StatusCode::CREATED,
+                    2 => StatusCode::OK,
+                    _ => StatusCode::NO_CONTENT,
                 }
             );
+            let stored = if replay && version > 1 {
+                version - 1
+            } else {
+                version
+            };
             mirror.poll(&c, &admin).await.unwrap();
             // Replaying the inclusive boundary must not revive a removed key.
             mirror.poll(&c, &admin).await.unwrap();
@@ -799,7 +845,7 @@ async fn http_definition_mirror_and_row_policies() {
             assert_eq!(
                 state,
                 State {
-                    version,
+                    version: stored,
                     deleted: u8::from(method == "DELETE")
                 }
             );
@@ -828,7 +874,7 @@ async fn http_definition_mirror_and_row_policies() {
                     .unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&document).unwrap(),
-                    definition(kind, &payload)
+                    definition(kind, sent)
                 );
             }
             if kind == "lookup-tables" && method != "DELETE" {
@@ -836,7 +882,7 @@ async fn http_definition_mirror_and_row_policies() {
                     .bind(&projects[0].ch_project_id).fetch_one::<String>().await.unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&value).unwrap(),
-                    json!({"type":"string","value":payload})
+                    json!({"type":"string","value":sent})
                 );
             }
             if kind == "lookup-tables" {
@@ -894,18 +940,27 @@ async fn http_definition_mirror_and_row_policies() {
         "/api/v1/projects/{}/definitions/virtual-events/retry",
         projects[0].id
     );
-    for (version, revision) in [(1, 5), (2, 6)] {
-        let (status, body) = send(
-            &app,
-            "PUT",
-            &retry_path,
-            &token,
-            json!({"definition":definition("virtual-events", &revision.to_string())}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["version"], version);
-    }
+    // The first PUT creates the definition; the second replaces it under `If-Match: *`.
+    let (status, created) = send(
+        &app,
+        "PUT",
+        &retry_path,
+        &token,
+        json!({"definition":definition("virtual-events", "5")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["version"], 1);
+    let (status, updated) = send_if_match(
+        &app,
+        "PUT",
+        &retry_path,
+        &token,
+        json!({"definition":definition("virtual-events", "6")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["version"], 2);
     let unavailable = clickhouse::Client::default().with_url("http://127.0.0.1:1");
     assert!(mirror.poll(&c, &unavailable).await.is_err());
     let unsynced = admin
@@ -953,7 +1008,7 @@ async fn http_definition_mirror_and_row_policies() {
         assert_eq!(
             state,
             State {
-                version: 4,
+                version: if table == "endpoint_patterns" { 3 } else { 4 },
                 deleted: 0
             }
         );

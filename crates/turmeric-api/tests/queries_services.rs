@@ -172,7 +172,7 @@ async fn readers(world: &World, tenants: &[&Tenant]) -> ReaderFactory {
             .expect("reader user");
         projects.insert(tenant.ch.clone(), json!({"password": credentials.password}));
     }
-    let document = json!({"projects": projects}).to_string();
+    let document = json!({"version": 2, "projects": projects, "restricted": {}}).to_string();
     let manifest = ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
     ReaderFactory::new(world.ch_url.clone(), manifest)
 }
@@ -195,6 +195,8 @@ async fn start(world: &World, readers: ReaderFactory) -> Server {
         objects: None,
         kek_lookup: None,
         nats_url: world.nats_url.clone(),
+        nats_options: async_nats::ConnectOptions::new(),
+        erasure_window: None,
     };
     let task = tokio::spawn(turmeric_api::serve(settings, async move {
         let _ = stopped.await;
@@ -432,16 +434,17 @@ async fn a_submitted_trends_job_succeeds_with_the_library_result() {
     assert_eq!(done.status, 200, "{}", done.text());
 
     let insight: Insight = serde_json::from_value(trends("view")).expect("insight");
-    let reader = readers.reader(&tenant.ch).expect("reader");
+    let reader = readers.project_capability(&tenant.ch).expect("reader");
     let context = CompileContext {
         project_id: &tenant.ch,
         timezone: "UTC",
         now: Utc::now(),
+        leaf: Default::default(),
     };
-    let expected = compile_resolved(&reader, &insight, context)
+    let expected = compile_resolved(reader.client(), &insight, context)
         .await
         .expect("compile")
-        .execute(&reader)
+        .execute(reader.client())
         .await
         .expect("execute");
     assert_eq!(
@@ -480,11 +483,32 @@ async fn invalid_and_unsupported_insights_are_400_problems_and_queue_nothing() {
         "interval": "day",
         "insight": {"kind": "trends", "series": [{"source": "virtual_event", "name": "missing", "math": {"type": "total"}}], "display": "line"}
     });
+    // Rust-only cleaning syntax is refused at submit: RE2 in ClickHouse would
+    // fail the job later, after it was accepted.
+    let paths_with = |pattern: &str| {
+        json!({
+            "version": 1,
+            "date_range": {"type": "relative", "count": 7, "unit": "day"},
+            "interval": "day",
+            "insight": {
+                "kind": "paths",
+                "direction": "forward",
+                "start": {"source": "url", "path": "/"},
+                "cleaning": [{"pattern": pattern, "alias": "x"}],
+                "max_steps": 5
+            }
+        })
+    };
     let cases = [
         ("not json".to_owned(), "invalid-json"),
         (wrong_version.to_string(), "unsupported-version"),
         (grouped_retention.to_string(), "unsupported-feature"),
         (missing_definition.to_string(), "unknown-definition"),
+        (
+            paths_with("(?x) /user/ ([0-9]+)").to_string(),
+            "path-pattern",
+        ),
+        (paths_with(r"/user/\u0031").to_string(), "path-pattern"),
     ];
     for (body, code) in cases {
         let reply = send(
@@ -642,11 +666,22 @@ async fn a_crashed_runners_lease_expires_and_its_job_recovers() {
     seed_views(&world.admin, &tenant.ch, 3).await;
     let readers = readers(&world, &[&tenant]).await;
 
+    let member = world
+        .control
+        .add_member(
+            tenant.org,
+            "crash",
+            "crash@example.test",
+            Role::Viewer,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
     let job = world
         .control
         .enqueue_query_job(NewQueryJob {
             project_id: tenant.id,
-            principal: "member:crash".into(),
+            principal: format!("member:{}", member.id),
             insight: trends("view"),
         })
         .await
@@ -778,6 +813,178 @@ async fn a_scan_limit_violation_is_a_failed_problem() {
             .contains("view"),
         "the problem quotes neither the insight nor the SQL"
     );
+    server.finish().await;
+}
+
+/// An unlimited breakdown whose labels make the compact result cross 1 MiB
+/// fails as `result_too_large`. The same server then stores an ordinary
+/// trends result, so the refusal released the attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_breakdown_fails_and_a_later_query_succeeds() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    // Each series is one JSON object around the label. 20k labels of 64
+    // characters are past 1 MiB of compact JSON and far under the funnel
+    // entry cap, so this is the byte bound, not the step-entry bound.
+    let rows: u64 = 20_000;
+    let label = "p".repeat(64);
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT '{ch}', generateUUIDv4(), 'view', concat('who', toString(number)), 's', \
+                    toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), \
+                    concat('{{\"plan\":\"{label}', toString(number), '\"}}'), '{{}}', \
+                    toDateTime('2099-01-01 00:00:00') \
+             FROM numbers({rows})",
+            ch = tenant.ch,
+        ))
+        .execute()
+        .await
+        .expect("seed breakdown");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let wide = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+        "interval": "day",
+        "insight": {
+            "kind": "trends",
+            "series": [{"source": "event", "name": "view", "math": {"type": "total"}}],
+            "display": "line",
+            "breakdown": {"by": "event", "key": "plan"}
+        }
+    });
+    let id = submit(&server, &tenant, &wide).await;
+    let failed = await_job(&server, &job_path(&tenant, &id), &tenant.token, |reply| {
+        reply.status != 200
+    })
+    .await;
+    assert_eq!(failed.status, 422, "{}", failed.text());
+    assert_eq!(
+        failed.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    let problem = failed.json();
+    assert_eq!(problem["type"], "urn:turmeric:query-job:result_too_large");
+    assert_eq!(problem["code"], "result_too_large");
+    assert_eq!(problem["status"], 422);
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(!detail.contains("plan") && !detail.contains(&label));
+
+    seed_views(&world.admin, &tenant.ch, 3).await;
+    let ordinary = submit(&server, &tenant, &trends("view")).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &ordinary),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.status, 200, "{}", done.text());
+    assert_eq!(state(&done), "succeeded");
+    server.finish().await;
+}
+
+/// A path whose short labels make the compact result cross the 1 MiB job cap.
+/// The labels stay far under the 1024-byte label guard and the session count
+/// under the 1000-step and 100k-row guards, so the refusal is the result
+/// budget. The problem carries no node, edge or label, and the same server
+/// then stores an ordinary path, so the refusal released the attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_path_fails_and_a_later_query_succeeds() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    // One session per distinct second step. A 17-byte label puts the label
+    // bytes at 6 + 2*17 per session (the first target and the second label),
+    // under the 256 KiB label budget, while the node and its edge for each
+    // distinct step put the compact result over 1 MiB. 6_300 sessions are
+    // under the 1000-step and 100k-row guards.
+    let sessions: u64 = 6_300;
+    let label = "p".repeat(12);
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT '{ch}', generateUUIDv4(), '$pageview', concat('who', toString(number)), \
+                    concat('s', toString(number)), \
+                    toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), \
+                    '{{\"$pathname\":\"/start\"}}', '{{}}', \
+                    toDateTime('2099-01-01 00:00:00') \
+             FROM numbers({sessions})",
+            ch = tenant.ch,
+        ))
+        .execute()
+        .await
+        .expect("seed path starts");
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT '{ch}', generateUUIDv4(), '$pageview', concat('who', toString(number)), \
+                    concat('s', toString(number)), \
+                    toDateTime64('2026-03-29 12:00:01', 3, 'UTC'), \
+                    concat('{{\"$pathname\":\"/{label}', leftPad(toString(number), 4, '0'), '\"}}'), '{{}}', \
+                    toDateTime('2099-01-01 00:00:00') \
+             FROM numbers({sessions})",
+            ch = tenant.ch,
+        ))
+        .execute()
+        .await
+        .expect("seed path steps");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let wide = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+        "interval": "day",
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/start"}, "max_steps": 2}
+    });
+    let id = submit(&server, &tenant, &wide).await;
+    let failed = await_job(&server, &job_path(&tenant, &id), &tenant.token, |reply| {
+        reply.status != 200
+    })
+    .await;
+    assert_eq!(failed.status, 422, "{}", failed.text());
+    assert_eq!(
+        failed.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    let problem = failed.json();
+    assert_eq!(problem["type"], "urn:turmeric:query-job:result_too_large");
+    assert_eq!(problem["code"], "result_too_large");
+    assert_eq!(problem["status"], 422);
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(
+        !detail.contains("nodes") && !detail.contains("edges") && !detail.contains(&label),
+        "the problem carries no partial graph: {detail}"
+    );
+
+    // The wide graph is still stored, so the recovery job anchors on a label
+    // no session has. It compiles and executes through the same runner and
+    // returns the empty path, which is under the cap.
+    let ordinary = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+        "interval": "day",
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/absent"}, "max_steps": 1}
+    });
+    let later = submit(&server, &tenant, &ordinary).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &later),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.status, 200, "{}", done.text());
+    assert_eq!(state(&done), "succeeded");
+    let result = &done.json()["result"];
+    assert!(result["nodes"].is_array(), "the later job stores its path");
+    assert!(result["edges"].is_array());
     server.finish().await;
 }
 

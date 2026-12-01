@@ -173,6 +173,7 @@ fn state(
         }),
         quota,
         replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
+        batch_gate: Default::default(),
     }
 }
 
@@ -563,7 +564,11 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     control.migrate().await.unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "Replay quota", &Actor::Platform)
+        .create_org(
+            &format!("replay-{suffix}"),
+            "Replay quota",
+            &Actor::Platform,
+        )
         .await
         .unwrap();
     let created = control
@@ -662,6 +667,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
                 }),
                 ..turmeric_control::ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -688,6 +694,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
                 settings: Some(ProjectSettings::default()),
                 ..turmeric_control::ProjectPatch::default()
             },
+            &turmeric_control::Precondition::unconditional(),
             &Actor::Platform,
         )
         .await
@@ -1114,7 +1121,11 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
     control.migrate().await.expect("migrate");
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "shred", &turmeric_control::Actor::Platform)
+        .create_org(
+            &format!("shred-{suffix}"),
+            "shred",
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .unwrap();
     let ch = format!("shred-{suffix}");
@@ -1270,6 +1281,8 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         objects: Some(storage.clone()),
         kek_lookup: Some(kek),
         nats: Some(api_nats),
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     });
     let racing = Uuid::new_v4();
     let racing_chunk = accept(&session, racing);

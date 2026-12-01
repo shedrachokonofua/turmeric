@@ -29,6 +29,7 @@ fn context<'a>(project_id: &'a str, timezone: &'a str, now: &'a str) -> CompileC
         project_id,
         timezone,
         now: now.parse().unwrap(),
+        leaf: Default::default(),
     }
 }
 
@@ -438,6 +439,8 @@ async fn provision(
         slug: id.clone(),
         name: id.clone(),
         ch_project_id: id.clone(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     };
     let credentials = turmeric_chaccess::ensure_project(admin, &project)

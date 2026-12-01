@@ -92,7 +92,7 @@ async fn execute(
     let reader = state.project_reader(&project.ch_project_id)?;
     let started = Instant::now();
     let permit = ADMISSION.try_acquire().map_err(|_| too_many())?;
-    let response = match run(&reader, &statement).await {
+    let response = match run(reader.client(), &statement).await {
         Ok(result) => {
             state.metrics.record_sql(started.elapsed(), "ok");
             Ok(Json(result).into_response())

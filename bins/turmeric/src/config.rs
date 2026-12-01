@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use turmeric_token::decode_key;
@@ -113,6 +114,9 @@ impl fmt::Debug for ObjectStorageConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
     pub listen: SocketAddr,
+    /// Off-peak window for event deletes, minutes from UTC midnight, the end
+    /// exclusive. `None` uses the API's 02:00–06:00 default.
+    pub erasure_window: Option<(u16, u16)>,
 }
 
 /// The deployment ClickHouse endpoint.
@@ -143,12 +147,30 @@ impl fmt::Debug for ClickhouseConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `[nats]`: the broker every production role connects to.
+///
+/// The configured URL may carry role credentials. Validation moves userinfo
+/// into [`NatsConfig::options`] and keeps `url` credential-free, so every log
+/// and error that formats the endpoint is safe.
+#[derive(Clone)]
 pub struct NatsConfig {
     pub url: String,
+    /// Client authentication parsed from the URL userinfo.
+    pub options: async_nats::ConnectOptions,
     pub stream_replicas: usize,
     pub duplicate_window_secs: u64,
     pub max_age_secs: u64,
+}
+
+impl fmt::Debug for NatsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NatsConfig")
+            .field("url", &self.url)
+            .field("stream_replicas", &self.stream_replicas)
+            .field("duplicate_window_secs", &self.duplicate_window_secs)
+            .field("max_age_secs", &self.max_age_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,12 +222,8 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    #[error("cannot parse {path}: {source}")]
-    Parse {
-        path: String,
-        #[source]
-        source: toml::de::Error,
-    },
+    #[error("cannot parse {path}: {message}")]
+    Parse { path: String, message: String },
     #[error("invalid config: {0}")]
     Invalid(String),
 }
@@ -258,6 +276,7 @@ struct RawObjectStorage {
 #[derive(Deserialize, Default)]
 struct RawControl {
     database_url: Option<String>,
+    acquire_timeout_secs: Option<u64>,
 }
 
 /// `[control]`: the Postgres database holding orgs, projects, edge
@@ -269,12 +288,16 @@ struct RawControl {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ControlConfig {
     pub database_url: String,
+    /// How long a pool connection attempt may wait. `None` keeps the driver's
+    /// default; set only by tests that expect an unreachable database.
+    pub acquire_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ControlConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlConfig")
             .field("database_url", &"<redacted>")
+            .field("acquire_timeout", &self.acquire_timeout)
             .finish()
     }
 }
@@ -293,13 +316,23 @@ impl ControlConfig {
                 "control.database_url must be a postgres:// or postgresql:// URL".into(),
             ));
         }
-        Ok(Self { database_url })
+        if raw.acquire_timeout_secs == Some(0) {
+            return Err(invalid(
+                "control.acquire_timeout_secs must be greater than zero".into(),
+            ));
+        }
+        Ok(Self {
+            database_url,
+            acquire_timeout: raw.acquire_timeout_secs.map(Duration::from_secs),
+        })
     }
 }
 
 #[derive(Deserialize, Default)]
 struct RawApi {
     listen: Option<SocketAddr>,
+    /// `"HH:MM-HH:MM"` in UTC. Absent uses the default window.
+    erasure_window: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -353,7 +386,7 @@ impl Config {
     ) -> Result<Self, ConfigError> {
         let mut raw: RawConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: "config".to_owned(),
-            source,
+            message: parse_error_message(text, &source),
         })?;
         apply_env(&mut raw, env);
         Self::from_raw(raw)
@@ -368,7 +401,7 @@ impl Config {
             retention: raw.retention,
             nats: NatsConfig::validate(raw.nats)?,
             clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
-            api: ApiConfig::validate(raw.api),
+            api: ApiConfig::validate(raw.api)?,
             control: ControlConfig::validate(raw.control.ok_or_else(|| {
                 invalid(
                     "[control] is required; set control.database_url or TURMERIC_DATABASE_URL"
@@ -517,7 +550,8 @@ impl ObjectStorageConfig {
 
 impl NatsConfig {
     fn validate(raw: RawNats) -> Result<Self, ConfigError> {
-        let url = Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned()))?;
+        let (url, options) =
+            Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned()))?;
         let stream_replicas = raw.stream_replicas.unwrap_or(DEFAULT_STREAM_REPLICAS);
         if stream_replicas < 1 {
             return Err(invalid("nats.stream_replicas must be at least 1".into()));
@@ -536,32 +570,152 @@ impl NatsConfig {
         }
         Ok(Self {
             url,
+            options,
             stream_replicas,
             duplicate_window_secs,
             max_age_secs,
         })
     }
 
-    fn validate_url(url: String) -> Result<String, ConfigError> {
-        if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "nats" | "tls")) {
-            return Err(invalid(format!(
-                "nats.url {url:?} must be a nats:// or tls:// URL"
-            )));
+    fn validate_url(url: String) -> Result<(String, async_nats::ConnectOptions), ConfigError> {
+        let mut parsed = Url::parse(&url).map_err(|error| {
+            invalid(format!(
+                "nats.url must be a valid nats:// or tls:// URL with a host: {error}"
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "nats" | "tls") {
+            return Err(invalid(
+                "nats.url must use the nats:// or tls:// scheme".into(),
+            ));
         }
-        Ok(url)
+        if parsed.host_str().is_none() {
+            return Err(invalid(
+                "nats.url must name a host, optionally with a port".into(),
+            ));
+        }
+        let username = percent_decode(parsed.username());
+        let password = parsed.password().map(percent_decode);
+        if username.is_empty() && password.is_some() {
+            return Err(invalid(
+                "nats.url userinfo must name a user before its password".into(),
+            ));
+        }
+        // A tls:// URL must stay TLS after reconnect. async-nats 0.50 treats a
+        // discovered connect_urls entry with no scheme as nats:// and only
+        // upgrades it when the selected address, the server INFO, or this
+        // global option requires TLS, so credentials would otherwise leave in
+        // a plaintext CONNECT frame.
+        let mut options = async_nats::ConnectOptions::new();
+        if parsed.scheme() == "tls" {
+            options = options.require_tls(true);
+        }
+        let options = if username.is_empty() {
+            options
+        } else if let Some(password) = password {
+            options.user_and_password(username, password)
+        } else {
+            options.token(username)
+        };
+        parsed
+            .set_username("")
+            .map_err(|()| invalid("nats.url userinfo could not be removed".into()))?;
+        parsed
+            .set_password(None)
+            .map_err(|()| invalid("nats.url password could not be removed".into()))?;
+        parsed.set_path("");
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        Ok((parsed.to_string(), options))
+    }
+}
+
+/// Decode the percent escapes a URL uses for userinfo. Invalid escapes stay
+/// literal, matching how the URL parser treats them.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).and_then(|byte| hex_value(*byte)),
+                bytes.get(index + 2).and_then(|byte| hex_value(*byte)),
+            )
+        {
+            decoded.push(high << 4 | low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
 impl ApiConfig {
-    fn validate(raw: RawApi) -> Self {
-        Self {
+    fn validate(raw: RawApi) -> Result<Self, ConfigError> {
+        Ok(Self {
             listen: raw.listen.unwrap_or_else(|| {
                 DEFAULT_API_LISTEN
                     .parse()
                     .expect("DEFAULT_API_LISTEN is a socket address")
             }),
-        }
+            erasure_window: raw
+                .erasure_window
+                .map(|window| parse_window(&window))
+                .transpose()?,
+        })
     }
+}
+
+/// `"HH:MM-HH:MM"` into minutes from UTC midnight. The two bounds may be
+/// equal only when the window is the whole day written as `00:00-00:00`.
+fn parse_window(text: &str) -> Result<(u16, u16), ConfigError> {
+    let Some((start, end)) = text.split_once('-') else {
+        return Err(invalid(format!(
+            "api.erasure_window {text:?} must be HH:MM-HH:MM"
+        )));
+    };
+    let start = parse_minute(start)?;
+    let end = parse_minute(end)?;
+    if start == end && start != 0 {
+        return Err(invalid(
+            "api.erasure_window must not be empty; use 00:00-00:00 for the whole day".into(),
+        ));
+    }
+    Ok((start, end))
+}
+
+fn parse_minute(text: &str) -> Result<u16, ConfigError> {
+    let Some((hour, minute)) = text.split_once(':') else {
+        return Err(invalid(format!(
+            "api.erasure_window time {text:?} must be HH:MM"
+        )));
+    };
+    let hour: u16 = hour
+        .parse()
+        .ok()
+        .filter(|hour| *hour < 24)
+        .ok_or_else(|| invalid(format!("api.erasure_window hour {hour:?} is out of range")))?;
+    let minute: u16 = minute
+        .parse()
+        .ok()
+        .filter(|minute| *minute < 60)
+        .ok_or_else(|| {
+            invalid(format!(
+                "api.erasure_window minute {minute:?} is out of range"
+            ))
+        })?;
+    Ok(hour * 60 + minute)
 }
 
 impl ClickhouseConfig {
@@ -700,6 +854,127 @@ impl ReplayConfig {
     }
 }
 
+/// A TOML error's location and cause without the source line, which can hold a
+/// credential-bearing value.
+fn parse_error_message(text: &str, source: &toml::de::Error) -> String {
+    let Some(span) = source.span() else {
+        return source.message().to_owned();
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |line| line.chars().count())
+        + 1;
+    format!(
+        "line {line}, column {column}: {}",
+        sanitize_toml_message(source.message())
+    )
+}
+
+/// Replace values in a TOML/serde message that can carry credentials. Serde
+/// quotes unexpected values in double quotes and wraps an unknown field name
+/// in one pair of backticks. That name can itself be a credential-bearing URL,
+/// and a backtick inside the name is not escaped, so the field name is
+/// everything from the opening backtick to the end of the message.
+fn sanitize_toml_message(message: &str) -> String {
+    let trimmed = message.trim_start();
+    let message = if let Some(rest) = trimmed.strip_prefix("unknown field `") {
+        let (_, tail) = rest.rsplit_once('`').unwrap_or((rest, ""));
+        let mut redacted = trimmed[.."unknown field ".len()].to_owned();
+        redacted.push_str("`<redacted>`");
+        redacted.push_str(&sanitize_quoted(tail));
+        redacted
+    } else {
+        sanitize_quoted(message)
+    };
+    redact_url_userinfo(&message)
+}
+
+/// Replace every double-quoted value, and every backtick-quoted value that
+/// looks like a URL or userinfo, with `<redacted>`.
+fn sanitize_quoted(message: &str) -> String {
+    let mut sanitized = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                sanitized.push('"');
+                sanitized.push_str("<redacted>");
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        chars.next();
+                    } else if c == '"' {
+                        sanitized.push('"');
+                        break;
+                    }
+                }
+            }
+            '`' => {
+                let mut value = String::new();
+                for c in chars.by_ref() {
+                    if c == '`' {
+                        break;
+                    }
+                    value.push(c);
+                }
+                sanitized.push('`');
+                if value.contains("://") || value.contains('@') {
+                    sanitized.push_str("<redacted>");
+                } else {
+                    sanitized.push_str(&value);
+                }
+                sanitized.push('`');
+            }
+            _ => sanitized.push(c),
+        }
+    }
+    sanitized
+}
+
+/// A credential can survive a scanner that closed a quote early. Drop any
+/// remaining userinfo and any leftover URL-shaped text.
+fn redact_url_userinfo(message: &str) -> String {
+    let mut sanitized = String::new();
+    let mut rest = message;
+    while let Some(at) = rest.find('@') {
+        let start = rest[..at]
+            .rfind(|c: char| c.is_whitespace())
+            .map_or(0, |i| {
+                rest[..at]
+                    .char_indices()
+                    .find(|(index, _)| *index > i)
+                    .map_or(at, |(index, _)| index)
+            });
+        sanitized.push_str(&rest[..start]);
+        sanitized.push_str("<redacted>");
+        rest = &rest[at + 1..];
+    }
+    sanitized.push_str(rest);
+    let mut without_urls = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(scheme) = rest.find("://") {
+        let start = rest[..scheme]
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+            .map_or(0, |i| {
+                rest[..scheme]
+                    .char_indices()
+                    .find(|(index, _)| *index > i)
+                    .map_or(scheme, |(index, _)| index)
+            });
+        without_urls.push_str(&rest[..start]);
+        without_urls.push_str("<redacted>");
+        let after = scheme + 3;
+        let end = rest[after..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\'' | ',' | ';' | ')'))
+            .map_or(rest.len(), |i| after + i);
+        rest = &rest[end..];
+    }
+    without_urls.push_str(rest);
+    without_urls
+}
+
 fn invalid(message: String) -> ConfigError {
     ConfigError::Invalid(message)
 }
@@ -734,6 +1009,24 @@ mod tests {
             "postgres://user:secret@localhost/db"
         );
         assert!(!format!("{config:?}").contains("secret"));
+        assert_eq!(config.control.acquire_timeout, None);
+    }
+
+    #[test]
+    fn control_acquire_timeout_is_optional_and_nonzero() {
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\nacquire_timeout_secs = 2",
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(config.control.acquire_timeout, Some(Duration::from_secs(2)));
+        assert!(
+            Config::load_with_env(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\nacquire_timeout_secs = 0",
+                &|_| None,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -778,5 +1071,183 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("clickhouse.readers"), "{err}");
+    }
+
+    #[test]
+    fn nats_url_credentials_are_split_out_of_the_displayed_url() {
+        let credential_url = "nats://sentinel-user:sentinel-password@nats.example.test:4222/tenant?token=sentinel-token#sentinel-fragment";
+        let text = format!(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {credential_url:?}"
+        );
+        let config = Config::load_with_env(&text, &|_| None).unwrap();
+        assert!(
+            config.nats.url.starts_with("nats://nats.example.test:4222"),
+            "{}",
+            config.nats.url
+        );
+
+        for rendered in [
+            config.nats.url.clone(),
+            format!("{:?}", config.nats),
+            format!("{config:?}"),
+        ] {
+            for secret in [
+                "sentinel-user",
+                "sentinel-password",
+                "tenant",
+                "sentinel-token",
+                "sentinel-fragment",
+            ] {
+                assert!(!rendered.contains(secret), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn nats_url_environment_override_is_redacted() {
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|name| {
+                (name == NATS_URL_ENV)
+                    .then(|| "nats://sentinel-user:sentinel-password@nats.example.test:4222".into())
+            },
+        )
+        .unwrap();
+        assert!(
+            config.nats.url.starts_with("nats://nats.example.test:4222"),
+            "{}",
+            config.nats.url
+        );
+        assert!(!config.nats.url.contains("sentinel"));
+        assert!(!format!("{config:?}").contains("sentinel"));
+    }
+
+    #[test]
+    fn nats_url_errors_name_the_requirement_without_echoing_the_value() {
+        for (url, expected) in [
+            (
+                "nats://sentinel-user:sentinel-password@",
+                "valid nats:// or tls:// URL",
+            ),
+            (
+                "http://sentinel-user:sentinel-password@nats.example.test:4222",
+                "scheme",
+            ),
+            ("nats:path-sentinel-password", "host"),
+            (
+                "nats://:sentinel-password@nats.example.test:4222",
+                "userinfo",
+            ),
+        ] {
+            let text = format!(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {url:?}"
+            );
+            let err = Config::load_with_env(&text, &|_| None).unwrap_err();
+            let rendered = err.to_string();
+            assert!(!rendered.contains("sentinel"), "{rendered}");
+            assert!(rendered.contains(expected), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn tls_url_requires_tls_for_every_connection() {
+        for url in [
+            "tls://nats.example.test:4222",
+            "tls://sentinel-user:sentinel-password@nats.example.test:4222",
+            "tls://sentinel-token@nats.example.test:4222",
+        ] {
+            let text = format!(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {url:?}"
+            );
+            let config = Config::load_with_env(&text, &|_| None).unwrap();
+            assert!(
+                config.nats.url.starts_with("tls://nats.example.test:4222"),
+                "{}",
+                config.nats.url
+            );
+            assert!(
+                format!("{:?}", config.nats.options).contains("\"tls_required\": true"),
+                "{:?}",
+                config.nats.options
+            );
+            assert!(!format!("{:?}", config.nats.options).contains("sentinel"));
+        }
+        let plain = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = 'nats://nats.example.test:4222'",
+            &|_| None,
+        )
+        .unwrap();
+        assert!(format!("{:?}", plain.nats.options).contains("\"tls_required\": false"));
+    }
+
+    #[test]
+    fn nats_userinfo_percent_escapes_are_decoded() {
+        assert_eq!(percent_decode("sentinel%40user"), "sentinel@user");
+        assert_eq!(percent_decode("p%3Ass%2Fword"), "p:ss/word");
+        assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn toml_parse_errors_omit_the_credential_line() {
+        let text = "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = 'nats://sentinel-user:sentinel-password@nats.example.test:4222\n";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert!(rendered.contains("line 4"), "{rendered}");
+        assert!(rendered.contains("invalid literal string"), "{rendered}");
+    }
+
+    #[test]
+    fn toml_type_errors_do_not_echo_credential_values() {
+        let text = "nats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'\n[control]\ndatabase_url = 'postgres://localhost/db'";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert!(rendered.contains("invalid type"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    #[test]
+    fn toml_unknown_field_keys_do_not_echo_credentials() {
+        let text = "\"nats://sentinel-user:sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://localhost/db'";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert!(rendered.contains("unknown field"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    #[test]
+    fn toml_unknown_field_keys_with_an_embedded_backtick_do_not_echo_credentials() {
+        let text = "\"nats://sentinel-user:before`sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://localhost/db'";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        for secret in ["sentinel", "before", "nats.example.test", "4222"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert!(rendered.contains("unknown field"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    #[test]
+    fn erasure_window_defaults_and_parses() {
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(config.api.erasure_window, None);
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n[api]\nerasure_window = '22:30-01:00'",
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(config.api.erasure_window, Some((22 * 60 + 30, 60)));
+        for window in ["2am-6am", "24:00-06:00", "02:00-02:00"] {
+            let text = format!(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\n[api]\nerasure_window = '{window}'"
+            );
+            assert!(Config::load_with_env(&text, &|_| None).is_err(), "{window}");
+        }
     }
 }

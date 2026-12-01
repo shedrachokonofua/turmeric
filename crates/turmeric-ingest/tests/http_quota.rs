@@ -220,6 +220,8 @@ async fn world_with(
         objects: None,
         kek_lookup: None,
         nats: None,
+        erasure_start: 0,
+        erasure_end: 24 * 60,
     });
     Some(World {
         api,
@@ -283,6 +285,7 @@ fn state(
         replay_quota: Arc::new(turmeric_ingest::replay_quota::Adapter::new(
             evaluator, clock, retention,
         )),
+        batch_gate: Default::default(),
     }
 }
 
@@ -387,12 +390,13 @@ async fn patch_cap(world: &World, cap: i64) {
                 .uri(format!("/api/v1/projects/{}", world.project_id))
                 .header(header::AUTHORIZATION, format!("Bearer {}", world.token))
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, "*")
                 .body(Body::from(json!({"settings": settings}).to_string()))
                 .expect("patch"),
         )
         .await
         .expect("patch response");
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.status(), StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(80)).await;
 }
 

@@ -5,7 +5,10 @@ pub mod assets;
 pub mod control;
 mod definitions;
 pub mod edge;
+pub mod erasure;
+mod erasures_http;
 pub mod events;
+mod iac;
 mod queries;
 pub mod replay;
 mod replay_shred;
@@ -54,21 +57,138 @@ pub struct AppState {
     /// `None` in tests that do not exercise replay deletion; production always
     /// connects, because the API role and the ingest role do not share a process.
     pub nats: Option<async_nats::Client>,
+    /// Off-peak window for event deletes, minutes from UTC midnight,
+    /// `erasure_end` exclusive. Replay keys are destroyed as soon as the
+    /// request is leased, before this window. Defaults are 02:00 and 06:00;
+    /// tests set a window that is already open.
+    pub erasure_start: u16,
+    pub erasure_end: u16,
 }
 
 impl AppState {
-    /// The ClickHouse client for one authenticated project.
+    /// The trusted reader capability for one authenticated project.
     ///
-    /// `ch_project_id` is the id authorization already resolved. The factory
-    /// derives `turmeric_ro_<ch_project_id>` and uses only the mounted
-    /// password. A missing factory, a missing entry, or an invalid id is an
-    /// internal problem whose body contains no secret and no writer client.
-    pub fn project_reader(&self, ch_project_id: &str) -> Result<clickhouse::Client, Problem> {
+    /// A platform token cannot carry an access-policy binding (decision 22),
+    /// so it uses the explicit no-policy project path. Every other subject
+    /// resolves its server-side effective context. A restricted context needs
+    /// the ready descriptor [`turmeric_chaccess::restricted_descriptor`]
+    /// returns; while unready, missing or stale, this fails closed with 503.
+    /// No path falls back from a restricted context to the project reader or
+    /// [`Self::clickhouse`].
+    pub async fn read_capability(
+        &self,
+        project: &turmeric_control::Project,
+        principal: &turmeric_control::Principal,
+    ) -> Result<turmeric_chaccess::ReadCapability, Problem> {
         let Some(readers) = &self.readers else {
             tracing::error!("api: project-reader credentials are not configured");
             return Err(Problem::internal());
         };
-        readers.reader(ch_project_id).map_err(|error| {
+        if principal.actor.access_subject().is_none() {
+            return readers
+                .project_capability(&project.ch_project_id)
+                .map_err(|error| {
+                    tracing::error!(error = %error, "api: project-reader credential rejected");
+                    Problem::internal()
+                });
+        }
+        let access = match self
+            .control
+            .resolve_effective_access(principal, project.id)
+            .await
+        {
+            Ok(access) => access,
+            Err(turmeric_control::Error::AccessUnavailable(_)) => {
+                tracing::warn!(
+                    project_id = %project.id,
+                    ch_project_id = %project.ch_project_id,
+                    "api: effective access is temporarily unavailable"
+                );
+                return Err(Problem::restricted_reader_unavailable());
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "api: effective access resolution failed");
+                return Err(Problem::internal());
+            }
+        };
+        let descriptor = match &access.scope {
+            turmeric_query::EffectiveScope::Unrestricted => None,
+            turmeric_query::EffectiveScope::Restricted(_) => {
+                match readers.published_descriptor(&project.ch_project_id, &access) {
+                    Some(descriptor) => Some(descriptor),
+                    None => {
+                        tracing::warn!(
+                            project_id = %project.id,
+                            ch_project_id = %project.ch_project_id,
+                            authority = %access.authority.id,
+                            "api: restricted read surface is not published"
+                        );
+                        return Err(Problem::restricted_reader_unavailable());
+                    }
+                }
+            }
+        };
+        let restricted = descriptor.is_some();
+        readers
+            .capability(project, &access, descriptor.as_ref())
+            .map_err(|error| {
+                tracing::error!(error = %error, "api: reader capability rejected");
+                if restricted {
+                    Problem::restricted_reader_unavailable()
+                } else {
+                    Problem::internal()
+                }
+            })
+    }
+
+    /// Re-verify an issued capability against the current mount and the
+    /// principal's current effective access. Execution and result-delivery
+    /// owners call it before executing and before delivering (spec §10), so an
+    /// already-issued client cannot return rows across a later withdrawal,
+    /// replacement or revocation.
+    pub async fn revalidate_read(
+        &self,
+        project: &turmeric_control::Project,
+        principal: &turmeric_control::Principal,
+        reader: &turmeric_chaccess::ReadCapability,
+    ) -> Result<(), Problem> {
+        if principal.actor.access_subject().is_none() {
+            return reader.check_current().map_err(|error| {
+                tracing::warn!(error = %error, "api: project read credential no longer current");
+                Problem::read_credential_changed()
+            });
+        }
+        let access = match self
+            .control
+            .resolve_effective_access(principal, project.id)
+            .await
+        {
+            Ok(access) => access,
+            Err(turmeric_control::Error::AccessUnavailable(_)) => {
+                return Err(Problem::restricted_reader_unavailable());
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "api: revalidation access resolution failed");
+                return Err(Problem::internal());
+            }
+        };
+        reader.check(&access).map_err(|error| {
+            tracing::warn!(error = %error, "api: read credential no longer current");
+            Problem::read_credential_changed()
+        })
+    }
+
+    /// The explicit no-policy project path for a call site that cannot name a
+    /// principal. A restricted subject must use [`Self::read_capability`].
+    pub fn project_reader(
+        &self,
+        ch_project_id: &str,
+    ) -> Result<turmeric_chaccess::ReadCapability, Problem> {
+        let Some(readers) = &self.readers else {
+            tracing::error!("api: project-reader credentials are not configured");
+            return Err(Problem::internal());
+        };
+        readers.project_capability(ch_project_id).map_err(|error| {
             tracing::error!(error = %error, "api: project-reader credential rejected");
             Problem::internal()
         })
@@ -86,6 +206,11 @@ pub struct ServeSettings {
     pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
     /// NATS url from `[nats]`. Shred notices go here; ingest subscribes.
     pub nats_url: String,
+    /// Client authentication parsed from the URL userinfo.
+    pub nats_options: async_nats::ConnectOptions,
+    /// Off-peak window for event deletes, minutes from UTC midnight,
+    /// `erasure_end` exclusive. `None` uses 02:00–06:00.
+    pub erasure_window: Option<(u16, u16)>,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -96,7 +221,9 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let listen = settings.listen;
-    let nats = async_nats::connect(&settings.nats_url)
+    let nats = settings
+        .nats_options
+        .connect(&settings.nats_url)
         .await
         .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
     let state = AppState {
@@ -105,14 +232,22 @@ pub async fn serve(
         clickhouse: settings.clickhouse.clone(),
         readers: settings.readers.clone(),
         metrics: turmeric_telemetry::metrics(),
-        objects: settings.objects,
+        objects: settings.objects.clone(),
         kek_lookup: settings.kek_lookup,
-        nats: Some(nats),
+        nats: Some(nats.clone()),
+        erasure_start: settings
+            .erasure_window
+            .map(|(start, _)| start)
+            .unwrap_or(2 * 60),
+        erasure_end: settings
+            .erasure_window
+            .map(|(_, end)| end)
+            .unwrap_or(6 * 60),
     };
     let jobs = settings.readers.clone().map(|readers| {
         let runner = runner::Runner::new(
-            settings.control,
-            settings.clickhouse,
+            settings.control.clone(),
+            settings.clickhouse.clone(),
             readers,
             turmeric_telemetry::metrics(),
             format!("api-{}", listen),
@@ -128,6 +263,22 @@ pub async fn serve(
         });
         (shutdown_tx, handle)
     });
+    let erasures = erasure::Runner::new(
+        settings.control,
+        settings.clickhouse,
+        settings.objects,
+        Some(nats),
+        format!("api-{}", listen),
+        erasure::DEFAULT_LEASE_TTL,
+    );
+    let (erasure_tx, erasure_rx) = tokio::sync::watch::channel(false);
+    let erasure_handle = tokio::spawn(async move {
+        erasures
+            .run(async move {
+                let _ = erasure_rx.clone().changed().await;
+            })
+            .await;
+    });
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
@@ -139,7 +290,25 @@ pub async fn serve(
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
     }
+    let _ = erasure_tx.send(true);
+    let _ = erasure_handle.await;
     server
+}
+/// Builds the erasure runner the API role and the service test share.
+pub fn erasure_runner(
+    control: turmeric_control::Control,
+    clickhouse: clickhouse::Client,
+    objects: Option<turmeric_objects::Storage>,
+    owner: impl Into<String>,
+) -> erasure::Runner {
+    erasure::Runner::new(
+        control,
+        clickhouse,
+        objects,
+        None,
+        owner,
+        erasure::DEFAULT_LEASE_TTL,
+    )
 }
 
 pub fn router(state: AppState) -> Router {
@@ -227,37 +396,46 @@ async fn require_bearer(
     }
 }
 
+/// The RFC 9457 `type` of a problem that has no more specific URI.
+const ABOUT_BLANK: &str = "about:blank";
+
 /// An RFC 9457 `application/problem+json` error response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     status: StatusCode,
     title: &'static str,
     detail: String,
+    kind: &'static str,
 }
 
 impl Problem {
-    pub fn unauthorized() -> Self {
+    pub fn new(status: StatusCode, title: &'static str, detail: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::UNAUTHORIZED,
-            title: "Unauthorized",
-            detail: "a valid bearer token is required".into(),
+            status,
+            title,
+            detail: detail.into(),
+            kind: ABOUT_BLANK,
         }
+    }
+
+    pub fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "a valid bearer token is required",
+        )
     }
 
     pub fn bad_request(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            title: "Bad Request",
-            detail: detail.into(),
-        }
+        Self::new(StatusCode::BAD_REQUEST, "Bad Request", detail)
     }
 
     pub fn forbidden() -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            title: "Forbidden",
-            detail: "the token is not valid for this project".into(),
-        }
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "the token is not valid for this project",
+        )
     }
 
     pub fn not_found() -> Self {
@@ -265,53 +443,106 @@ impl Problem {
     }
 
     pub fn not_found_detail(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            title: "Not Found",
-            detail: detail.into(),
-        }
+        Self::new(StatusCode::NOT_FOUND, "Not Found", detail)
     }
 
     pub fn internal() -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            title: "Internal Server Error",
-            detail: "the query failed".into(),
-        }
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            "the query failed",
+        )
+    }
+
+    /// The operation's output structure cannot be produced under the current
+    /// data-view restriction. The route fails closed instead of emitting a
+    /// masked or structurally ambiguous result.
+    pub fn restricted_operation() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "the operation cannot be performed under the current data-view restriction",
+        )
     }
 
     /// The route's own response cap, distinct from a ClickHouse profile limit.
     pub fn result_too_large(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            title: "Query result too large",
-            detail: detail.into(),
-        }
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Query result too large",
+            detail,
+        )
     }
 
     pub fn too_many(detail: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            title: "Too Many Requests",
-            detail: detail.into(),
-        }
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "Too Many Requests", detail)
     }
 
     /// A restricted principal on a route that needs the native restricted
     /// read surface. Distinct from a control-plane outage.
     pub fn restricted_unavailable() -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            title: "Restricted SQL unavailable",
-            detail: "this deployment has no published restricted read surface".into(),
-        }
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Restricted SQL unavailable",
+            "this deployment has no published restricted read surface",
+        )
     }
 
     pub fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Unavailable",
+            "the control plane is unavailable",
+        )
+    }
+
+    /// `If-Match` names a version the resource no longer has (spec §11).
+    pub fn precondition_failed() -> Self {
+        Self {
+            status: StatusCode::PRECONDITION_FAILED,
+            title: "Precondition Failed",
+            detail: "the resource changed since it was read; read it again and retry with its current ETag".into(),
+            kind: "urn:turmeric:problem:precondition-failed",
+        }
+    }
+
+    /// Changing an existing resource requires `If-Match` (spec §11).
+    pub fn precondition_required() -> Self {
+        Self {
+            status: StatusCode::PRECONDITION_REQUIRED,
+            title: "Precondition Required",
+            detail: "an If-Match header with the resource's current ETag is required to change an existing resource".into(),
+            kind: "urn:turmeric:problem:precondition-required",
+        }
+    }
+
+    /// The resource's owner is not the one the request presents (spec §11).
+    pub fn managed_by(owner: &str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            title: "Conflict",
+            detail: format!(
+                "the resource is managed by {owner}; send X-Turmeric-Managed-By: {owner}"
+            ),
+            kind: "urn:turmeric:problem:managed-by",
+        }
+    }
+
+    pub fn restricted_reader_unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            title: "Service Unavailable",
-            detail: "the control plane is unavailable".into(),
+            title: "Restricted reader unavailable",
+            detail: "the project's restricted read surface is not ready".into(),
+            kind: ABOUT_BLANK,
+        }
+    }
+
+    pub fn read_credential_changed() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            title: "Reader unavailable",
+            detail: "the read credential changed or was revoked".into(),
+            kind: ABOUT_BLANK,
         }
     }
 
@@ -327,7 +558,7 @@ impl Problem {
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let body = json!({
-            "type": "about:blank",
+            "type": self.kind,
             "title": self.title,
             "status": self.status.as_u16(),
             "detail": self.detail,

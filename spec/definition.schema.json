@@ -8,6 +8,13 @@
     "definition": {
       "$ref": "#/$defs/DefinitionDocument"
     },
+    "managed_by": {
+      "description": "Owner claim for the definition (`^[a-z0-9_-]{1,64}$`). Absent keeps the stored\nowner, `null` releases it, and a string claims the definition for that owner.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "rows": {
       "description": "Only lookup tables accept rows. Omission replaces rows with an empty map.",
       "type": "object",

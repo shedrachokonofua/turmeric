@@ -24,7 +24,10 @@ use turmeric_chaccess::ReaderFactory;
 use turmeric_control::{
     Control, Error, PgListener, QueryJob, QueryLease, QueryOutcome, QueryProblem,
 };
-use turmeric_query::{CompileContext, Insight, ResolveError, compile_resolved, is_lease_expired};
+use turmeric_query::{
+    CompileContext, EffectiveAccess, EffectiveScope, Insight, ResolveError, ResultBudget,
+    compile_resolved, is_lease_expired, is_result_too_large,
+};
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
@@ -329,7 +332,7 @@ impl Runner {
         {
             return AttemptEnd::Lost;
         }
-        let Some(project) = self.project(lease.project_id).await else {
+        let Some(details) = self.control.read_project(lease.project_id).await.ok() else {
             return self.fail(problem(
                 "project_missing",
                 "Project missing",
@@ -337,20 +340,22 @@ impl Runner {
                 "the project no longer exists",
             ));
         };
-        let reader = match reader_override {
-            Some(reader) => reader,
-            None => match self.readers.reader(&project.ch_project_id) {
-                Ok(reader) => reader,
-                Err(_) => {
-                    return self.fail(problem(
-                        "reader_unavailable",
-                        "Project reader unavailable",
-                        500,
-                        "no read-only credential is mounted for the project",
-                    ));
-                }
+        let project = details.project;
+        let capability = match reader_override {
+            Some(_) => None,
+            None => match self.attempt_reader(lease, &project).await {
+                Ok(capability) => Some(capability),
+                Err(problem) => return self.fail(problem),
             },
         };
+        let reader = reader_override.unwrap_or_else(|| {
+            capability
+                .as_ref()
+                .expect("a production attempt has a capability")
+                .0
+                .client()
+                .clone()
+        });
         let insight: Insight = match serde_json::from_value(lease.insight.clone()) {
             Ok(insight) => insight,
             Err(_) => {
@@ -365,8 +370,13 @@ impl Runner {
         let now = Utc::now();
         let context = CompileContext {
             project_id: &project.ch_project_id,
-            timezone: &project.timezone,
+            timezone: &details.settings.timezone,
             now,
+            leaf: capability
+                .as_ref()
+                .and_then(|(capability, _)| capability.events_view())
+                .map(turmeric_query::ReadLeaf::surface)
+                .unwrap_or_default(),
         };
         let compiled = match compile_resolved(&reader, &insight, context).await {
             Ok(compiled) => compiled,
@@ -390,11 +400,26 @@ impl Runner {
         // was lost. The lease deadline is the start guard: ClickHouse refuses a
         // start after `lease.expires_at`, so a lost lease cannot start a query
         // late. The deadline is copied, so the heartbeat can still renew.
+        if let Some((capability, access)) = &capability {
+            let current = match access {
+                Some(access) => capability.check(access),
+                None => capability.check_current(),
+            };
+            if current.is_err() {
+                return self.fail(problem(
+                    "reader_unavailable",
+                    "Reader unavailable",
+                    503,
+                    "the read credential changed or was revoked",
+                ));
+            }
+        }
         let executed = compiled.execute_measured(
             &reader,
             Some(query_id.as_str()),
             None,
             Some(lease.expires_at),
+            Some(ResultBudget::job()),
         );
         tokio::pin!(executed);
         let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
@@ -412,6 +437,20 @@ impl Runner {
         };
         match executed {
             Ok(measured) => {
+                if let Some((capability, access)) = &capability {
+                    let current = match access {
+                        Some(access) => capability.check(access),
+                        None => capability.check_current(),
+                    };
+                    if current.is_err() {
+                        return self.fail(problem(
+                            "reader_unavailable",
+                            "Reader unavailable",
+                            503,
+                            "the read credential changed before the result was delivered",
+                        ));
+                    }
+                }
                 let outcome = match serde_json::to_value(&measured.result) {
                     Ok(value) => QueryOutcome::Succeeded(value),
                     Err(_) => QueryOutcome::Failed(problem(
@@ -432,6 +471,16 @@ impl Runner {
                 // is gone, so the attempt ends as lost and records nothing more.
                 if is_lease_expired(&error) {
                     return AttemptEnd::Lost;
+                }
+                // Decoding refused the result before it was built. This is not
+                // a ClickHouse error: the code is the local budget refusal.
+                if is_result_too_large(&error) {
+                    return self.fail(problem(
+                        "result_too_large",
+                        "Query result too large",
+                        422,
+                        "the result exceeds 1048576 bytes of JSON",
+                    ));
                 }
                 // An error response carries no summary the client can read,
                 // so a failed or cancelled attempt reports no rows read.
@@ -454,12 +503,85 @@ impl Runner {
         })
     }
 
-    async fn project(&self, project_id: Uuid) -> Option<ProjectContext> {
-        let details = self.control.read_project(project_id).await.ok()?;
-        Some(ProjectContext {
-            ch_project_id: details.project.ch_project_id,
-            timezone: details.settings.timezone,
-        })
+    /// Builds the reader capability for a leased job from its recorded
+    /// principal and the current effective access context. A restricted
+    /// context needs a ready descriptor; a missing, stale or unready surface
+    /// fails the job instead of falling back to the project reader.
+    async fn attempt_reader(
+        &self,
+        lease: &QueryLease,
+        project: &turmeric_control::Project,
+    ) -> std::result::Result<
+        (turmeric_chaccess::ReadCapability, Option<EffectiveAccess>),
+        QueryProblem,
+    > {
+        let access = match self
+            .control
+            .resolve_recorded_access(project.id, &lease.principal)
+            .await
+        {
+            Ok(access) => access,
+            Err(error) => {
+                tracing::error!(error = %error, job_id = %lease.job_id, "query runner: access resolution failed");
+                return Err(problem(
+                    "reader_unavailable",
+                    "Reader unavailable",
+                    503,
+                    "the query's effective access could not be resolved",
+                ));
+            }
+        };
+        let Some(access) = access else {
+            return self
+                .readers
+                .project_capability(&project.ch_project_id)
+                .map(|capability| (capability, None))
+                .map_err(|error| {
+                    tracing::error!(error = %error, "query runner: project-reader credential rejected");
+                    problem(
+                        "reader_unavailable",
+                        "Project reader unavailable",
+                        500,
+                        "no read-only credential is mounted for the project",
+                    )
+                });
+        };
+        let descriptor = match &access.scope {
+            EffectiveScope::Unrestricted => None,
+            EffectiveScope::Restricted(_) => {
+                match self
+                    .readers
+                    .published_descriptor(&project.ch_project_id, &access)
+                {
+                    Some(descriptor) => Some(descriptor),
+                    None => {
+                        tracing::warn!(
+                            job_id = %lease.job_id,
+                            project_id = %project.id,
+                            "query runner: restricted read surface is not published"
+                        );
+                        return Err(problem(
+                            "reader_unavailable",
+                            "Restricted reader unavailable",
+                            503,
+                            "the restricted read surface is not published",
+                        ));
+                    }
+                }
+            }
+        };
+        self.readers
+            .capability(project, &access, descriptor.as_ref())
+            .map(|capability| (capability, Some(access)))
+            .map_err(|error| {
+                tracing::error!(error = %error, job_id = %lease.job_id, "query runner: reader capability rejected");
+                problem(
+                    "reader_unavailable",
+                    "Reader unavailable",
+                    503,
+                    "the read capability does not match the current access context",
+                )
+            })
     }
 
     async fn created_at(&self, project_id: Uuid, job_id: Uuid) -> DateTime<Utc> {
@@ -538,11 +660,6 @@ where
 /// with the future, rather than on a guard held across an await.
 fn record_outcome(outcome: &str) {
     tracing::Span::current().record("outcome", outcome);
-}
-
-struct ProjectContext {
-    ch_project_id: String,
-    timezone: String,
 }
 
 enum AttemptEnd {
@@ -833,7 +950,8 @@ mod tests {
                 turmeric_store::client("http://127.0.0.1:9", "default", ""),
                 ReaderFactory::new(
                     "http://127.0.0.1:9",
-                    ReaderManifest::parse(b"{\"projects\":{}}").expect("empty manifest"),
+                    ReaderManifest::parse(b"{\"version\":2,\"projects\":{},\"restricted\":{}}")
+                        .expect("empty manifest"),
                 ),
                 Metrics::in_memory(),
                 "api-test",

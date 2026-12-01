@@ -35,6 +35,7 @@ fn context(project: &str) -> CompileContext<'_> {
         project_id: project,
         timezone: "Europe/Berlin",
         now: Utc::now(),
+        leaf: Default::default(),
     }
 }
 
@@ -143,6 +144,8 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         slug: a.clone(),
         name: a.clone(),
         ch_project_id: a.clone(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     };
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)

@@ -153,6 +153,7 @@ async fn harness_state() -> Option<(
         replay: None,
         quota,
         replay_quota,
+        batch_gate: Default::default(),
     };
     Some((state, js, metrics, project))
 }

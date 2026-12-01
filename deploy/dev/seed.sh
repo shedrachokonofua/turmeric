@@ -7,10 +7,10 @@
 # project's read-only ClickHouse user and writes its mounted reader manifest.
 # Re-running is a no-op for identity and reader passwords: `token mint` proves
 # the project, its stored origin and its active signing key are usable, routine
-# `clickhouse-sync` preserves an existing reader password, and a reader is
-# rotated only when the manifest is missing. Secrets stay out of committed
-# files; the manifest is gitignored and written with mode 0600.
-# The reader manifest merge needs node, as deploy/acceptance/api.sh does.
+# `clickhouse-sync` preserves an existing reader password, and a bounded
+# `--rotate --project` is used only when an existing reader has no published
+# password. Secrets stay out of committed files; the versioned manifest is
+# gitignored and written atomically with mode 0600.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -24,19 +24,10 @@ origin=${TURMERIC_DEV_ORIGIN:-http://127.0.0.1:4173}
 local_origin=${TURMERIC_DEV_LOCAL_ORIGIN:-http://localhost:4173}
 manifest=${TURMERIC_DEV_READERS:-deploy/dev/readers.json}
 
-# Both checks run before any identity or ClickHouse work: clickhouse-sync prints
-# a reader password only once, so failing after it would lose that password.
-command -v node >/dev/null 2>&1 || {
-    printf '%s\n' 'seed.sh needs node to merge the reader manifest' >&2
-    exit 1
-}
-if [ -e "$manifest" ] && ! node -e '
-    const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    if (typeof d.projects !== "object" || d.projects === null || Array.isArray(d.projects)) process.exit(1);
-' "$manifest" 2>/dev/null; then
-    printf 'reader manifest %s is not the documented {"projects":{...}} document; repair or remove it first\n' "$manifest" >&2
-    exit 1
-fi
+# `clickhouse-sync --manifest` reads, merges and atomically rewrites the
+# versioned document. The producer is the binary that also owns the ClickHouse
+# credentials.
+
 
 turmeric() {
     "$bin" --config "$config" "$@"
@@ -77,37 +68,28 @@ else
 fi
 
 # Routine sync creates a missing reader and covers new tables without touching
-# an existing password. It prints a password only for a user created now.
-sync_output=$(turmeric bootstrap clickhouse-sync --project "$ch_project_id")
-password=$(printf '%s\n' "$sync_output" | sed -n 's/^clickhouse_password=//p' | tail -n 1)
-if [ -z "$password" ] && { [ ! -s "$manifest" ] || ! grep -q "\"$ch_project_id\"" "$manifest"; }; then
-    # The reader exists but its password is not on disk. Rotation is the only
-    # way to recover it; this project alone is affected.
-    sync_output=$(turmeric bootstrap clickhouse-sync --rotate --project "$ch_project_id")
-    password=$(printf '%s\n' "$sync_output" | sed -n 's/^clickhouse_password=//p' | tail -n 1)
-fi
-if [ -n "$password" ]; then
-    umask 077
-    # Merge this project into the existing manifest so other projects keep
-    # their passwords. node writes a sibling file and renames it into place.
-    READER_CH_PROJECT=$ch_project_id READER_PASSWORD=$password node -e '
-      const fs = require("fs");
-      const path = process.argv[1];
-      let document = { projects: {} };
-      try {
-        document = JSON.parse(fs.readFileSync(path, "utf8"));
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
-      document.projects[process.env.READER_CH_PROJECT] = { password: process.env.READER_PASSWORD };
-      const staging = `${path}.${process.pid}.tmp`;
-      fs.writeFileSync(staging, JSON.stringify(document) + "\n", { mode: 0o600 });
-      fs.renameSync(staging, path);
-    ' "$manifest"
-    printf 'wrote reader manifest %s; a running API reloads it before the next project read\n' "$manifest"
-else
-    printf 'reader credentials in %s are unchanged; a running API keeps using them\n' "$manifest"
-fi
+# an existing password. It writes the versioned document atomically, so a
+# running API reloads it before its next project read. An existing reader whose
+# password is not in the document needs a bounded rotation; a retired document
+# needs the explicit all-project cutover.
+sync_reader() {
+    if output=$(turmeric bootstrap clickhouse-sync --project "$ch_project_id" \
+        --manifest "$manifest" 2>&1); then
+        printf '%s\n' "$output" >&2
+    elif printf '%s\n' "$output" | grep -q -- '--cutover'; then
+        printf '%s\n' "$output" >&2
+        turmeric bootstrap clickhouse-sync --cutover --manifest "$manifest"
+    elif printf '%s\n' "$output" | grep -q -- '--rotate --project'; then
+        printf '%s\n' "$output" >&2
+        turmeric bootstrap clickhouse-sync --rotate --project "$ch_project_id" \
+            --manifest "$manifest"
+    else
+        printf '%s\n' "$output" >&2
+        return 1
+    fi
+}
+sync_reader
+printf 'reader manifest %s is current; a running API reloads it before the next project read\n' "$manifest"
 
 if [ "$seeded" = 1 ]; then
     printf 'dev seed already applied: project %s and its signing key are usable\n' "$project"

@@ -230,6 +230,7 @@ fn replay(project: &str, day: NaiveDate, bytes_stored: u64) -> IngestedReplayInd
         project_id: project.into(),
         records: vec![ReplayChunk {
             session_id: "replay".into(),
+            distinct_id: String::new(),
             seq: 0,
             object_key: format!("replay/{project}/chunk"),
             first_ts: ts,
@@ -281,9 +282,13 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
         .await
         .expect("reader user");
     let manifest = turmeric_chaccess::ReaderManifest::parse(
-        json!({"projects": {project.clone(): {"password": credentials.password}}})
-            .to_string()
-            .as_bytes(),
+        json!({
+            "version": 2,
+            "projects": {project.clone(): {"password": credentials.password}},
+            "restricted": {},
+        })
+        .to_string()
+        .as_bytes(),
     )
     .expect("manifest");
     state.readers = Some(turmeric_chaccess::ReaderFactory::new(
@@ -500,12 +505,13 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
                 .uri(format!("/api/v1/projects/{project_id}"))
                 .header(header::AUTHORIZATION, format!("Bearer {writer}"))
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, "*")
                 .body(Body::from(json!({"settings": settings}).to_string()))
                 .expect("patch"),
         )
         .await
         .expect("patch response");
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.status(), StatusCode::OK);
     let stored = control.settings(project_id).await.expect("settings");
     assert_eq!(stored.max_events_per_day, Some(10));
     assert_eq!(stored.max_replay_bytes_per_day, Some(20));

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 /// Provisioning rewrites the shared profile and quota, so tests that need
 /// readers take this lock instead of racing `clickhouse-sync` semantics.
-static PROVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static PROVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A factory holding reader credentials for `ch_project_ids`, provisioned
 /// through the real ClickHouse path. `None` without a ClickHouse URL.
@@ -23,6 +23,8 @@ pub async fn readers(ch_project_ids: &[&str]) -> Option<turmeric_chaccess::Reade
             slug: (*ch_project_id).to_owned(),
             name: (*ch_project_id).to_owned(),
             ch_project_id: (*ch_project_id).to_owned(),
+            version: 1,
+            managed_by: None,
             created_at: chrono::Utc::now(),
         };
         let credentials = turmeric_chaccess::ensure_project(&admin, &project)
@@ -33,7 +35,8 @@ pub async fn readers(ch_project_ids: &[&str]) -> Option<turmeric_chaccess::Reade
             serde_json::json!({ "password": credentials.password }),
         );
     }
-    let document = serde_json::json!({ "projects": projects }).to_string();
+    let document =
+        serde_json::json!({ "version": 2, "projects": projects, "restricted": {} }).to_string();
     let manifest =
         turmeric_chaccess::ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
     Some(turmeric_chaccess::ReaderFactory::new(url, manifest))
@@ -64,7 +67,7 @@ pub async fn project_state(
     let control = control().await?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&suffix, "API test", &Actor::Platform)
+        .create_org(&format!("api-{suffix}"), "API test", &Actor::Platform)
         .await
         .unwrap();
     let project = control
@@ -105,6 +108,8 @@ pub async fn project_state(
             objects,
             kek_lookup,
             nats: None,
+            erasure_start: 0,
+            erasure_end: 24 * 60,
         },
         token.plaintext,
         project.project.id,

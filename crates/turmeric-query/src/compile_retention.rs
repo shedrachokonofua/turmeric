@@ -142,57 +142,63 @@ impl CompiledRetention {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(RetentionResult, Option<u64>), clickhouse::error::Error> {
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
-        let (rows, read_rows) = fetch_measured::<RetentionRow>(
+        let sampling = self.sampling.clone();
+        let mut charge = Charge::new(budget, "{\"cohorts\":[", &sampling_suffix(&sampling));
+        let mut cohorts = Vec::new();
+        let read_rows = for_each_row(
             reader_query(reader, &sql, &self.parameters),
             lease_guarded,
+            |row: RetentionRow| {
+                if self.brackets.is_empty() && row.horizon > MAX_BRACKET {
+                    return Err(clickhouse::error::Error::Custom(format!(
+                        "retention horizon of {} units exceeds the {MAX_BRACKET}-unit cap; pass explicit brackets",
+                        row.horizon
+                    )));
+                }
+                let brackets: Vec<u32> = if self.brackets.is_empty() {
+                    (0..=row.horizon).collect()
+                } else {
+                    std::iter::once(0)
+                        .chain(self.brackets.iter().copied())
+                        .collect()
+                };
+                let mut size = row.size;
+                if let Some(sampling) = &sampling {
+                    size = sampling.scale_count(size);
+                }
+                let mut cohort = RetentionCohort {
+                    start_ms: row.start_ms,
+                    size,
+                    values: Vec::new(),
+                };
+                // The shell is reserved before it is stored, and each scaled
+                // value is reserved before it is appended. A value that does
+                // not fit is not in the cohort.
+                charge.open_cohort(&cohort)?;
+                for bracket in brackets {
+                    let mut persons = row
+                        .offsets
+                        .iter()
+                        .position(|offset| *offset == bracket)
+                        .map(|index| row.counts.get(index).copied().unwrap_or(0))
+                        .unwrap_or(0);
+                    if let Some(sampling) = &sampling {
+                        persons = sampling.scale_count(persons);
+                    }
+                    let value = RetentionValue { bracket, persons };
+                    charge.cohort_value(&mut cohort, &value)?;
+                    cohort.values.push(value);
+                }
+                charge.finish_cohort(&cohort)?;
+                cohorts.push(cohort);
+                Ok(())
+            },
         )
         .await?;
-        let mut cohorts = Vec::with_capacity(rows.len());
-        for row in rows {
-            // Empty brackets are every unit from the cohort through its horizon.
-            // Offsets past MAX_BRACKET are not counted, so a longer horizon is
-            // refused rather than returned with missing units.
-            if self.brackets.is_empty() && row.horizon > MAX_BRACKET {
-                return Err(clickhouse::error::Error::Custom(format!(
-                    "retention horizon of {} units exceeds the {MAX_BRACKET}-unit cap; pass explicit brackets",
-                    row.horizon
-                )));
-            }
-            let brackets: Vec<u32> = if self.brackets.is_empty() {
-                (0..=row.horizon).collect()
-            } else {
-                std::iter::once(0)
-                    .chain(self.brackets.iter().copied())
-                    .collect()
-            };
-            let mut values = Vec::with_capacity(brackets.len());
-            for bracket in brackets {
-                let persons = row
-                    .offsets
-                    .iter()
-                    .position(|offset| *offset == bracket)
-                    .map(|index| row.counts.get(index).copied().unwrap_or(0))
-                    .unwrap_or(0);
-                values.push(RetentionValue { bracket, persons });
-            }
-            cohorts.push(RetentionCohort {
-                start_ms: row.start_ms,
-                size: row.size,
-                values,
-            });
-        }
-        let sampling = self.sampling.clone();
-        if let Some(sampling) = &sampling {
-            for cohort in &mut cohorts {
-                cohort.size = sampling.scale_count(cohort.size);
-                for value in &mut cohort.values {
-                    value.persons = sampling.scale_count(value.persons);
-                }
-            }
-        }
         Ok((RetentionResult { cohorts, sampling }, read_rows))
     }
 }
@@ -209,43 +215,50 @@ impl CompiledStickiness {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(StickinessResult, Option<u64>), clickhouse::error::Error> {
         // The window aggregate always yields one row, so an empty window still
         // reports its interval count with no buckets.
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
-        let (mut rows, read_rows) = fetch_measured::<StickinessRow>(
+        let sampling = self.sampling.clone();
+        let mut fetched: Option<StickinessRow> = None;
+        let read_rows = for_each_row(
             reader_query(reader, &sql, &self.parameters),
             lease_guarded,
+            |row: StickinessRow| {
+                fetched = Some(row);
+                Ok(())
+            },
         )
         .await?;
-        let Some(row) = rows.pop() else {
+        let Some(row) = fetched else {
             return Err(clickhouse::error::Error::Custom(
                 "stickiness query returned no row".to_owned(),
             ));
         };
-        let mut buckets: Vec<StickinessBucket> = row
-            .periods
-            .into_iter()
-            .zip(row.persons)
-            .map(|(periods, persons)| StickinessBucket {
+        let intervals = row.intervals;
+        let prefix = format!("{{\"intervals\":{intervals},\"buckets\":[");
+        let mut charge = Charge::new(budget, &prefix, &sampling_suffix(&sampling));
+        let mut buckets = Vec::new();
+        for (periods, persons) in row.periods.into_iter().zip(row.persons) {
+            let persons = sampling
+                .as_ref()
+                .map(|estimate| estimate.scale_count(persons))
+                .unwrap_or(persons);
+            let bucket = StickinessBucket {
                 periods: u32::try_from(periods).unwrap_or(u32::MAX),
                 persons,
-            })
-            .collect();
-        if let Some(sampling) = &self.sampling {
-            for bucket in &mut buckets {
-                bucket.persons = sampling.scale_count(bucket.persons);
-            }
+            };
+            charge.charge(&bucket)?;
+            buckets.push(bucket);
         }
-        Ok((
-            StickinessResult {
-                intervals: row.intervals,
-                buckets,
-                sampling: self.sampling.clone(),
-            },
-            read_rows,
-        ))
+        let result = StickinessResult {
+            intervals,
+            buckets,
+            sampling,
+        };
+        Ok((result, read_rows))
     }
 }
 
@@ -261,38 +274,37 @@ impl CompiledLifecycle {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(LifecycleResult, Option<u64>), clickhouse::error::Error> {
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
-        let (rows, read_rows) = fetch_measured::<LifecycleRow>(
+        let sampling = self.sampling.clone();
+        let mut charge = Charge::new(budget, "{\"intervals\":[", &sampling_suffix(&sampling));
+        let mut intervals = Vec::new();
+        let read_rows = for_each_row(
             reader_query(reader, &sql, &self.parameters),
             lease_guarded,
+            |row: LifecycleRow| {
+                let scale = |count: i64| {
+                    sampling
+                        .as_ref()
+                        .map(|estimate| estimate.scale_signed(count))
+                        .unwrap_or(count)
+                };
+                let interval = LifecycleInterval {
+                    start_ms: row.start_ms,
+                    new: scale(row.new),
+                    returning: scale(row.returning),
+                    resurrecting: scale(row.resurrecting),
+                    dormant: scale(row.dormant),
+                };
+                charge.charge(&interval)?;
+                intervals.push(interval);
+                Ok(())
+            },
         )
         .await?;
-        Ok((
-            LifecycleResult {
-                intervals: rows
-                    .into_iter()
-                    .map(|row| {
-                        let scale = |count: i64| {
-                            self.sampling
-                                .as_ref()
-                                .map(|sampling| sampling.scale_signed(count))
-                                .unwrap_or(count)
-                        };
-                        LifecycleInterval {
-                            start_ms: row.start_ms,
-                            new: scale(row.new),
-                            returning: scale(row.returning),
-                            resurrecting: scale(row.resurrecting),
-                            dormant: scale(row.dormant),
-                        }
-                    })
-                    .collect(),
-                sampling: self.sampling.clone(),
-            },
-            read_rows,
-        ))
+        Ok((LifecycleResult { intervals, sampling }, read_rows))
     }
 }
 
@@ -336,6 +348,7 @@ fn actor_query(
     event: &RetentionEvent,
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<ActorQuery, InsightError> {
     match event {
@@ -347,7 +360,7 @@ fn actor_query(
         }
         RetentionEvent::VirtualEvent { name } | RetentionEvent::Action { name } => {
             Ok(ActorQuery {
-                predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
+                predicate: derived::matcher_predicate(name, definitions, identity, leaf, parameters)?,
             })
         }
     }
@@ -499,15 +512,16 @@ fn compile_retention(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let start = actor_query(&retention.start, definitions, &identity, &mut parameters)?;
+    let start = actor_query(&retention.start, definitions, &identity, &context.leaf, &mut parameters)?;
     let returning = actor_query(
         &retention.returning,
         definitions,
         &identity,
+        &context.leaf,
         &mut parameters,
     )?;
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     let unit = CalendarUnit::from(retention.unit);
     let bucket = bucket_ms("ts", unit);
     let last = bucket_ms(&last_instant(&until), unit);
@@ -553,9 +567,9 @@ fn compile_stickiness(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let event = actor_query(&stickiness.event, definitions, &identity, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    let event = actor_query(&stickiness.event, definitions, &identity, &context.leaf, &mut parameters)?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
     // `intervals` counts every interval from the one holding `since` through the
@@ -595,9 +609,9 @@ fn compile_lifecycle(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let event = actor_query(&lifecycle.event, definitions, &identity, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    let event = actor_query(&lifecycle.event, definitions, &identity, &context.leaf, &mut parameters)?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
     let window_start = bucket_ms(&zoned(&since), unit);

@@ -25,11 +25,11 @@ objectStorage:
   pathStyle: true
   existingSecret: ""
 # Runtime secrets owned by aether: the ClickHouse writer/worker password, the
-# replay KEKs, and the project-reader manifest. Project identity and edge
+# replay KEKs, and the versioned reader document. Project identity and edge
 # credentials live in Postgres. `projectReaders.existingSecret` holds one key,
-# `credentials.json`, the mounted reader manifest (spec §10). The API role
-# requires it and reloads a changed file before the next project read; the
-# chart never creates that Secret.
+# `credentials.json`, the `version: 2` reader document with project and
+# restricted entries (spec §10). The API role requires it and reloads a changed
+# file before the next read; the chart never creates that Secret.
 secrets:
   name: ""
   keys:
@@ -48,7 +48,25 @@ config:
     user: default
 turmeric:
   nats:
-    url: ""
+    # Aether-owned Secret with one NATS connection URL per role. A URL may
+    # carry that role's credentials, so only the Secret reference reaches the
+    # workloads; the chart never renders the Secret URL into a ConfigMap and
+    # never creates the Secret. Both ConfigMaps keep a nonsecret fallback for
+    # pre-upgrade pods, and cutover says which broker that fallback names.
+    # in-chart is the in-chart service, which is where an unset
+    # turmeric.nats.url resolved. external requires cutoverUrl, that broker's
+    # credential-free URL: a restarted old pod re-reads this ConfigMap, and
+    # publishing to the in-chart broker while workers still consume the
+    # external one would strand accepted batches. cutoverUrl rejects userinfo,
+    # path, query and fragment. The chart cannot see the previous release, so
+    # the operator must set cutover explicitly.
+    existingSecret: ""
+    keys:
+      ingest: ingest-url
+      worker: worker-url
+      api: api-url
+    cutover: ""
+    cutoverUrl: ""
     streamReplicas: 3
   ingest:
     replicas: 2

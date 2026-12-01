@@ -111,7 +111,14 @@ async fn credentials_are_hashed_revocable_expiring_and_role_bounded() {
         .await
         .expect("add second owner");
     control
-        .change_member_role(org, member.id, Role::Viewer, &Actor::Platform)
+        .change_member_role(
+            org,
+            member.id,
+            Role::Viewer,
+            &turmeric_control::Precondition::unconditional(),
+            false,
+            &Actor::Platform,
+        )
         .await
         .expect("demote member");
     let principal = control
@@ -122,7 +129,12 @@ async fn credentials_are_hashed_revocable_expiring_and_role_bounded() {
     assert!(require(&principal, Role::Viewer, Scope::ProjectsWrite, org).is_err());
 
     control
-        .revoke_api_token(org, created.id, &Actor::Platform)
+        .revoke_api_token(
+            org,
+            created.id,
+            &turmeric_control::Precondition::unconditional(),
+            &Actor::Platform,
+        )
         .await
         .expect("revoke token");
     assert!(control.authenticate(&created.plaintext).await.is_err());
@@ -170,7 +182,13 @@ async fn credentials_are_hashed_revocable_expiring_and_role_bounded() {
     assert!(!dump.contains(&expiring.plaintext));
 
     control
-        .remove_member(org, member.id, &Actor::Platform)
+        .remove_member(
+            org,
+            member.id,
+            &turmeric_control::Precondition::unconditional(),
+            false,
+            &Actor::Platform,
+        )
         .await
         .expect("remove member");
     assert!(
@@ -193,14 +211,27 @@ async fn last_owner_protection_holds_under_concurrent_changes() {
         .expect("add first owner");
     assert!(
         control
-            .remove_member(org, first.id, &Actor::Platform)
+            .remove_member(
+                org,
+                first.id,
+                &turmeric_control::Precondition::unconditional(),
+                false,
+                &Actor::Platform,
+            )
             .await
             .is_err(),
         "the final owner may not be removed"
     );
     assert!(
         control
-            .change_member_role(org, first.id, Role::Admin, &Actor::Platform)
+            .change_member_role(
+                org,
+                first.id,
+                Role::Admin,
+                &turmeric_control::Precondition::unconditional(),
+                false,
+                &Actor::Platform,
+            )
             .await
             .is_err(),
         "the final owner may not be demoted"
@@ -210,9 +241,17 @@ async fn last_owner_protection_holds_under_concurrent_changes() {
         .add_member(org, "b", "b@example.test", Role::Owner, &Actor::Platform)
         .await
         .expect("add second owner");
+    let unconditional = turmeric_control::Precondition::unconditional();
     let (demote, remove) = tokio::join!(
-        control.change_member_role(org, first.id, Role::Member, &Actor::Platform),
-        control.remove_member(org, second.id, &Actor::Platform),
+        control.change_member_role(
+            org,
+            first.id,
+            Role::Member,
+            &unconditional,
+            false,
+            &Actor::Platform,
+        ),
+        control.remove_member(org, second.id, &unconditional, false, &Actor::Platform,),
     );
     assert_ne!(demote.is_ok(), remove.is_ok(), "exactly one change wins");
     let owners: i64 =
@@ -251,7 +290,13 @@ async fn service_accounts_and_project_pinning_stay_in_their_org() {
         "service accounts cap at member"
     );
     control
-        .set_service_account_disabled(org, account.id, true, &Actor::Platform)
+        .set_service_account_disabled(
+            org,
+            account.id,
+            true,
+            &turmeric_control::Precondition::unconditional(),
+            &Actor::Platform,
+        )
         .await
         .expect("disable service account");
     assert!(control.authenticate(&created.plaintext).await.is_err());
@@ -412,8 +457,19 @@ fn ocsf_export_has_account_and_api_activity_shapes() {
     assert_eq!(role_change["type_uid"], 300199);
     assert_eq!(role_change["unmapped"]["details"]["role"], "admin");
 
+    row.action = "erasure.request".to_owned();
+    row.resource_type = "erasure".to_owned();
+    row.details = serde_json::json!({ "subject_kind": "person_id" });
+    let erasure = to_ocsf(&row);
+    assert_eq!(erasure["class_uid"], 6003);
+    assert_eq!(erasure["category_uid"], 6);
+    assert_eq!(erasure["activity_id"], 99);
+    assert_eq!(erasure["api"]["operation"], "erasure.request");
+    assert_eq!(erasure["unmapped"]["details"]["subject_kind"], "person_id");
+
     row.action = "token.revoke".to_owned();
     row.resource_type = "api_token".to_owned();
+    row.details = serde_json::json!({});
     let mut out = Vec::new();
     export_ocsf_jsonl(&[row], &mut out).expect("export");
     let text = String::from_utf8(out).expect("utf8");
@@ -423,4 +479,64 @@ fn ocsf_export_has_account_and_api_activity_shapes() {
     assert_eq!(api["category_uid"], 6);
     assert_eq!(api["activity_id"], 4);
     assert_eq!(api["api"]["operation"], "token.revoke");
+}
+
+#[tokio::test]
+async fn a_removed_members_token_never_authenticates_and_create_normalizes_expiry() {
+    let Some((control, org)) = setup().await else {
+        return;
+    };
+    let member = control
+        .add_member(
+            org,
+            &format!("gone-{}", Uuid::new_v4().simple()),
+            "gone@example.test",
+            Role::Viewer,
+            &Actor::Platform,
+        )
+        .await
+        .expect("add member");
+    let mut new = token_for(org, Actor::Member(member.id));
+    new.expires_at = Some("2099-01-01T00:00:00.123456789Z".parse().unwrap());
+    let created = control
+        .create_api_token(new, &Actor::Platform)
+        .await
+        .expect("create token");
+    let read = control
+        .api_token(org, created.id)
+        .await
+        .expect("read the created token");
+    assert_eq!(
+        created.summary.expires_at, read.expires_at,
+        "the create response and a later read name one instant"
+    );
+    assert_eq!(
+        read.expires_at.expect("expiry").timestamp_subsec_nanos() % 1000,
+        0,
+        "the stored instant keeps microseconds"
+    );
+
+    control
+        .remove_member(
+            org,
+            member.id,
+            &turmeric_control::Precondition::unconditional(),
+            false,
+            &Actor::Platform,
+        )
+        .await
+        .expect("remove member");
+    assert!(
+        control.authenticate(&created.plaintext).await.is_err(),
+        "a removed member's token must not authenticate"
+    );
+    assert!(
+        control
+            .api_token(org, created.id)
+            .await
+            .expect("the token row remains")
+            .revoked_at
+            .is_some(),
+        "removal revokes the member's tokens"
+    );
 }

@@ -169,7 +169,8 @@ pub struct QueryJob {
 pub struct QueryLease {
     pub job_id: Uuid,
     pub project_id: Uuid,
-    /// 1 for the job's first lease.
+    /// The authenticated actor recorded when the job was enqueued.
+    pub principal: String,
     pub attempt: u32,
     /// ClickHouse `query_id` the executor must send for this attempt.
     pub query_id: String,
@@ -329,7 +330,7 @@ impl Control {
         ))
         .bind(job_id)
         .bind(project_id)
-        .bind(ORPHAN_FENCE.as_secs_f64())
+        .bind(self.orphan_fence.as_secs_f64())
         .fetch_optional(&mut *tx)
         .await?;
         let job = match cancelled {
@@ -372,7 +373,7 @@ impl Control {
         let ttl = lease_ttl_seconds(lease_ttl)?;
         let mut tx = self.pool.begin().await?;
         lock_claims(&mut tx).await?;
-        if recover_expired_leases(&mut tx).await? > 0 {
+        if recover_expired_leases(&mut tx, self.orphan_fence).await? > 0 {
             notify_query_jobs(&mut tx).await?;
         }
         let lease = grant_lease(&mut tx, owner, ttl).await?;
@@ -421,9 +422,36 @@ impl Control {
             Err(problem) => ("failed", None, Some(problem.to_json())),
         };
         let mut tx = self.pool.begin().await?;
+        // The same project-row lock the erasure result sweep takes, so a
+        // completion and a sweep cannot both miss each other's write.
+        sqlx::query("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
+            .bind(lease.project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // A result this attempt computed while an erasure in this project was
+        // updating has read rows that erasure then removed. The update refuses
+        // that success. `updated_at` moves when the erasure changes phase.
+        let invalidated = json!({
+            "type": "urn:turmeric:query-job:result_invalidated",
+            "title": "Unprocessable Entity",
+            "status": 422,
+            "code": "result_invalidated",
+            "detail": "a person erasure removed data this result was computed from"
+        });
         let row = sqlx::query(&format!(
-            "UPDATE query_jobs SET
-                 state = $3, result = $4, error = $5,
+            "UPDATE query_jobs AS q SET
+                 state = CASE WHEN $3 = 'succeeded' AND EXISTS (
+                     SELECT 1 FROM erasures e WHERE e.project_id = q.project_id
+                       AND e.updated_at >= q.started_at
+                 ) THEN 'failed' ELSE $3 END,
+                 result = CASE WHEN $3 = 'succeeded' AND EXISTS (
+                     SELECT 1 FROM erasures e WHERE e.project_id = q.project_id
+                       AND e.updated_at >= q.started_at
+                 ) THEN NULL ELSE $4 END,
+                 error = CASE WHEN $3 = 'succeeded' AND EXISTS (
+                     SELECT 1 FROM erasures e WHERE e.project_id = q.project_id
+                       AND e.updated_at >= q.started_at
+                 ) THEN $6 ELSE $5 END,
                  finished_at = now(), updated_at = now(),
                  lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
              WHERE id = $1 AND state = 'running' AND lease_token = $2 AND lease_expires_at > now()
@@ -434,6 +462,7 @@ impl Control {
         .bind(state)
         .bind(result)
         .bind(error)
+        .bind(invalidated)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::LeaseLost)?;
@@ -545,7 +574,10 @@ async fn notify_query_jobs(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 
 /// Expiry: the expired attempt's query id becomes the orphan. The job is queued
 /// for another attempt, or failed once `MAX_QUERY_ATTEMPTS` have expired.
-async fn recover_expired_leases(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
+async fn recover_expired_leases(
+    tx: &mut Transaction<'_, Postgres>,
+    orphan_fence: Duration,
+) -> Result<u64> {
     let problem = QueryProblem::lease_expired().to_json();
     let recovered = sqlx::query(
         "UPDATE query_jobs SET
@@ -560,7 +592,7 @@ async fn recover_expired_leases(tx: &mut Transaction<'_, Postgres>) -> Result<u6
     )
     .bind(MAX_QUERY_ATTEMPTS)
     .bind(problem)
-    .bind(ORPHAN_FENCE.as_secs_f64())
+    .bind(orphan_fence.as_secs_f64())
     .execute(&mut **tx)
     .await?;
     Ok(recovered.rows_affected())
@@ -628,6 +660,7 @@ async fn grant_lease(
     Ok(Some(QueryLease {
         job_id,
         project_id,
+        principal: job.principal,
         attempt: job.attempts,
         query_id,
         insight: job.insight,

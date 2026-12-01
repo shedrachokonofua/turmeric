@@ -10,6 +10,7 @@
 
 pub mod identity;
 pub mod ingested;
+pub mod present;
 pub mod redact;
 pub mod replay;
 pub mod replay_assets;
@@ -22,6 +23,42 @@ pub mod wire;
 
 /// JetStream stream that carries accepted batches from ingest to the workers.
 pub const STREAM_NAME: &str = "TURMERIC_INGEST";
+
+/// Most live endpoint patterns one project keeps. Every Paths query applies all
+/// of them, so the count bounds each path statement. The control plane refuses
+/// the write that would exceed it, and the query side refuses a project over it
+/// too, which covers patterns stored before the rule.
+pub const MAX_ENDPOINT_PATTERNS: usize = 32;
+
+/// Most endpoint-pattern names one project may ever store, live plus
+/// tombstones. A deleted name keeps one row in the ClickHouse mirror so it
+/// still resolves as deleted; without a history bound an editor could create
+/// and delete distinct names forever while staying under the live cap and grow
+/// that project's `FINAL` mirror read on every Paths submission. The cap
+/// refuses a name the project does not already hold; updating or resurrecting
+/// a stored name stays allowed, which is what an upgrade of a project past the
+/// cap needs. Reusing a live or deleted name updates its row instead of adding
+/// one.
+pub const MAX_ENDPOINT_PATTERN_HISTORY: usize = 4 * MAX_ENDPOINT_PATTERNS;
+
+/// Most bytes one endpoint-pattern name may hold. A saved name is compiled
+/// into a ClickHouse RE2 `match` on every Paths query of its project, so an
+/// uncapped name would stall the shared API compile and the shared ClickHouse
+/// process. The escaped form of a name this long stays far under the 1 MiB
+/// regex size cap the cleaning rules use.
+pub const MAX_ENDPOINT_PATTERN_BYTES: usize = 1024;
+
+/// Most bytes one Paths step label may carry. The bound is the query's, not
+/// ingest's: a Paths statement replaces a longer `$pathname` or event name
+/// with an empty label and fails the query only when that step is one the
+/// requested path actually carries, so unrelated stored data cannot poison
+/// another analysis and no window stage holds an unbounded label. Ingest
+/// stores a longer value unchanged — dropping the event would lose a
+/// pageview, click or identify the sender validly captured, and cutting the
+/// value would merge two distinct URLs into one path step and break exact
+/// anchors and equality filters. Anchor values are refused at validation
+/// instead, because a longer anchor could never match a step.
+pub const MAX_PATH_LABEL_BYTES: usize = 1024;
 
 /// Durable consumer that writes events into ClickHouse.
 pub const CONSUMER_CH_WRITER: &str = "ch-writer";

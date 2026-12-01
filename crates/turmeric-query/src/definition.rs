@@ -17,6 +17,24 @@ pub struct DefinitionInput {
     /// Only lookup tables accept rows. Omission replaces rows with an empty map.
     #[serde(default)]
     pub rows: BTreeMap<String, FilterValue>,
+    /// Owner claim for the definition (`^[a-z0-9_-]{1,64}$`). Absent keeps the stored
+    /// owner, `null` releases it, and a string claims the definition for that owner.
+    #[serde(
+        default,
+        deserialize_with = "turmeric_protocol::present::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<String>")]
+    #[schemars(transform = without_default)]
+    pub managed_by: Option<Option<String>>,
+}
+
+/// JSON Schema would read a default of `null` as "absent means release", but absent
+/// keeps the stored owner. Publishing no default keeps clients from filling `null`.
+fn without_default(schema: &mut schemars::Schema) {
+    if let Some(object) = schema.as_object_mut() {
+        object.remove("default");
+    }
 }
 
 impl DefinitionInput {

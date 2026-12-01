@@ -294,6 +294,28 @@ a deployment cannot configure a static project, signing key or origin list.
 4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<batch_id>:<channel>`. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed. Each serialized channel must fit NATS's message cap or the whole request is refused with 413 before publishing.
 5. Over quota: return 429, and degrade in the order replay → network bodies → console → events, each recorded as an ingestion warning.
 
+The batch route admits at most **eight in-flight request lifecycles** in one
+ingest process, so each replica has its own gate. The gate is process-wide and
+fixed, not a configuration value.
+It is acquired after the token, MAC and project origin-allowlist checks and
+before the request body is read; its RAII permit is held until the body,
+validated/prepared owned payload, publication and warning processing are
+complete or the request is cancelled. Because the allowlist is decided first, a
+token whose origin the project no longer serves is `403 origin_not_allowed`
+even when the gate is full, and never occupies a permit. A ninth otherwise-valid
+batch is answered `503 unavailable` immediately: its body is not read or
+decompressed, no quota settings or evidence read runs, and nothing is published.
+There is no queue of buffered bodies waiting for a permit.
+A permit is released when its request completes, is rejected or is cancelled,
+and a holder that stalls in its body read is released by the existing
+`[ingest] body_timeout_ms` cap (10 s by default, `408 body_timeout`).
+This bounds concurrent batch lifecycles, not
+process RSS, CPU rate or per-tenant fairness: eight concurrent authenticated
+clients that withhold their bodies occupy every permit on that replica until
+that timeout, and repeating them keeps every other project's batch shed for as
+long as they continue. `POST /_turmeric/r` is outside
+this batch-only gate and is not bounded by it.
+
 Warning infrastructure is independent of quota evaluation. `turmeric-ingest::warnings`
 provides typed decisions and a response helper: warnings must receive JetStream
 PubAck before a degraded 200 or quota 429 (`quota_exceeded`) is returned. A
@@ -723,8 +745,19 @@ the batch is still inserted and acked. One 512 KiB budget
 (`MAX_SYMBOLICATED_BYTES_PER_BATCH`) bounds the source and function strings a
 whole errors batch retains, counted both as the `Original` strings and as
 their escaped row copies; a frame that does not fit, and every later frame of
-the batch, keeps its raw fields with `budget_exhausted`. §8.2 records the
-cap's RSS arithmetic. One bounded symbolicator (8 MiB parsed
+the batch, keeps its raw fields with `budget_exhausted`. §8.2 records the cap's
+RSS arithmetic.
+
+Map work is capped per batch too: `MAX_MAP_FETCHES_PER_BATCH` and
+`MAX_MAP_PARSES_PER_BATCH` are 8 each, so one errors batch fetches and parses
+at most 8 x 16 MiB of map bodies however many frames or records it carries.
+Failed fetch and parse outcomes are remembered for the batch, and the most
+recent parsed entry too large for the 8 MiB cache is retained so its repeated
+frames reuse one parse. A frame that would need a fetch or parse after either
+cap is spent keeps its raw fields with `work_exhausted`; parsed-cache and
+retained-entry hits still resolve because they add no map work.
+
+One bounded symbolicator (8 MiB parsed
 cache) is shared by the worker and reads `[object_storage]`; with no object
 storage every frame is `missing_map`. `ErrorRecord.count` stays one row.
 The ingest contract carries no error trace ID or vital page URL/release; those
@@ -750,9 +783,17 @@ The project bearer token authenticates all three operations (RFC 9457 errors):
 - `PUT /api/v1/projects/{project}/releases/{release}/sourcemaps/{path}` stores
   raw map bytes, replacing that name atomically; repeated PUTs are idempotent
   and return `204`. No multipart, compression, remote URL fetch or JSON parsing.
-- `GET /api/v1/projects/{project}/releases/{release}/sourcemaps` returns a
-  path-sorted JSON array of `{ "path": "assets/app.js.map", "size": 123 }`.
-- `DELETE` on the individual map returns `204`, including when already absent.
+- `GET /api/v1/projects/{project}/releases/{release}/sourcemaps` returns one
+  page of that release: `{ "maps": [ { "path": "assets/app.js.map", "size": 123 } ], "next_cursor": null }`.
+  `limit` defaults to 100 and must be between 1 and 1000 (S3's page ceiling);
+  a larger or non-numeric limit is `400`. `next_cursor` is absent or `null`
+  on the last page and an opaque cursor otherwise. The next request repeats
+  the same path with `?cursor=` and is authorized again, so a revoked token
+  cannot continue. A cursor is bound to the authenticated project and the
+  validated release prefix: a malformed cursor is `400`, and a cursor minted
+  for another project or release is `404`. One request lists and serializes
+  only that page; it does not follow the prefix or sort the release. This
+  bounds the response, not stored bytes or upload volume.
 
 The path project must resolve inside the token's org and equal a pinned token's
 project; a missing role or scope is `403` and a tenant or pin mismatch is `404`.
@@ -869,6 +910,30 @@ process-wide symbolicator. At the measured map-cap peak of 99.30 MiB, the
 batch adds at most 0.5 MiB, keeping the worst case at 99.80 MiB. No map,
 cache or role RSS cap changes.
 
+Map work is bounded per batch as well, independently of frame and record
+count. One errors batch fetches at most `MAX_MAP_FETCHES_PER_BATCH` = 8 map
+bodies and parses at most `MAX_MAP_PARSES_PER_BATCH` = 8, each body at most
+16 MiB, so the batch reads and parses at most 128 MiB of map bytes. A failed
+fetch or parse is remembered by key for the batch, so repeated frames of a
+missing, invalid or oversized map cost no further work. The most recent parsed
+entry that does not fit the 8 MiB cache is retained for the batch in one slot
+and dropped before the next parse, so it never sits beside the measured parse
+peak and the 99.80 MiB worst case does not move. A frame that would need a
+fetch or parse after either cap is spent stays raw with `work_exhausted`;
+parsed-cache and retained-entry hits still resolve.
+
+The worst-case batch at both caps was measured in release mode on the CI
+image: eight distinct keys, each the measured worst body (475,000 separators,
+149,900 referenced names, one source and a `sourceRoot` filling the owned
+budget, padded to 16 MiB), then 2,000 frames that name a generated line the
+map does not cover, so the separate 512 KiB output budget does not stop the
+loop. `cargo test --release -p turmeric-symbolicate --test work_bound --
+--ignored --nocapture` (`worst_case_batch_at_the_caps`) measured 1.34 s for
+the eight parses and the frame loop, against the errors lane's `ACK_WAIT` of
+30 s. The measurement uses in-memory map bytes, so it excludes object-storage
+transfer; the transfer is bounded by the same eight fetches of at most 16 MiB
+each.
+
 A stored build artifact may supply `sourceMappingURL`; only its local
 project/release key is read. Metrics: `turmeric.symbolicate.cache`
 (`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant
@@ -926,6 +991,10 @@ and a Postgres URL, supplied as `control.database_url` or
 `TURMERIC_DATABASE_URL`. Missing control configuration or an unreachable
 database fails startup before serving or consuming. There is no static
 project, API token, edge credential or signing-key configuration fallback.
+An optional `control.acquire_timeout_secs` (a positive integer, absent by
+default) bounds how long startup waits for a database connection; absent keeps
+the driver's 30 s default. Only tests that expect an unreachable database set
+it.
 API authentication resolves hashed database tokens and member roles; edge
 authentication resolves database project-scoped credentials.
 `turmeric token mint --project` accepts a database project UUID or unambiguous
@@ -945,14 +1014,15 @@ same way, with its own signing key, edge credential and pinned API token, and
 reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
 project, token, signing key or credential. `turmeric bootstrap clickhouse-sync
---rotate --project <ch_project_id>` provisions and prints a fresh password for
-each project. The harness starts the API with an empty reader manifest in a
-private temporary directory (directory mode 0700, file mode 0600), points
-`TURMERIC_CLICKHOUSE_READERS` at it, then replaces the file with the latest
-passwords; the running API reloads it before the next project read, so mounted
-credentials reach the event and replay routes (§10). Teardown removes the
-directory after the API stops; no manifest is written under the checkout or the
-Docker build context.
+--rotate --project <ch_project_id> --manifest <file>` provisions each project
+and atomically merges the `version: 2` document. The harness starts the API
+with the empty document in a private temporary directory (directory mode 0700,
+file mode 0600), points `TURMERIC_CLICKHOUSE_READERS` at it, then replaces the
+file with the rotated entries; the running API reloads it before the next read,
+so mounted credentials reach the event and replay routes (§10) while a
+restricted context stays unavailable until its ready descriptor matches.
+Teardown removes the directory after the API stops; no manifest is written
+under the checkout or the Docker build context.
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
@@ -962,7 +1032,9 @@ executor (§8.3, §11). Still ahead, each named with the milestone that owns it:
 OIDC login (M6), SCIM (M6), property-level access and data views (M5), and
 scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
-Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
+Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> }, "managed_by": "<owner>" | null }`; rows default to empty and are only allowed for lookup tables. `managed_by` is optional: absent keeps the stored owner, `null` releases it, and a string claims the definition for that owner under the rule in §10. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes the PUT request, `managed_by` included, and its document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
+
+A project keeps at most 32 live endpoint patterns (`MAX_ENDPOINT_PATTERNS` in `turmeric-protocol`), at most 128 distinct names over its lifetime, live plus tombstones (`MAX_ENDPOINT_PATTERN_HISTORY`), and one name is at most 1024 bytes (`MAX_ENDPOINT_PATTERN_BYTES`). A PUT that would add a live name beyond the live count, add a name the project does not already hold beyond the history count, or whose name is longer than the byte cap, is refused with status 400. A name the project already holds is updated or resurrected even when the project is past the history count, which is the state an upgrade finds; reusing a live or deleted name updates that row instead of adding one. A tombstone frees its live slot but keeps its name. Every Paths query applies all live patterns and reads the project's endpoints mirror with `FINAL`; the live and history caps bound that scan, and the live cap bounds the applied set. The query side refuses a project over the live cap too, for patterns stored before these rules.
 
 ClickHouse migration `006_definitions.sql` creates versioned mirror tables, including `lookup_rows`. Mirror workers must retain deleted rows, select the latest version before filtering tombstones, and use Postgres as the source of truth. Project-row locking serializes mutation commits; timestamps advance monotonically within each project. Poll each project in a fresh READ COMMITTED snapshot with an inclusive timestamp boundary and version deduplication (not a transaction-start timestamp or a cross-project timestamp cursor). Lookup row removals retain their keys and the parent mutation version; the parent timestamp is their polling watermark. Query-time resolution of the mirrors is specified in §11 ("Query-time definition resolution").
 
@@ -1045,7 +1117,9 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
 - *Bounds.* An insight over 64 KiB of compact JSON is `Invalid`, and so is one
   containing U+0000, which `jsonb` cannot store. A success whose compact JSON
   exceeds 1 MiB (1,048,576 bytes) completes as `failed` with
-  `result_too_large`; one containing U+0000 completes as `failed` with
+  `result_too_large`; the runner also refuses the result during execution when
+  the same compact-JSON account crosses that cap (§11), so the oversized result
+  is not built. One containing U+0000 completes as `failed` with
   `result_not_storable`. Problem details replace U+0000 with U+FFFD. Principal
   and lease-owner strings are 1 to 256 bytes.
 - *Notifications.* Enqueue, completion, cancellation, orphan acknowledgement,
@@ -1140,7 +1214,79 @@ its own ID but not a known B-only ID, and checks authorization denies the
 global dictionary, B's dictionary and the source table. Re-run project
 provisioning after migration, as for every new protected table.
 
-- Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.
+- **Erasure API.** `POST /api/v1/projects/{project}/erasures` takes exactly one
+  of `distinct_id` or `person_id`. The caller needs `erasure:write` and role
+  admin or above. The response is the request: `pending`, `running`, `done` or
+  `failed`, plus `phase` (`pending`, `replay_keys`, `events`, `identity`,
+  `done`), `delete_after`, `counts` and timestamps. `GET
+  /api/v1/projects/{project}/erasures/{id}` reads the same document. A repeated
+  POST for a subject that already has a non-terminal request returns that
+  request instead of creating another. The create is audited as
+  `erasure.request` (resource type `erasure`, OCSF API Activity class 6003,
+  activity 99) in the same transaction as the row. The subject string itself
+  is not copied into the audit details.
+
+  Linked distinct ids are resolved from `person_distinct_id` FINAL under the
+  identity writer's project lock (`hashtextextended(ch_project_id, 127)`),
+  never from the dictionary. Sessions are the non-empty `session_id` values
+  on `events`, `network`, `errors` and `vitals` for those ids, plus the
+  `sessions` aggregate whose merged `distinct_id` is one of them. Each lookup
+  binds its project and then its ids. The closure is read again under the
+  identity lock when the delete window opens, and any session added since the
+  first lease is shredded before the rows are deleted. Replay keys are
+  destroyed on the first lease, before `delete_after`, by `shred_session`
+  (tombstone, then key delete). Event, network, error and vital rows are
+  removed by a project-guarded lightweight `DELETE` only once
+  `now() >= delete_after`. The `sessions` aggregate and the `replay_index`
+  rows for those sessions are deleted in the same phase: both keep the
+  distinct id (`replay_index.distinct_id` is the token user in plaintext), and
+  deleting the source rows does not retract them.
+  Identity mappings are removed last, still under that project lock, by the
+  same synchronous lightweight `DELETE`. Before that removal the runner
+  rechecks the closure under the same lock: every id linked since the row
+  deletes is added to the stored set, its sessions are shredded and its rows
+  deleted, and then the recheck repeats. Only a pass that finds nothing new
+  removes the mappings, while still holding the lock, so an `$identify`
+  cannot slip between the recheck and the removal. An expiring insert does
+  not work: the table TTL drops a row whose `expire_at` is already past when
+  it is inserted, so the old version would stay. A concurrent `$identify`
+  waits on the lock and then reads the deleted rows. The service test
+  interleaves an identify with existing events and a replay between the row
+  deletes and the finalization recheck, and asserts that both the data and
+  the mapping are gone.
+
+  `delete_after` is the next off-peak window, computed in UTC. The API role
+  uses 02:00–06:00, end exclusive, unless `[api] erasure_window` in the
+  deployment config sets another `HH:MM-HH:MM` window
+  (`AppState.erasure_start` / `erasure_end`, minutes from midnight). A body
+  may set `delete_after` explicitly; tests do, so they do not wait for the
+  clock. The request is
+  leased with a Postgres advisory lock and `NOTIFY turmeric_erasures`, the
+  same shape as a query job (§8.3). `phase` is kept when a lease expires, so
+  a restarted runner resumes there: it does not rediscover sessions and does
+  not reshred a session already listed. Eight expired leases fail the request.
+
+  **Result invalidation.** When the event phase changes observable rows, the
+  runner drops persisted successful query results for that project: each
+  `query_jobs` row in `succeeded` becomes `failed` with
+  `urn:turmeric:query-job:result_invalidated` and a null `result`, so a later
+  read cannot return the erased person's rows from a job that already
+  succeeded. The drop runs on every pass, a resumed attempt included, and it
+  locks the project row first; a query completion takes the same lock before
+  it commits, so the two cannot miss each other's write. `counts.query_results`
+  is how many were dropped, summed across passes. Item 147's result cache,
+  when it lands, must consume this same hook: invalidate on the `events`
+  phase of an erasure (project id, and the erasure id), including when a
+  resumed erasure re-enters that phase. This item does not add another cache.
+  A project with no successful query jobs records `query_results: 0` and
+  still completes.
+
+  **Status payload.** `counts` is returned only to a principal whose
+  effective access is unrestricted. A restricted principal, an admin with an
+  assignment included, receives `counts: null`: the counts are analytics over
+  rows the worker deletes but the caller cannot read. A platform token has no
+  assignable subject and sees the counts. The deletion itself is unchanged
+  and covers every linked id.
 
 ## 10. Tenancy and access
 
@@ -1175,58 +1321,144 @@ projects, leases and caps, is in §8.3; its HTTP API and executor are in §11.
 
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
-every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`
-with an admin ClickHouse connection and `[control]` configured. Existing reader
+every Postgres project through `turmeric-chaccess`, including every recorded
+restricted access context. Run after `turmeric migrate` with an admin ClickHouse
+connection and `[control]` configured. Existing reader and restricted-surface
 passwords are preserved, so onboarding a project or covering a new table does
-not interrupt running reads; a newly created user's password is printed once.
-Capture it directly into aether's secret store, not application logs or
-Postgres. `--rotate --project <ch_project_id>` replaces exactly one project's
-password; rotation is always per project. ClickHouse retires the old password
-in the same ALTER; publish the new one to the mounted file immediately (the
-API reloads it before the next project read). Queries in the gap between the
-ALTER and publication fail closed.
-`rotate_password` and `deprovision` are also library operations. Provisioning is
+not interrupt running reads; a newly created or explicitly rotated user's
+password is shown once. Capture it directly into aether's secret store, not
+application logs or Postgres. `--rotate --project <ch_project_id>` replaces
+exactly one project's reader and every restricted surface of that project;
+rotation is always per project. The generated password is written into the
+mounted document before ClickHouse retires the old one in the same ALTER; a
+failed write leaves the previous native credential untouched. The API reloads
+the mount before the next read. Reads in the gap fail closed.
+`--manifest PATH` reads, merges and atomically writes the versioned document
+(mode 0600) instead of printing credentials. Without it, only newly created or
+rotated credentials are printed as `key=value` lines. `--cutover` requires
+`--manifest`, processes every project, and replaces an obsolete or unversioned
+document by rotating every selected project's reader and restricted surfaces:
+the old document's passwords cannot be recovered, so this is the explicit
+upgrade. A routine sync that removes an authority records that descriptor,
+without its password, in the document's `retired` map instead of forgetting
+it. `--prune` deprovisions every retired descriptor whose surface no live
+entry still uses, then removes it from `retired`; a failure leaves the entry,
+so the next `--prune` retries it. In aether, publish the document first and
+run `--prune` in a later invocation. Removing an entry stops the API from
+selecting its credential at the next reload immediately; the native user,
+policies and database remain until that prune, and a removed credential is
+never silently reused.
+A restricted layout or enforcement revision changes the surface name of an
+authority that stays assigned, and the surface being replaced keeps its native
+user and database until prune deletes them, so it holds one of the project's
+eight surface slots; the routine sync then fails closed with a capacity
+refusal instead of creating a ninth user. Replacing such a surface is the
+staged cutover: quiesce the readers of the old credential; run
+`clickhouse-sync --withdraw-stale --manifest PATH`, which unpublishes exactly
+the published surfaces this provisioner no longer builds and writes that
+withdrawal; publish that document into the aether-owned Secret the readers
+mount, so the withdrawn credential stops being served; then run
+`clickhouse-sync --prune --manifest PATH`, which deletes the withdrawn native
+objects and frees their slots; run a routine sync, which provisions the new
+layout and publishes it; publish that document into the same Secret; let the
+API reload, and reads resume on the new credential. `--prune` never runs
+before the withdrawal is published. `--withdraw-stale` provisions nothing and
+conflicts with `--rotate`; restricted reads of a withdrawn authority fail
+closed between the withdrawal and the replacement run.
+A routine sync that changes nothing does not rewrite
+the mounted file. `rotate_password`, `rotate_restricted` and
+`deprovision_restricted_descriptor` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 
-Project queries never use that admin connection. Aether stores the printed
-passwords and mounts one JSON file the API validates at start and reloads when
-its metadata changes:
+Project and restricted reads never use that admin connection. Aether stores the
+passwords and mounts one versioned JSON file the API validates at start and
+reloads when its metadata changes:
 
 ```json
-{"projects":{"<ch_project_id>":{"password":"<password printed once>"}}}
+{
+  "version": 2,
+  "projects": {"<ch_project_id>": {"password": "<project reader password>"}},
+  "restricted": {
+    "<ch_project_id>": {
+      "<authority id>": {
+        "project_id": "<control-plane project UUID>",
+        "user": "turmeric_r_<surface>",
+        "authority_revision": 7,
+        "restriction_digest": "<64 lowercase hex>",
+        "schema_revision": 7,
+        "sources": {
+          "events": "turmeric_r_<surface>.events",
+          "identity": "person_identity_<ch_project_id>",
+          "replay": "turmeric_r_<surface>.replay_index"
+        },
+        "password": "<restricted reader password>"
+      }
+    }
+  }
+}
 ```
 
-`ch_project_id` is the authenticated project id (`^[a-z0-9_-]{1,64}$`). The
-ClickHouse user is derived as `turmeric_ro_<ch_project_id>` by `user_name`;
-the file cannot name a user, a URL, a path, or which project a request
-selects. A password is a nonempty string of at most 4096 bytes. The file
-holds at most 10,000 projects and 1 MiB, the latter checked before parsing
-(the Kubernetes Secret payload limit; deployments above it must split the
-document outside this contract). `turmeric-chaccess::ReaderManifest` loads it;
-`ReaderFactory::reader` builds that project's client. A missing file, an
-invalid document, an unknown project, or a project removed from the file
-fails closed. A malformed replacement also fails closed until repaired; it
-does not fall back to stale credentials. The error text contains no password.
-There is no fallback to the writer client, and query execution does not call
-`ensure_project` or `rotate_password`. A query already running keeps the client
-it was given until it ends; removing the ClickHouse user is `deprovision`'s job.
+`version` is required and must be exactly 2. The unversioned
+`{"projects":{...}}` document is retired: it is rejected with an actionable
+`--cutover` message, never read as an empty restriction set. `ch_project_id` is
+the authenticated project id (`^[a-z0-9_-]{1,64}$`). The project reader is
+`turmeric_ro_<ch_project_id>`; a restricted surface is the user the
+`RestrictedDescriptor` names. The file cannot name a URL, a filesystem path, a
+request's project, or a source outside the canonical descriptor. A password is
+a nonempty string of at most 4096 bytes. The document holds at most 10,000
+project readers, 10,000 restricted credentials and 1 MiB, the last checked
+before parsing (the Kubernetes Secret payload limit; deployments above it must
+split the document outside this contract). `turmeric-chaccess::ReaderManifest`
+loads and writes it; unknown fields are rejected.
+
+`ReaderFactory::capability(project, effective_access, descriptor)` is the one
+trusted selection path. `project` and `effective_access` are server-derived.
+Bootstrap is the only caller of `restricted_descriptor`: it re-checks every
+enforcement object, policy, dictionary and grant with its admin connection
+before it publishes the nonsecret descriptor. Runtime roles never call it.
+`ReaderFactory::published_descriptor` returns the descriptor the current
+mount carries for that exact access context, and fails closed when it is
+absent or stale. The factory accepts a manifest entry only when
+every descriptor field — project, project UUID, surface/user, authority id and
+revision, restriction digest, schema revision and safe sources — matches. An
+`Unrestricted` context passes no descriptor and deliberately uses the project
+reader; `ReaderFactory::project_capability` is that explicit no-policy entry.
+A restricted context with a missing, stale or unready descriptor fails closed;
+there is no fallback to the project reader or the writer. A missing file, an
+invalid document, or a project removed from the file also fails closed. A
+malformed replacement fails closed until repaired; it does not fall back to
+stale credentials. The error text contains no password or path, and query
+execution does not call provisioning functions.
+
+An issued `ReadCapability` records a one-way fingerprint of the credential it
+was issued with, not the document generation. `check(effective_access)`
+re-reads a changed mount and refuses a client whose own entry was removed, whose
+own password was replaced, or whose authority no longer matches; onboarding or
+rotating another project leaves it usable. `check_current()` is the
+project-reader path. Execution and result-delivery owners call it before
+executing and before delivering a result, so an already-issued client cannot
+bypass a later authority, revocation or replacement. A query that already
+started keeps its client until it ends; removing the ClickHouse user is
+`deprovision`'s job.
 
 The API path comes from `clickhouse.readers` or
 `TURMERIC_CLICKHOUSE_READERS`; requests cannot choose another path. Replacing,
-adding, or removing a password takes effect before that project's next query
+adding, or removing a credential takes effect before that project's next read
 without a process restart. The chart mounts an aether-owned Secret
 (`projectReaders.existingSecret`, key `credentials.json`) at
 `/etc/turmeric/readers/credentials.json` on the API role only. It creates no
-Secret. Ingest, worker, and migrate keep the writer password and do not
-mount the file. `Debug`, logs, API responses, and the ConfigMap omit the
-passwords.
+Secret. Ingest, worker, and migrate keep the writer password and do not mount
+the file. `Debug`, logs, API responses, and the ConfigMap omit the passwords.
 
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
-memory, one billion scanned rows, ten million result rows and overflow=throw.
+memory, group-by state and sorts spilling to disk past 2 GB, one billion
+scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
 query_selects (100,000) per project reader. The quota is keyed by user name, so
 each project's reader has its own counters: one project's exhausted budget does
-not fail another project's reads. Readers of one project share that project's
+not fail another project's reads. A sync that finds the same limits but no key
+rewrites the quota with the key, so a quota created before the key existed does
+not stay one shared bucket. Readers of one project share that project's
 budget, which is the per-tenant hard cap in the platform rules above. Project
 reads run as this user, so the live UI's polling (events every 2 seconds, counts
 every 10) costs about 2,160 selects per open dashboard per hour; 100,000 admits
@@ -1310,17 +1542,32 @@ Enforcement is native, split by what ClickHouse enforces:
   its value.
 - **Everything else is denied by privilege.** The reader holds column-level
   SELECT on the canonical fourteen-column event projection, full SELECT on the
-  four definition mirrors under project row policies, SELECT on the surface
-  view, and `dictGet` on the project identity dictionary and (when the
-  restriction has person predicates) the surface membership dictionary. It
-  never receives the shared `turmeric_ro` role. `sessions`, `usage_daily` and
-  the channel tables are denied rather than masked, because a precomputed
-  aggregate over excluded rows cannot be made safe by an outer event predicate;
-  allowed session analyses recompute from the surface events. Materialized
-  aliases on `turmeric.events` are outside the closed projection, the global
-  and other-project dictionaries are unreachable, and every `system.*` table
-  (query logs, process list, parts, grants), settings manipulation and
-  `remote`/`url`/`file`/`s3`/`postgres`-class source remains refused.
+  five definition mirrors under project row policies, SELECT on the surface
+  `events` view and on the definer surface `replay_index` view, and `dictGet`
+  on the project identity dictionary and (when the restriction has person
+  predicates) the surface membership dictionary. The raw shared `replay_index`
+  and the private admission state are never granted. It never receives the
+  shared `turmeric_ro` role. `sessions`, `usage_daily` and the channel tables
+  other than `replay_index` are denied rather than masked, because a
+  precomputed aggregate over excluded rows cannot be made safe by an outer
+  event predicate; allowed session analyses recompute from the surface events.
+  `replay_index` is session metadata rather than an aggregate, so the definer
+  view joins a per-surface admission state whose markers are written
+  synchronously by materialized views as events are inserted: a session is
+  eligible only when at least one of its events is inside the mandatory data
+  view and no event was ever excluded. A session with no admitted rows is
+  invisible, and one visible event does not authorize a mixed session's index,
+  gap counts or referenced assets. The markers survive event TTL, so a session
+  that becomes mixed stays denied after the excluded event expires. The view
+  projects only `project_id`, `session_id`, `seq`, the trailing chunk segment
+  and `asset_refs`, and masks `session_id` when the policy hides it; the
+  session-bearing object key, ciphertext sizes, the key reference, the person
+  identifier erasure reads and the timing columns are not in the projection, so
+  an index row cannot reveal them. Materialized aliases on `turmeric.events`
+  are outside the closed projection, the global and other-project dictionaries
+  are unreachable, and every `system.*` table (query logs, process list, parts,
+  grants), settings manipulation and `remote`/`url`/`file`/`s3`/`postgres`-class
+  source remains refused.
 - **Limits.** The reader binds the shared `turmeric_ro` profile. Restricted
   readers and the project reader share one per-project quota
   (`turmeric_rq_<project>`, no key, the same limits), and a surfaced project's
@@ -1332,29 +1579,35 @@ Enforcement is native, split by what ClickHouse enforces:
 `RestrictedDescriptor` is the closed, nonsecret interface for the operational
 bootstrap and the query compiler: surface and credential selector, project,
 effective authority id and revision, restriction digest, provisioner schema
-revision, and the canonical `<surface>.events` / `person_identity_<project>`
-names. `restricted_descriptor` returns it only after re-checking the user,
-view, sanitizer columns, row policies, loaded dictionary and grants, so a
-failed or partial DDL provision never becomes ready; `matches` refuses a
-descriptor once the effective authority (binding, policy version or
+revision, and the canonical `<surface>.events`, `person_identity_<project>`
+and `<surface>.replay_index` names. `restricted_descriptor` returns it only
+after re-checking the user, the surface views, the admission markers and their
+private state, sanitizer columns, row policies, loaded dictionaries and
+grants, so a failed or partial DDL provision never becomes ready; `matches`
+refuses a descriptor once the effective authority (binding, policy version or
 restriction set) changes. Provisioning is idempotent for an existing surface,
 keeps its password, re-asserts drifted views, policies and grants deliberately
 (not `IF NOT EXISTS`-only), rolls back a user created by a failed first
 provision, and re-provisions existing objects for a changed restriction set
 rather than mutating enforcement in place. `deprovision_restricted` removes the
-user, policies, dictionary, database and the surface's sanitizer columns; the
-per-project quota remains for the project reader.
+user, policies, dictionaries, database, the surface's admission markers and
+their state rows, and the surface's sanitizer columns; the per-project quota
+remains for the project reader.
 
 Limitations, stated as behavior: each distinct restriction set adds at most two
 materialized columns to `turmeric.events` and insert-time computation for them.
 A hidden-key change consumes one of four per-project rolling-hour
 materialization slots (sixteen cluster-wide); person predicates pay one
 per-surface profile aggregation per 60–120 s reload, and that lifetime bounds
-stale profiles. The surface is per normalized restriction set,
-so a policy edit creates a new surface that the activation path moves readers
-to and the old one is deprovisioned after cutover; the materialization ledger
-is deliberately retained, so repeated edits within the window are refused
-rather than refunded. The service test
+stale profiles. Replay admission costs two materialized views per surface and
+one aggregate state row per session per surface, written synchronously with
+each event insert and removed with the surface; a session's eligibility
+therefore tracks the newest event without a reload, and an excluded event
+keeps the session closed after it expires. The surface is per normalized
+restriction set, so a policy edit creates a new surface that the activation
+path moves readers to and the old one is deprovisioned after cutover; the
+materialization ledger is deliberately retained, so repeated edits within the
+window are refused rather than refunded. The service test
 `crates/turmeric-chaccess/tests/restricted_readers.rs` proves the semantics
 above against real ClickHouse on one serialized fixture, including native
 denials for routes whose objects exist (admin-visible sentinels), so a parser
@@ -1482,31 +1735,37 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | Path | Methods |
 |---|---|
 | `/orgs` | GET visible orgs; POST platform-only create (`slug`, `name`) |
-| `/orgs/{org}` | GET; PATCH `slug`, `name` (owner) |
+| `/orgs/{org}` | GET; PUT `slug`, `name`, `managed_by`; PATCH `slug`, `name`, `managed_by` (owner) |
 | `/orgs/{org}/members` | GET; POST `user_id`, `email`, `role` |
-| `/orgs/{org}/members/{user_id}` | PATCH `role`; DELETE remove |
+| `/orgs/{org}/members/{member}` | GET; PUT `user_id`, `email`, `role`, `managed_by`; PATCH `role`; DELETE remove |
 | `/orgs/{org}/service-accounts` | GET; POST `name` |
-| `/orgs/{org}/service-accounts/{id}` | PATCH `disabled` boolean |
+| `/orgs/{org}/service-accounts/{account}` | GET; PUT `name`, `disabled`, `managed_by`; PATCH `disabled` |
 | `/orgs/{org}/api-tokens` | GET metadata; POST token issuance |
-| `/orgs/{org}/api-tokens/{id}` | DELETE revoke immediately |
+| `/orgs/{org}/api-tokens/{id}` | GET metadata; PUT issuance under that id; DELETE revoke immediately |
 | `/orgs/{org}/projects` | GET scoped projects; POST project |
+| `/orgs/{org}/projects/{project}` | GET; PUT project document |
 | `/projects/{project}` | GET details; PATCH project |
 | `/projects/{project}/signing-keys` | GET metadata only |
-| `/projects/{project}/signing-keys:rotate` | POST new active key metadata |
+| `/projects/{project}/signing-keys/{kid}` | GET metadata; PUT creates the key active (201) or reconciles it (200); PATCH `managed_by` |
+| `/projects/{project}/signing-keys:rotate` | POST new active key metadata; optional `managed_by` |
 | `/projects/{project}/signing-keys/{kid}/revoke` | POST remove inactive key |
 | `/projects/{project}/edge-credentials` | GET metadata; POST `name` |
-| `/projects/{project}/edge-credentials/{id}` | DELETE revoke immediately |
+| `/projects/{project}/edge-credentials/{id}` | GET metadata; PUT `name`, `managed_by`; DELETE revoke immediately |
 | `/projects/{project}/usage` | GET daily usage (`metering:read`) |
 | `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
 | `/projects/{project}/queries` | POST insight (`query:read`): 202 with the job, or the 400 insight problem |
 | `/projects/{project}/queries/{id}` | GET state, result, or the failed job's problem (`query:read`); DELETE cancels (`query:write`) |
+| `/projects/{project}/erasures` | POST erasure request (`erasure:write`, admin): 202 new or 200 the live request |
+| `/projects/{project}/erasures/{id}` | GET request state, phase, counts and timestamps (`erasure:write`, admin) |
 | `/projects/{project}/sql` | POST `{"sql"}` (`sql:read`, viewer+): columns and rows as the project's ClickHouse reader, or an RFC 9457 problem for a profile or quota limit |
 
-Lists are JSON arrays; creates return 201, updates and revocations return 204
-(org PATCH returns the updated org). Project GET/create return `project`,
-`origins`, `settings`, `signing_key` metadata. Project creation accepts `slug`,
-`name`, globally unique `ch_project_id`, optional `origins` and `settings`.
-PATCH accepts `slug`, `name`, `origins`, `settings` and/or `remote_config`;
+Lists are JSON arrays. Creates return 201 with `Location`; updates return 200
+with the representation; revocations and deletes return 204. Project GET, PUT,
+PATCH and create return `project`, `origins`, `settings`, `signing_key`
+metadata. Project creation accepts `slug`, `name`, globally unique
+`ch_project_id`, optional `origins` and `settings`.
+PATCH accepts `slug`, `name`, `origins`, `settings`, `remote_config` and/or
+`managed_by`;
 origins and settings replace their documents, omitted fields remain unchanged.
 Settings documents default omitted keys; remote-config version is server-owned.
 Top-level `remote_config` overrides the settings document's remote config.
@@ -1577,10 +1836,10 @@ parallel quota route.
 bootstrap, org/project/member/edge-credential creation, edge-config and signing
 rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
 `DELETE` 403 versus 204, and audit coverage. Each project it creates gets its
-reader provisioned by `clickhouse-sync`; the password is merged into
-`TURMERIC_READERS`, the mounted manifest the API loads, before the first
-project read. The API must already be running with that file present;
-`{"projects":{}}` is valid.
+reader provisioned by `clickhouse-sync --manifest`; the CLI atomically updates
+`TURMERIC_READERS`, the versioned mounted document the API loads, before the
+first project read. The API must already be running with that file present;
+`{"version":2,"projects":{},"restricted":{}}` is valid.
 
 `TURMERIC_REQUIRE_SERVICES=1 bun run e2e/data-path.ts` composes the M4 data
 path against real Postgres, JetStream and ClickHouse. It launches API, ingest
@@ -1624,9 +1883,127 @@ Control resource library prerequisites:
   pin cannot exceed the issuer's, and tenant actors cannot mint platform tokens.
   Actor-only `create_api_token` is the trusted bootstrap primitive. Composite
   foreign keys keep token subjects and project pins inside the token's org.
-  Token lists include actor, org, project, scopes, role ceiling and
-  timestamps, never hashes or plaintext. Authentication updates usage
-  timestamps best-effort outside mutation transactions.
+  Token lists include actor, org, project, scopes, role ceiling, expiry and
+  revocation timestamps, never hashes or plaintext. The last-used time is not
+  exposed: authentication records it best-effort outside mutation transactions,
+  and it changes with no version bump, so no representation may carry it.
+
+### IaC rules for control resources
+
+These rules apply to every control resource above (§11, "API rules for IaC").
+There is one convention and no parallel routes.
+
+- **Identifiers.** A path segment names a resource by stable UUID or natural
+  key: org by UUID or slug; project by UUID (under `/orgs/{org}/projects/` also
+  by slug); member by UUID or `user_id`, where `user_id` is the IdP subject and
+  may itself be UUID-shaped; service account by UUID or name;
+  signing key by `kid`; token and credential by UUID; definition by name, and
+  its UUID resolves for GET, PUT and DELETE, while creating needs the name form.
+  A natural key may not be a UUID, so ids and natural keys are separate
+  namespaces and a reference is never ambiguous; a member's `user_id` is exempt,
+  being an external subject, and a member row is always created with a minted
+  id. Responses carry the stable `id`. `GET` by that ID returns the
+  representation the create returned, so an import by ID round-trips.
+  Migration 010 refuses to apply while any stored natural key (org or project
+  slug, service-account or definition name, member `user_id`) resolves to another
+  row's id in its scope; such a row is repaired before the upgrade, and new
+  writes refuse such keys.
+- **Idempotent PUT.** `PUT` creates the resource its path names, or replaces
+  its document. A UUID segment creates under that UUID; a natural-key segment
+  creates under that key, and a body key, when given, must equal it. Creation
+  returns 201 with `Location`; replacement returns 200. A replay that changes
+  nothing returns 200 with the unchanged version and writes no audit row.
+  An API token is created once: its document (actor, scopes, role ceiling,
+  project pin, expiry) is fixed at creation, so a PUT that changes it, or that
+  names a revoked token, is 409 with the revocation advice; revoke and create
+  another.
+- **ETags.** Every single-resource response (GET, POST, PUT, PATCH) carries a
+  strong `ETag` naming the resource identity and its version. A first insert
+  starts at 1 and every value only increases in the same transaction as every
+  change to that resource's representation, including
+  child state it embeds. The representation includes `version` and
+  `managed_by`. Lists carry no ETag. A representation holds only state that
+  changes through a versioned mutation; reads never change a body an ETag names.
+  A write-only field (a token's `plaintext`, a credential's `secret`) is not part
+  of the representation an ETag names: it appears only in the response that
+  creates the resource, and the tag names the stored representation without it.
+  A service account created under a natural key takes one more than the highest
+  version in its org, so a tag read from an earlier row that held that name never
+  names the new row.
+  A project's `version` also advances on every change to its origins, settings or active
+  signing key: migration 009 triggers do that for every writer, in the same transaction.
+- **If-Match.** Updating, deleting or revoking an existing resource requires
+  `If-Match`; a missing header is 428. `*` alone matches any existing version, and
+  `*` inside a list is malformed; a comma-separated list of strong tags matches
+  any listed representation. A tag's payload is the resource identity and its
+  version (`"<id>:<version>"`, or `"<project id>/<kid>:<version>"` for a signing
+  key), so a version-one tag read from a row that a rename freed never authorizes
+  a later resource that reused the natural key. A weak or malformed tag matches
+  nothing. A stale tag, or any precondition on an absent resource, is 412.
+  Authorization runs first, so a forbidden request is 403 or 404 whatever its
+  `If-Match`. Signing-key rotation creates a key and needs no precondition. The
+  428 rule is strict on purpose: a writer always sends the ETag it read, and an
+  unconditional update cannot silently overwrite a change.
+- **Ownership (`managed_by`).** `managed_by` is a nullable owner tag matching
+  `^[a-z0-9_-]{1,64}$`. A PUT or PATCH body sets it; `null` releases it; an
+  absent key keeps it. While an owner is set, every mutation must present it as
+  `X-Turmeric-Managed-By: <owner>`. The marker must equal every owner that is
+  set among the stored owner and the requested owner, so a managed resource
+  rejects an unmarked or mismatched mutation, including a no-op, with 409
+  `urn:turmeric:problem:managed-by`. Claiming needs the new owner's marker;
+  releasing needs the current owner's marker; moving from one owner to another
+  is refused, so release first. Reads need no marker.
+  A create never replaces a row. A POST under a taken natural key is 409 and
+  writes nothing, with or without the marker; PUT is the only replace path. A
+  managed member's DELETE leaves a tombstone, and the subject is free afterwards.
+  Re-adding it creates a new member with a new id at version 1; the tombstone
+  keeps the old id, so access-policy bindings made to the removed member stay
+  inert and never resolve through the newcomer. A revoked signing key keeps its
+  row too: the kid is never reused, and a PUT naming it is 409. Org, project and
+  service-account rows have no delete route, so their keys stay taken.
+  A member whose live tokens are managed may be deleted only by a request that
+  presents those tokens' owners' markers. An already revoked token is inert and
+  does not block removal. The database refuses the delete (and so the foreign-key
+  cascade) otherwise, including from a replica from before this rule.
+  A signing key is a resource of its own: its owner governs rotation, update and
+  revocation, and the project's owner is not consulted. A key and its project may
+  therefore be claimed by different tools.
+  The OpenTofu provider (§16) claims with `managed_by: "opentofu"` and
+  `X-Turmeric-Managed-By: opentofu`, sends that marker on every later write to
+  the resource, and releases with `managed_by: null` and the marker.
+- **Secrets.** An API token's `plaintext` and an edge credential's `secret`
+  appear only in the response that creates it (POST, or the PUT that creates).
+  They are absent from GET, list, PATCH and replay responses, and are never
+  stored in plaintext.
+  A token whose member is tombstoned never authenticates; removal revokes every
+  token of the member, and both the writer and the database refuse a new token for
+  a member that is not live.
+- **Errors.** Problems are RFC 9457 documents. `type` is `about:blank` except
+  for the three IaC failures: `urn:turmeric:problem:precondition-failed` (412),
+  `urn:turmeric:problem:precondition-required` (428) and
+  `urn:turmeric:problem:managed-by` (409).
+  A unique-key violation is 409 and its `detail` is one fixed sentence; it never
+  quotes the database message and never names a constraint, table or stored value.
+- **Migrations.** Control migrations are forward-only, and each migration commits
+  in its own transaction. `011_iac.sql` adds `version` and `managed_by`, the
+  tombstones and the guards; `012_validate_iac.sql` runs the legacy-key
+  preflights and validates the checks without holding a DDL lock. The
+  pre-upgrade hook runs while old replicas serve, so `011_iac.sql` takes every
+  table it alters in one `NOWAIT` lock statement before any schema change: a
+  conflicting transaction fails the attempt instead of queueing readers behind
+  exclusive requests, the migrator rolls the attempt back and retries a bounded
+  number of times with nothing held, and a lock held for the whole window fails
+  the deploy rather than stalling ingest. The DDL after the lock is metadata-only
+  (fast defaults, `NOT VALID` checks and triggers), so readers wait only for that
+  short section. Those preflights refuse any stored org or project slug,
+  service-account or live definition name that parses as a UUID; a deleted
+  definition is a tombstone and does not fail the upgrade. A member subject is
+  refused only when it equals another member's id. `013_member_identity.sql`
+  replaces the token guard with one that locks the member row, so an insert
+  racing a removal re-reads the committed tombstone and is refused; it advances
+  a member's version for an old replica's role or email change; and it limits
+  subject uniqueness to live members, so a re-added subject is a new row. An
+  applied migration is never edited.
 
 ## 11. Query compiler and API
 
@@ -1640,7 +2017,7 @@ All document objects reject unknown fields, including raw SQL fields. Action is 
 
 Property-rule and lookup-table names are derived event-property names, referenced by `derived:<name>` in event-source insight filters, breakdowns and numeric/unique math keys. Raw keys remain unprefixed, including `$` reserved properties. Names are exact, case-sensitive, nonempty strings; the prefix is stripped exactly once. A name shared by a rule and lookup is ambiguous and must be rejected by compilation, not resolved by precedence. Derived references in person/group positions are invalid. Definition expression sources and virtual-event filters accept only raw properties, so derived dependencies and cycles are not permitted. Virtual events and actions are referenced by `virtual_event` and `action` series sources naming the definition; matcher event names remain raw, and a raw `event` series whose name starts with the reserved `virtual:` prefix is rejected with a typed error rather than counted as a raw event. Unknown, deleted, or ambiguous references are compiler errors, never silently treated as raw events/properties or null; deleting a definition does not rewrite saved insights. PUT permits forward/unknown consumers because it validates documents, not saved queries.
 
-**Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, and `lookup_rows` inside derived-property expansion) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
+**Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, `lookup_rows` inside derived-property expansion, and `endpoint_patterns` for Paths) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
 
 Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
 
@@ -1689,7 +2066,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   table carries it and the policy is evaluated before the surface mask.
 
   Sampling is opt-in and lives on the shared guarded event source, so every
-  compiled kind uses it and Paths will when it compiles. Absence and
+  compiled kind uses it. Absence and
   `sampling.factor = 1` are exact: no predicate and no sampling metadata.
   An explicit factor in `(0, 1)` keeps an actor, and therefore all of that
   actor's events, when `cityHash64(project_id, actor) % 1000000` is below
@@ -1715,7 +2092,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   rounded to the nearest integer, halves up. Distinct sessions and distinct
   property values are not additive over actors (a session can span actors; a
   value can be held by several), so their sample counts are unscaled and are
-  lower bounds. Averages, extrema, quantiles, funnel conversion rates and
+  lower bounds. Paths counts sessions, which are not additive over actors either,
+  so a sampled path keeps a session only when every actor in it is kept and
+  reports that session count unscaled: dividing it by `p`, or dropping one
+  actor's events and closing the sequence across the gap, would invent an edge.
+  Averages, extrema, quantiles, funnel conversion rates and
   conversion times are computed on the kept actors and are not multiplied.
   A formula is evaluated over its inputs as the query returns them: an additive
   input is already scaled and an unscaled input is its sample count. So `A + B`
@@ -1731,10 +2112,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
   persons/sessions, numeric sum/avg/min/max/median/percentile and exact unique
   property values, `Compiled::Funnels(CompiledFunnels)` supports Funnels with
-  event, virtual-event and action steps, and
+  event, virtual-event and action steps, exclusions, a held property,
+  event/person breakdowns and conversion timing,
   `Compiled::Retention`/`Compiled::Stickiness`/`Compiled::Lifecycle` support
-  those three charts for event, virtual-event and action actors. Paths remains
-  explicitly Unsupported.
+  those three charts for event, virtual-event and action actors, and
+  `Compiled::Paths(CompiledPaths)` supports Paths (below).
   Context validation, typed parameter binding and absolute/relative date-window
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
@@ -1749,11 +2131,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
   Week and month keys are the project-timezone midnight of the bucket start: a
   Date is zoned, not read as UTC midnight.
-  `Compiled::execute(reader)` takes the existing authenticated project's
-  reader client from `ReaderFactory` and returns the result only. It sends
-  the statement unguarded, with the reader's own settings.
+  `Compiled::execute(reader)` takes the authenticated `ReadCapability`'s
+  ClickHouse client and returns the result only. It sends the statement
+  unguarded, with the reader's own settings.
   `Compiled::execute_measured(reader, query_id, max_execution_time,
-  lease_not_after)` is the same call and also returns the insight query's
+  lease_not_after, budget)` is the same call and also returns the insight query's
   `read_rows`. `query_id` is the attempt's stable ClickHouse id, or absent
   for a direct execution; `max_execution_time` is the server-side cap in
   seconds, or absent to leave the reader profile's own cap. Both are client
@@ -1761,10 +2143,24 @@ no native surface yet; a native descriptor never weakens or widens it.
   match on kind to set them. `lease_not_after` is the attempt's lease
   deadline: set, it wraps the statement in the start guard (§11, "Query
   execution") and subtracts the guard's own row from the count; absent, the
-  statement is sent as `execute` sends it. The API runner uses
-  `execute_measured` and passes the deadline. A `readonly = 1` reader refuses
-  a `max_execution_time` that differs from its profile, so the runner passes
-  none.
+  statement is sent as `execute` sends it. `budget`, when set, is the compact
+  JSON cap of the `QueryResult`. Every kind charges that JSON as it appends a
+  series, step, cohort, bucket or interval, including the sampling object and
+  counts scaled after the read, and drops the piece that does not fit. A trends
+  series and a retention cohort are reserved as their compact JSON before the
+  series, cohort or next bucket or value is stored, and that reservation is
+  replaced by the finished element's charge. The read stops, so the tree never
+  holds the oversized piece. A dimension repeated on every input row is stored
+  once, inside the series or step, and is reserved with that piece.
+  `None` is the direct compiler path and adds no limit. The API runner passes
+  the 1 MiB job cap (`ResultBudget::job`).
+  A local refusal is `is_result_too_large` and the runner records
+  `result_too_large` (HTTP 422). It is not matched from ClickHouse's error
+  text. The completion call still refuses a stored success over 1 MiB or
+  containing U+0000. The runner uses `execute_measured` and passes the
+  deadline. A `readonly = 1` reader refuses a `max_execution_time` that
+  differs from its profile, so the runner passes none. The budget is not a
+  per-query setting.
   Execution does not provision credentials, cache, or create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
@@ -1867,25 +2263,59 @@ no native surface yet; a native descriptor never weakens or widens it.
   work in filters, `hold_constant` and event breakdowns. Steps group by the
   identity dictionary's resolved person. `ordered` uses default `windowFunnel`
   mode, allowing intervening events and repeated occurrences. Each entry can
-  start an attempt and the farthest reached level wins per person. `strict`
-  uses `strict_order` and `strict_deduplication`, partitioned at every entry
-  event so a repeated entry cannot bridge an older partial sequence. Repeated
-  non-entry steps interrupt the chain. Ordered and strict funnels reject any
-  two steps whose expanded predicates can match the same raw event name:
+  advance every attempt whose next step it matches. Ordered funnels reject
+  any two steps whose expanded predicates can match the same raw event name:
   repeated labels, the same definition behind a virtual event and an action,
   and a virtual event or action whose matcher covers another step's event are
-  all Unsupported. Native `windowFunnel` can otherwise match one occurrence to
-  multiple ordered steps (and the detailed path would locate only the first),
-  or stop strict sequences early while strict partitioning confuses repeated
-  entry steps with retries. The overlap test is conservative: two definitions
+  Unsupported for ordered mode. Native `windowFunnel` can otherwise match one
+  occurrence to multiple ordered steps (and the detailed path would locate
+  only the first). The overlap test is conservative: two ordered definitions
   that can match the same event name are rejected even when their filters
-  happen to be disjoint. Unrelated events break a strict chain; repeated
-  entries start new attempts.
-  With options, the compiler evaluates the same `windowFunnel` aggregate as a
-  prefix window and uses one canonical row order, whole second then step index
-  then UUID, both for the level and for locating each matched step, so adding
-  an option never changes which persons converted. Native windowFunnel sorts
-  equal-second conditions by step index, so same-second steps convert in step
+  cannot overlap.
+  `strict` matches a contiguous run of each person's canonical history
+  (whole second, then the lowest matching step index, then UUID). Level `k`
+  is reached at a row when that row matches step `k`, each of the `k - 1`
+  rows immediately before it matches steps `1..=k-1` in order, and the row's
+  whole second is inside the first of those rows' entry window
+  `[entry, entry + W)`. An event fills one position of an attempt: the next
+  step of the same attempt is the following row, never the same one, so a
+  repeated label or an overlapping virtual or action predicate still consumes
+  a distinct occurrence. A row that matches step 1 is also a new level-1
+  entry, including when it continues an attempt opened earlier. A row that
+  matches no continuation ends every attempt that reached the row before it;
+  exact contiguity means a later event cannot follow that attempt through
+  the gap.
+  The person keeps the farthest attempt and, on a tie, the attempt with the
+  earliest entry in canonical order. A repeated label is a step like any
+  other. `[A, B, A, C]` against `[A, B, A, C]` converts on its four events:
+  the second A fills step 3 and is also a new entry that C does not
+  continue. `[A, A, B]` against `[A, A, B]` converts on the first three
+  events: the second A continues the first attempt to step 2 and is a second
+  entry, and B continues the first attempt to step 3 while the second entry,
+  whose next step is A, ends. `[A, A, A, A, B]` against `[A, A, A, B]`
+  converts on events 2 through 5: the second A opens the attempt the third
+  and fourth A continue. `[A, B, A, B, A, B, C]` against `[A, B, A, B, C]`
+  converts on events 3 through 7: each later entry starts the attempt that
+  the following pair continues. `[A, B, C, B, D]` against `[A, B, C, D]`
+  stays at `C`: the repeated B is not the next step, so the attempt that
+  ended on C stops and D does not follow.
+  Virtual-event and action steps use the same predicates, so two steps that
+  can match one raw event still take two occurrences; no event fills two
+  positions of one attempt.
+
+  The walk keeps one chain flag per level on each canonical row, read from the
+  rows immediately before it, so its matching state is bounded by the step
+  count. The option path's per-person aggregate keeps only the winning row and
+  the preceding `count - 1` rows, one fixed-width value per step; it never
+  buffers a person's event history.
+
+  With options, ordered mode evaluates the same `windowFunnel` aggregate as a
+  prefix window. Strict mode uses the chain walk above for both the plain and
+  the option path, so adding an option never changes which persons converted.
+  Both modes use one canonical row order, whole second then step index then
+  UUID, both for the level and for locating each matched step. Native
+  windowFunnel sorts equal-second conditions by step index, and the strict
+  walk uses that same lowest step index, so same-second steps convert in step
   order without increasing timestamps; an equal-second unrelated event sorts
   before the step matches and so only interrupts a strict chain that was
   already live. Neither mode changes reader settings. `unordered` ignores
@@ -1964,12 +2394,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels partition attempts at every entry in the same canonical row
-  order (whole second, then step index, then UUID), keep the farthest level
-  and, on a tie, the earliest entry by that order; the winner's level, step
-  timestamps, held values, dimension and exclusion mask all come from one
-  attempt. Inside the attempt each level's first row
-  is the matched step, and every row must continue the expected step sequence.
+  Strict funnels time the chain the contiguous walk keeps: the farthest level
+  and, on a tie, the earliest entry second. That chain's level, step
+  timestamps, held values, dimension and exclusion mask all come from the
+  consecutive rows that produced it. A repeated label, including a repeated entry and an
+  overlapping virtual or action predicate, is an ordinary predicate match and
+  still consumes a distinct occurrence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
   inside its half-open window, the earliest occurrence of each step, ordered
   by whole second and then UUID. Ordered and strict funnels measure from
@@ -1995,8 +2425,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   conversion timing stay together and its counts are estimates as described
   above. Bot filtering, test-account filtering, group filters, group/cohort
   breakdowns, person/group hold constants, top-N without a breakdown and
-  repeated ordered/strict steps remain explicit Unsupported
-  errors rather than ignored options. Funnel SQL reuses the Trends filters,
+  repeated ordered steps remain explicit Unsupported
+  errors rather than ignored options. Strict repeated and overlapping steps
+  are matched by the chain walk. Funnel SQL reuses the Trends filters,
   person snapshots, guarded sources and typed named parameters; no event name,
   property key, dimension or filter value enters SQL text. Real-service
   acceptance lives in `crates/turmeric-query/tests/funnels.rs`, covering all
@@ -2006,15 +2437,174 @@ no native surface yet; a native descriptor never weakens or widens it.
   identity merge after a dictionary reload, project isolation, zero entrants,
   guarded physical sources, and hostile event names, keys and filter values.
 
+- **Paths** (M5-10). `Paths` (`kind: paths`) is a session-scoped path: each session
+  is one sequence, so no person resolution is involved and no identity dictionary
+  is read. Its steps are the session's guarded events in `(ts, uuid)` order. A
+  `$pageview` with a string `$pathname` is that path, and any other event is its
+  name, including the SDK's own `$` events. A pageview without a path is not a
+  step. Consecutive equal labels form one run, so repeated rows of one page
+  collapse. The first endpoint pattern whose segments match the raw path names
+  the pageview (`*` or `:name` matches one non-empty segment, other segments
+  match literally; more literal segments win over fewer, then the pattern text),
+  and the cleaning rules then run over that label in order: each replaces every
+  match of its RE2 pattern with its alias, on page paths and on endpoint labels
+  alike. Patterns and aliases are bound parameters, and `\1`..`\9` name capturing
+  groups the pattern defines. A rule's growth factor is what its replacement can
+  multiply a label by, counted as ClickHouse's replacement emitter writes it:
+  `\\` is an escaped backslash that writes both bytes, while `\1`..`\9` names a
+  capture whose copy costs a full input length per match; the group-validity
+  scan reads `\\1` as group 1 regardless, so validity and output size are
+  counted separately, and `\\0` is three literal bytes with no reference.
+  Literal alias bytes cost one output byte per match. A pattern whose matches
+  need at least m bytes makes at most len/m matches in a label of len bytes, so
+  its factor is the literal bytes divided by m (rounded up), plus the
+  references, plus one; a pattern that can match the empty string instead
+  emits its literal output at each of the label's len+1 gaps, so its factor is
+  twice its literal bytes plus its references plus one. (An empty label is
+  one empty match, so an accepted empty-capable rule writes at most its literal
+  bytes there.)
+  That minimum length is RE2's, not the regex
+  crate's: `\d`, `\w` and `\s` are ASCII there, so a class Rust's Unicode `\s`
+  would call a four-byte match is one byte, and the factor uses the larger
+  number. A zero-width assertion (`^`, `$`, `\b`, `\B`) consumes nothing, so a
+  run of them before one byte still matches one byte. The product of the rules'
+  factors must be at most 64, or the insight is refused as `path-expansion`
+  before any query runs.
+  At query time every Paths statement reads at most 1024 bytes of each event's
+  `$pathname`, not only a pageview's: the page scan caps the extracted path at
+  that bound and matches the endpoint patterns against the capped prefix for
+  every event, then projects the label the window stages keep, so the raw path,
+  the substituted base and the event name never ride a window and an over-long
+  stored path costs no more matching than a capped one.
+  The path is `JSONExtractString` of the bound `$pathname` key, not the stored
+  `prop_pathname` column: a restricted reader is granted no `prop_*` alias, so
+  the statement never names one, and a surface granted the raw JSON column runs
+  the same statement. Admitted rows read the same text either way, because a
+  pageview is a step only when the JSON value is a string and the stored `''`
+  is not presence.
+  A path or an event name longer than 1024 bytes is not a label: the scan
+  replaces it with an empty one and keeps a flag, so no window stage holds the
+  raw value. The flag travels to the step the label would have been, and the
+  query fails only when the requested path actually carries that step — a step
+  past `max_steps`, a session the anchor never reaches, and every other
+  analysis are unaffected. An endpoint pattern that substitutes a short label
+  for a long raw path does not escape the cap. Nothing is dropped silently.
+  A session with more
+  than 1000 steps in the window fails the query: the scan feeds a streaming
+  rank and the cap, every window above the cap holds at most 1000 rows of a
+  session, and any event sender can fill a session id of its choosing, so an
+  uncapped session would hold the query's memory. In a sampled path the cap
+  applies before the completeness decision, so a dropped actor's steps still
+  count toward it and a session past the cap fails loudly instead of being
+  discarded by that decision.
+  The label budget is a running total over the grouped rows, streamed, so a query
+  fails as soon as the result passes it, before any row is returned.
+  Validation (`validate`, before any query) refuses an empty pattern and any pattern
+  outside the RE2 subset in `crates/turmeric-query/src/re2.rs`: the `x`, `u` and `R`
+  flags; `\u` and `\U` escapes; `\<` and `\>`, which RE2 reads as literal `<` and `>`;
+  `\b{..}` and `\B{..}` bounds; Unicode property classes (`\p`, `\P`); class set
+  operators, and a class nested in a class, which RE2 reads as literals; a counted
+  repetition that is not canonical decimal (`{1, 6}`, `{01}`), which RE2 reads as
+  literal text; a capture name outside ASCII letters, digits and `_`; a repetition
+  of a repetition; a count above 1000; and nested counts whose product exceeds 1000.
+  It also refuses a backslash other than `\0`..`\9` or `\\` in an alias — a
+  trailing backslash, or a pair before anything but a digit, included — an alias
+  group the pattern does not define (groups are counted in the parsed pattern,
+  named groups included), `max_steps` outside 1..=20, and more than 32 cleaning
+  rules or endpoint patterns. A group reference is found the way the engine
+  scans a replacement: every byte, so a backslash before a digit names that
+  group even after another backslash (`\\1` names group 1, `\\0` the whole
+  match). The pattern must also parse as Rust regex syntax, so the accepted
+  set is narrower than RE2's (for example `\Q..\E` is refused). Matching is RE2's
+  (`\d`, `\w`, `\s` and `\b` are ASCII there). The check is syntactic: RE2's
+  compiled-size cap is not modelled, so a very large pattern can still fail the
+  query. The live test in `tests/paths.rs` compiles every accepted pattern in
+  ClickHouse.
+  Anchors: a forward path starts at the first run matching `start`; a reverse path
+  starts at the last run matching `end` and reads backwards. The anchor matches the
+  raw path or event name, not the cleaned label. A `PathPoint::Event` names the
+  raw event, so a stored name beginning with `virtual:` anchors a path; the
+  prefix is reserved only where a point type can name a virtual event, and a
+  path point has no such variant. A URL or event point longer than 1024 bytes
+  is `path-point-label`: no step can carry a longer label, so the point would
+  match nothing. The optional opposite point stops
+  the path inclusively at its nearest match after the anchor in path direction; a
+  session that never reaches it runs to its end. A session with no anchor match
+  contributes nothing. Positions are relative to the anchor run, which is position
+  zero, and run to `max_steps`. An endpoint point names a saved definition, read
+  from `turmeric.endpoint_patterns` FINAL, guarded by the project, through the
+  shared `References` / `resolve` path; a tombstoned anchor is `deleted-definition`
+  and an unknown one is `unknown-definition`. The statement never names the table.
+  Definitions: the statement applies every live pattern the project saved, read
+  from the same mirror (latest version with `FINAL`, tombstones excluded, project
+  guarded), whether or not the insight lists it. A project keeps at most 32 live
+  saved patterns (§8); a project over that is refused with `saved-pattern-limit`,
+  and its mirror read returns at most one row past the limit. Each entry of
+  `endpoint_patterns` is also read: a tombstoned latest version retires the name
+  and applies nothing; a name with no row at all is its own pattern text and
+  applies as written. A saved name applies as its own text whether or not it
+  starts with `/`. A name the insight lists, or an endpoint anchor, must be an
+  absolute path, and any other name is `invalid-definition`.
+  Filters, the date range, the project timezone and the structural guard are the
+  shared helpers. A derived event filter reads the shared derived source, and
+  sampling marks that source rather than replacing it, so the filter's column
+  is still there. A person filter's profile is the unsampled leaf: sampling it
+  would drop one actor's events before the completeness check saw them. The
+  page scan itself is read once. It carries each row's sampling decision and
+  its insight-filter match as data; the completeness window runs over the
+  scan's unfiltered step rows and flags a session any dropped actor touches,
+  and only after that decision are both matches applied, so a person filter
+  cannot remove a dropped actor's rows before the window has seen them. A
+  path is one sequence per session,
+  so the sample keeps a session only when every actor in it is kept: dropping
+  one actor's events would remove an intermediate step and invent the edge
+  across it. Session counts are not additive over actors, so the node, edge
+  and drop-off counts stay the sample's own counts and are not divided by the
+  factor; the result still carries the sampling estimate so the UI can label
+  them as a lower bound. Absence and `factor = 1` are exact and omit it.
+  Top-N, bot and test-account filtering are Unsupported.
+  Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
+  `{"nodes": [...], "edges": [...]}`. A node is `{index, label, sessions, drop_off}`:
+  `sessions` is the sessions whose path includes that position, and `drop_off` is
+  those whose path ends there (no next position). A session that continues past
+  `max_steps` is in neither count. An edge is `{source: {index, label}, target:
+  {index, label}, sessions}`, one per (source position, source label, next label)
+  with at least one session, emitted only from positions below `max_steps`. Nodes
+  sort by position then label; edges by source position, source label, then target
+  label. Below `max_steps` the statement returns one row per (position, label,
+  next label); at `max_steps` it returns a label's drop-offs and continuations
+  as two counted rows, never one row per continuation, so a wide tail cannot
+  grow the result and every session that reached the position is counted. The
+  edge counts and drop-offs are computed in ClickHouse and Rust only folds
+  them; a result above 100,000 rows fails with a query error, as funnels do. A
+  result above 256 KiB of decoded labels fails with a query error too: the
+  statement totals the labels of the whole result and names the budget in its
+  error, so no rows are returned. Real-service acceptance is
+  `crates/turmeric-query/tests/paths.rs`: golden forward and reverse SQL, exact
+  nodes and edges for forward, reverse, end and start stops, cleaning that
+  merges two user URLs, a live saved pattern applied whether listed or not, a
+  tombstoned one ignored beside an inline pattern with no saved row, a saved
+  endpoint anchor, cleaning of an endpoint label, `max_steps` truncation counting
+  every session that reached the last position, duplicate collapse, a hostile path
+  value, an empty anchor, the label-budget refusal, project B isolation including its
+  endpoint rows, guard inspection, and validation of hostile regexes and aliases.
+
 - **Query execution** (M5-13b). The API role's `turmeric api` process runs the
   executor beside the HTTP server. A separate role was rejected: the worker
   has the writer client only, and project reads must use the mounted
   `ReaderFactory` the API already loads (`[clickhouse] readers`, spec §10,
   §19). With no manifest the API still serves, and it claims no jobs.
-  Credentials are not stored in Postgres and are not rotated per job. The
-  factory derives `turmeric_ro_<ch_project_id>` from the project's id and the
-  mounted password. A missing entry fails that job as `reader_unavailable`
-  and never falls back to the writer.
+  Credentials are not stored in Postgres and are not rotated per job. Each
+  attempt resolves the recorded principal's effective access: an unrestricted
+  context uses the explicit project reader, while a restricted context needs
+  the descriptor bootstrap published for that authority. The runner reads it
+  from the mounted document; it does not re-verify private ClickHouse objects
+  with the writer. A missing, stale or unpublished restricted context fails
+  that job with `reader_unavailable` and never
+  falls back to the project reader or the writer. Before execution and again
+  before delivering a result the runner calls `ReadCapability::check` (or
+  `check_current` for the operator path), so a replaced document, revoked
+  entry or changed authority is observed by an already-issued client.
   Each attempt is `compile_resolved(reader, insight, CompileContext)` then
   `Compiled::execute_measured`. `CompileContext` carries the project's `ch_project_id`,
   its stored IANA timezone and one UTC instant captured for that attempt.
@@ -2108,7 +2698,20 @@ no native surface yet; a native descriptor never weakens or widens it.
   `lease_expired`, and the orphan drain kills anything still running once
   the fence has passed.
   A result over 1 MiB or containing U+0000 is stored as the failure
-  `result_too_large` or `result_not_storable`, by the completion call.
+  `result_too_large` or `result_not_storable`, by the completion call. The
+  runner also refuses before that call: `execute_measured` is given the same
+  1 MiB compact-JSON cap. Every kind charges it as the result is assembled,
+  after scaling, and drops the piece that would pass it. A trends series and a
+  retention cohort are reserved before each bucket or value is stored, so the
+  piece that crosses the cap is not kept and the read stops. A dimension
+  repeated on every bucket row is stored once and reserved with its series.
+  That refusal is the same
+  `result_too_large` problem. The completion check remains, so a result that
+  fits the decode account and then fails to store still fails the job. Direct
+  `Compiled::execute` passes no budget. The funnel step-entry cap of 100,000
+  is unchanged for that direct path and is not this byte cap. One funnel step
+  is larger than the job cap divided by 100,000, so a job that would hit the
+  entry cap has already been refused on the byte cap.
   Lifecycle telemetry, through `turmeric-telemetry`, is
   `turmeric.query.job.queued_duration` and `turmeric.query.job.run_duration`
   (histograms, seconds, label `outcome` of `succeeded`, `failed`,
@@ -2259,7 +2862,7 @@ no native surface yet; a native descriptor never weakens or widens it.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): `POST /api/v1/projects/{project UUID}/sql`
   with `{"sql":"<one statement>"}`, scope `sql:read` (viewer and above, added by
-  `009_sql_scope.sql`). It runs as that project's ClickHouse user from the same
+  `014_sql_scope.sql`). It runs as that project's ClickHouse user from the same
   mounted `ReaderFactory` as every other project read, never the writer, and it
   does not mint, store or rotate a password. Read-only is the `turmeric_ro`
   profile's `readonly = 1`. An `ALTER` or `SETTINGS` change is ClickHouse code
@@ -2374,7 +2977,7 @@ Ownership rule: the provider manages only resources tagged as its own, never del
 ## 17. Privacy and compliance
 
 - Per-channel PII redaction before egress (URL, DOM, error message, API URL, body): emails, JWTs, OAuth params, Luhn-valid cards and long digit runs become stable tokens.
-- A header denylist floor that can't be overridden: Authorization, Cookie, Set-Cookie, Proxy-Authorization, X-Api-Key, and any name containing token, secret or session (case-insensitive). Values become `[REDACTED:header]`; names are retained. Network bodies use the text redaction floor, including OAuth credentials in form parameters and JSON string fields (also nested or escaped field names); null bodies remain null. The language-neutral cases live in `spec/redaction-vectors.json`. Keyword body redaction; replacing it with a custom mask function is a documented full override.
+- A header denylist floor that can't be overridden: Authorization, Cookie, Set-Cookie, Proxy-Authorization, X-Api-Key, and any name containing token, secret or session (case-insensitive). Values become `[REDACTED:header]`; names are retained. Every other header value masks its JSON credential fields first, then takes the userinfo and OAuth scans as one conservative union over that same masked value: each scan records its spans independently, and where they overlap the whole span becomes `[REDACTED:oauth]`, so an OAuth-looking key inside a URL password cannot hide the userinfo from the strip and a password containing `&key=` cannot survive as authority text. The authority scan covers the whole value so a later URL is stripped too, ending the authority at `/`, whitespace, `?`, `#` or a quote; an OAuth value ends at `&`, `#` or an unescaped quote so a later JSON field survives. Non-overlapping userinfo is deleted with the host kept. Ambiguous userinfo/form text may be over-redacted rather than leak. The value then takes the text floor's rules — emails, including the linear percent-encoded scan, JWTs, Luhn-valid cards and long digit runs — so a header is redacted like the same string in a URL or body; a JSON value skips the text floor's OAuth rescan only, because that scan has no quote bound and would consume the rest of the value. Card digits and boundaries are ASCII in both languages, so a card after a non-ASCII letter still redacts; long digit runs are Unicode decimal digits in both, so a non-ASCII digit run is redacted too. Network bodies use the text redaction floor, including OAuth credentials in form parameters and JSON string fields (also nested or escaped field names); null bodies remain null. The language-neutral cases live in `spec/redaction-vectors.json`. Keyword body redaction; replacing it with a custom mask function is a documented full override.
 - Input masking by default; text masking is an open decision (§21).
 - Consent categories enforced at the edge; cookieless mode; data stays in the tenant's region (self-hosted).
 - Per-session replay keys (deleting the key is an immediate delete); optional client-side encryption to a tenant-held public key for marked elements.
@@ -2408,6 +3011,35 @@ the same rule for RGW credentials. Project identity, signing keys and edge
 credentials come from Postgres, never from the chart's ConfigMap. The API
 role requires `projectReaders.existingSecret` (key `credentials.json`) and
 mounts it; the chart does not render that Secret.
+`turmeric.nats.existingSecret` follows the same convention for NATS: one
+aether-owned Secret holds a connection URL per role under
+`turmeric.nats.keys.ingest`, `.worker` and `.api`, and each runtime role
+receives its own URL as `TURMERIC_NATS_URL`. The chart creates no credential
+Secret and has no password default. Neither the application nor the migration
+ConfigMap renders a credential-bearing NATS URL or that Secret reference, so
+an operator-supplied credential-bearing URL never reaches a ConfigMap. Both
+keep a nonsecret fallback for pre-upgrade pods, and `turmeric.nats.cutover`
+must name it: `in-chart` keeps the in-chart service URL, which is where an
+unset `turmeric.nats.url` already pointed, and `external` requires
+`turmeric.nats.cutoverUrl`, that broker's credential-free URL. Rendering fails
+when the choice is missing or an external cutover has no URL, so a restarted
+old pod cannot silently publish to the in-chart cluster while workers still
+consume the external one. `cutoverUrl` rejects userinfo, path, query and
+fragment, and is rejected unless the cutover is external. When the old broker
+requires credentials, the nonsecret fallback cannot carry them, and the old
+replicas are stopped before the cutover.
+`turmeric.nats.url` is rejected at render time. A malformed URL fails config
+loading, and an unreachable endpoint fails the role's startup. The client
+parses URL userinfo into NATS authentication and retains only the
+credential-free endpoint, so diagnostics name the host and nonsecret failure
+cause without a password or token. The telemetry filter pins the NATS client's
+CONNECT trace below trace, so `RUST_LOG` cannot print the frame. This chart
+wiring only supplies connection
+credentials: it does not enable broker authentication, authorization or
+TLS, and the production trust boundary remains the Turmeric-only NATS account
+with OpenBao-provisioned credentials and the Cilium TCP 4222 restriction
+(§8.2).
+
 `deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
 org, project, credentials and ClickHouse reader, and merges the dev project's
 entry into the gitignored `deploy/dev/readers.json` manifest the dev API loads,
@@ -2470,6 +3102,14 @@ Worker symbolication output is also capped: one errors batch retains at most
 escaped row copies. A frame that does not fit, and every later frame of the
 batch, stays raw with `budget_exhausted`. This is a fixed cap, not a target;
 it does not raise the ~100 MiB per-role RSS budget or any map cap in §8.2.
+
+Worker symbolication work is capped the same way: one errors batch fetches at
+most 8 map bodies and parses at most 8 (`MAX_MAP_FETCHES_PER_BATCH` and
+`MAX_MAP_PARSES_PER_BATCH`), each body at most 16 MiB. A frame that would need
+more work stays raw with `work_exhausted`. §8.2 records the caps and the
+measured worst-case batch time of 1.34 s against the errors lane's 30 s
+`ACK_WAIT`. These are fixed caps, not targets, and they do not raise the RSS
+budget or any map cap.
 
 Benchmark against PostHog Cloud on the same app with seeded bugs (dead button, slow query, third-party long task, hydration mismatch). Measure setup steps and app code lines, signal coverage per session, time to root cause, funnel/retention/lifecycle agreement (including offline and multi-device sessions), footprint, and query p95.
 
@@ -2568,6 +3208,15 @@ on additionally proves cache misses and hits. The small fixture warms a parsed
 map, not a full 8 MiB cache. After worker inserts complete, ten `/proc` RSS samples
 at 500 ms intervals gate each role's maximum at under 100 MiB. This measures
 warmed idle, not peak RSS or a long-running soak.
+
+Both error-row counts — the mapped-frame check before timing and the row count
+after both channels are PubAcked — wait up to `drainTimeoutMs` (180s). The error
+consumer symbolicates on its own pull, and a failed insert is redelivered with
+`nak_delay` starting at 1s and doubling through 2, 4, 8, 16, 32 and 60s, so the
+30s `pollTimeoutMs` used for the other readiness and exporter polls can expire
+while the backlog is still landing. `ACK_WAIT` is 30s; that is not the first
+NAK. Neither wait is part of the latency measurement, and neither changes the
+p99 target, the RSS cap or the workload.
 
 Observed passing `ci_exec` head `36dfa52409cb0d3f0e35bd39fe4a634484c0012e`:
 

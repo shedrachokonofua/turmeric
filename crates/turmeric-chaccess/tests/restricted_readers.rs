@@ -23,6 +23,7 @@ use turmeric_chaccess::{
     restricted_surface_name,
 };
 use turmeric_control::Project;
+use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use turmeric_query::{
     AccessSubject, Authority, ColumnSelector, EffectiveAccess, EffectiveScope, FilterOperator,
     FilterSource, FilterValue, KeySelector, PropertyFilter, Restrictions,
@@ -30,6 +31,10 @@ use turmeric_query::{
 use uuid::Uuid;
 
 mod support;
+
+/// The tests in this binary provision users, policies and grants on the shared
+/// ClickHouse instance, so they run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const DAYS: u32 = 365;
 
@@ -53,6 +58,8 @@ fn project(ch_project_id: &str) -> Project {
         slug: ch_project_id.to_owned(),
         name: ch_project_id.to_owned(),
         ch_project_id: ch_project_id.to_owned(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     }
 }
@@ -177,9 +184,6 @@ async fn drop_sanitizer_columns(admin: &Client) {
     for user in users {
         exec(admin, &format!("DROP USER IF EXISTS `{}`", user.name)).await;
     }
-    exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
-    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows").await;
-    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal").await;
     let names: Vec<ColumnName> = admin
         .query(
             "SELECT name FROM system.columns \
@@ -199,15 +203,22 @@ async fn drop_sanitizer_columns(admin: &Client) {
         )
         .await;
     }
+    exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
+    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows SYNC").await;
+    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal SYNC").await;
     let databases: Vec<ColumnName> = admin
         .query("SELECT name FROM system.databases WHERE startsWith(name, 'turmeric_r_')")
         .fetch_all()
         .await
         .expect("restricted databases");
     for database in databases {
+        // `SYNC`: a surface owns materialized views over the shared events
+        // table. An asynchronous drop leaves their dependency edge on that
+        // table behind while the view is already unresolvable, and the next
+        // shared-table `ALTER` then fails with `UNKNOWN_TABLE`.
         exec(
             admin,
-            &format!("DROP DATABASE IF EXISTS `{}`", database.name),
+            &format!("DROP DATABASE IF EXISTS `{}` SYNC", database.name),
         )
         .await;
     }
@@ -409,6 +420,7 @@ fn main_restrictions() -> Restrictions {
 
 #[tokio::test]
 async fn restricted_readers() {
+    let _serial = SERIAL.lock().await;
     let Some(url) = clickhouse_url() else {
         return;
     };
@@ -821,6 +833,89 @@ async fn restricted_readers() {
         .expect("reload identity dictionary");
 
     let main_client = as_user(&url, &main_credentials);
+    // The secured replay projection is evaluable by the reader and is
+    // session-all-or-nothing: a wholly permitted session is visible, a mixed
+    // session is not. Inserting an excluded event after provisioning must
+    // close the permitted session at the next query without a dictionary
+    // reload; deleting that event again must not reopen it.
+    let now = Utc::now();
+    let replay = |session: &str, seq: u64| ReplayChunk {
+        session_id: session.to_owned(),
+        distinct_id: String::new(),
+        seq,
+        object_key: format!("replay/{}/{session}/{seq}/chunk", a.ch_project_id),
+        first_ts: now,
+        last_ts: now,
+        bytes: 1,
+        bytes_stored: 1,
+        raw_bytes: 0,
+        asset_refs: Vec::new(),
+        key_ref: "keys/session".into(),
+        received_at: now,
+    };
+    turmeric_store::capture::insert_replay(
+        &admin,
+        &IngestedReplayIndex {
+            project_id: a.ch_project_id.clone(),
+            records: vec![replay("s-prod", 0), replay("s-mix", 0)],
+        },
+        &a.ch_project_id,
+        365,
+    )
+    .await
+    .expect("replay index fixture");
+    let replay_count = |session: &str| {
+        let client = main_client.clone();
+        let surface = main_surface.clone();
+        let project = a.ch_project_id.clone();
+        let session = session.to_owned();
+        async move {
+            count(
+                &client,
+                &format!(
+                    "SELECT count() AS rows FROM {surface}.replay_index \
+                     WHERE project_id = '{project}' AND session_id = '{session}'"
+                ),
+            )
+            .await
+        }
+    };
+    assert_eq!(replay_count("s-prod").await, 1, "a permitted session");
+    assert_eq!(replay_count("s-mix").await, 0, "a mixed session");
+    insert_events(
+        &admin,
+        &a.ch_project_id,
+        &[Event {
+            distinct_id: "anon-a1",
+            session_id: "s-prod",
+            offset: 20,
+            properties: serde_json::json!({"env": "dev", "tier": 1}),
+            person_properties: serde_json::json!({}),
+            release: "REL-EXCLUDED",
+        }],
+    )
+    .await;
+    assert_eq!(
+        replay_count("s-prod").await,
+        0,
+        "a newly mixed session is denied without a reload"
+    );
+    admin
+        .query(
+            "ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND session_id = ? \
+             AND JSONExtractString(properties, 'env') = 'dev'",
+        )
+        .bind(&a.ch_project_id)
+        .bind("s-prod")
+        .with_setting("mutations_sync", "2")
+        .execute()
+        .await
+        .expect("expire the excluded event");
+    assert_eq!(
+        replay_count("s-prod").await,
+        0,
+        "an expired excluded event does not reopen the session"
+    );
     let hiding_client = as_user(&url, &hiding_credentials);
     let rows_client = as_user(&url, &rows_credentials);
     let persons_client = as_user(&url, &persons_credentials);
@@ -868,6 +963,40 @@ async fn restricted_readers() {
         4,
         "P AND Q population is nonempty and exact"
     );
+
+    // A Paths statement compiles against the surface view: the canonical
+    // projection with the sanitized `properties` and no stored property
+    // column, so the same statement runs on a surface that hides a JSON key
+    // (its sanitizer column substitutes for `properties`) and an event filter
+    // on `$pathname` stays on the JSON the view exposes, never `prop_*`.
+    let paths_insight: turmeric_query::Insight = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-10-20T00:00:00Z", "until": "2026-10-21T00:00:00Z"},
+        "interval": "day",
+        "filters": [{"source": "event", "key": "$pathname", "operator": "contains", "values": [{"type": "string", "value": "/"}]}],
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/"}, "max_steps": 2}
+    }))
+    .expect("paths insight");
+    for (surface, client) in [
+        (&main_surface, &main_client),
+        (&hiding_surface, &hiding_client),
+        (&rows_surface, &rows_client),
+    ] {
+        let paths = turmeric_query::compile(
+            &paths_insight,
+            turmeric_query::CompileContext {
+                project_id: &a.ch_project_id,
+                timezone: "UTC",
+                now: Utc::now(),
+                leaf: turmeric_query::ReadLeaf::surface(format!("`{surface}`.events")),
+            },
+        )
+        .expect("compile paths over the surface view");
+        paths
+            .execute(client)
+            .await
+            .expect("the surface view runs the paths statement");
+    }
     let expected = format!(
         "SELECT count() AS rows FROM turmeric.events WHERE project_id = '{}' \
          AND JSONHas(properties, 'env') AND JSONType(properties, 'env') = 'String' \
@@ -1139,6 +1268,23 @@ async fn restricted_readers() {
     // ------------------------------------------------------------------
     let policy_definition = format!("SHOW CREATE ROW POLICY {main_surface} ON turmeric.events");
     let source_view_definition = format!("SHOW CREATE VIEW {persons_surface}.person_pass_source");
+    let ports = support::probe_ports();
+    let remote_sql = format!(
+        "SELECT count() AS rows FROM remote('127.0.0.1:{}', turmeric.events)",
+        ports.clickhouse_native
+    );
+    let url_sql = format!(
+        "SELECT count() AS rows FROM url('http://127.0.0.1:{}/', CSV, 'x UInt8')",
+        ports.clickhouse_http
+    );
+    let s3_sql = format!(
+        "SELECT count() AS rows FROM s3('http://127.0.0.1:{}/turmeric-ci/k', 'CSV', 'x UInt8')",
+        ports.s3
+    );
+    let postgresql_sql = format!(
+        "SELECT count() AS rows FROM postgresql('127.0.0.1:{}', 'turmeric', 't', 'u', 'p')",
+        ports.postgres
+    );
     for (sql, what) in [
         ("SELECT properties FROM turmeric.events", "raw event JSON"),
         (
@@ -1180,8 +1326,24 @@ async fn restricted_readers() {
             "vitals channel",
         ),
         (
-            "SELECT count() AS rows FROM turmeric.replay_index",
-            "replay index",
+            "SELECT bytes FROM turmeric.replay_index",
+            "replay index ciphertext size",
+        ),
+        (
+            &format!("SELECT count() AS rows FROM {main_surface}.eligible_sessions"),
+            "replay eligibility view",
+        ),
+        (
+            &format!("SELECT count() AS rows FROM {main_surface}.replay_admitted_mv"),
+            "replay admission marker",
+        ),
+        (
+            &format!("SELECT count() AS rows FROM {main_surface}.replay_excluded_mv"),
+            "replay exclusion marker",
+        ),
+        (
+            "SELECT count() AS rows FROM turmeric_internal.replay_session_state",
+            "private replay admission state",
         ),
         (
             "SELECT count() AS rows FROM turmeric.person_distinct_id",
@@ -1209,26 +1371,14 @@ async fn restricted_readers() {
         ),
         ("SELECT count() AS rows FROM system.parts", "parts"),
         ("SELECT count() AS rows FROM system.grants", "grants"),
-        (
-            "SELECT count() AS rows FROM remote('127.0.0.1', turmeric.events)",
-            "remote()",
-        ),
-        (
-            "SELECT count() AS rows FROM url('http://127.0.0.1:8123/', CSV, 'x UInt8')",
-            "url()",
-        ),
+        (remote_sql.as_str(), "remote()"),
+        (url_sql.as_str(), "url()"),
         (
             "SELECT count() AS rows FROM file('/tmp/x', CSV, 'x UInt8')",
             "file()",
         ),
-        (
-            "SELECT count() AS rows FROM s3('http://127.0.0.1:9002/turmeric-ci/k', 'CSV', 'x UInt8')",
-            "s3()",
-        ),
-        (
-            "SELECT count() AS rows FROM postgresql('127.0.0.1:5432', 'turmeric', 't', 'u', 'p')",
-            "postgresql()",
-        ),
+        (s3_sql.as_str(), "s3()"),
+        (postgresql_sql.as_str(), "postgresql()"),
         (
             "SELECT count() AS rows FROM system.row_policies",
             "row policy catalog",
@@ -1449,10 +1599,12 @@ async fn restricted_readers() {
     assert_eq!(
         table_selects,
         vec![
+            "endpoint_patterns",
             "events",
             "lookup_rows",
             "lookup_tables",
             "property_rules",
+            "replay_index",
             "virtual_events"
         ],
         "the surface user holds SELECT only on its view and the definition mirrors"
@@ -1526,7 +1678,21 @@ async fn restricted_readers() {
             && grant.column.is_none())),
         "a table-wide events grant would bypass the column projection"
     );
-    assert_eq!(grants.len(), 18, "the exact closed grant set");
+    assert!(
+        grants
+            .iter()
+            .all(|grant| !(grant.database.as_deref() == Some("turmeric")
+                && grant.table.as_deref() == Some("replay_index"))),
+        "the raw replay index stays ungranted"
+    );
+    assert!(
+        grants.iter().all(
+            |grant| !(grant.database.as_deref() == Some(main_surface.as_str())
+                && grant.table.as_deref() == Some("session_pass"))
+        ),
+        "no stale session-pass dictionary grant"
+    );
+    assert_eq!(grants.len(), 20, "the exact closed grant set");
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct RoleRow {
         granted_role_name: String,
@@ -1662,6 +1828,16 @@ async fn restricted_readers() {
         .await,
         1
     );
+    // Paths resolves the project's endpoint patterns through the same mirror,
+    // so a restricted reader must be able to read it under the project policy.
+    assert_eq!(
+        count(
+            &main_client,
+            "SELECT count() AS rows FROM turmeric.endpoint_patterns",
+        )
+        .await,
+        0
+    );
     // The surface view exposes exactly the canonical projection; the alias is
     // not part of it.
     #[derive(Debug, clickhouse::Row, Deserialize)]
@@ -1700,6 +1876,29 @@ async fn restricted_readers() {
             "span_id",
         ],
         "the surface is the closed canonical projection"
+    );
+
+    // The replay projection is closed the same way: the raw index's person
+    // identifier, its session-bearing object key, ciphertext sizes and key
+    // reference are not in it, so the secured view is not a route back to a
+    // column the reader is denied.
+    let replay_columns: Vec<ViewColumn> = admin
+        .query(
+            "SELECT name FROM system.columns WHERE database = ? AND table = 'replay_index' \
+             ORDER BY position",
+        )
+        .bind(&main_surface)
+        .fetch_all()
+        .await
+        .expect("replay projection columns");
+    let replay_columns: Vec<&str> = replay_columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(
+        replay_columns,
+        vec!["project_id", "session_id", "seq", "chunk", "asset_refs"],
+        "the replay projection is the closed metadata set"
     );
 
     // ------------------------------------------------------------------
@@ -1921,6 +2120,10 @@ async fn restricted_readers() {
     assert_eq!(descriptor.authority_id, authority);
     assert_eq!(descriptor.authority_revision, 5);
     assert_eq!(descriptor.sources.events, format!("{main_surface}.events"));
+    assert_eq!(
+        descriptor.sources.replay,
+        format!("{main_surface}.replay_index")
+    );
     assert!(descriptor.matches(&a.ch_project_id, &main_access));
     let newer = access(&a, main.clone(), authority, 6);
     assert!(
@@ -2527,4 +2730,121 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
         denied,
         "{what} must be refused by authorization, got {error}: {sql}"
     );
+}
+
+/// A project already at the eight-surface ceiling fails closed: a ninth
+/// distinct surface and a same-authority replacement are both refused, because
+/// the ceiling counts the native users and databases that exist now and a
+/// withdrawn surface keeps its slot until it is deleted. Freeing the slot
+/// natively — what the staged `--withdraw-stale --prune` cutover does before
+/// the replacement run — is what lets the project move.
+///
+/// Every set here hides a different column, so no sanitizer column is needed:
+/// the shared materialization budget (four per project, sixteen globally) is
+/// not what this test is about.
+#[tokio::test]
+async fn a_project_at_the_surface_ceiling_fails_closed_until_a_slot_is_freed() {
+    let _serial = SERIAL.lock().await;
+    let Some(url) = clickhouse_url() else {
+        return;
+    };
+    let admin = turmeric_store::client(&url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("migrate schema");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let project = project(&format!("rsc-{suffix}"));
+    let hides = [
+        ColumnSelector::EventsUuid,
+        ColumnSelector::EventsEvent,
+        ColumnSelector::EventsDistinctId,
+        ColumnSelector::EventsSessionId,
+        ColumnSelector::EventsTs,
+        ColumnSelector::EventsClientTs,
+        ColumnSelector::EventsReceivedAt,
+        ColumnSelector::EventsRelease,
+        ColumnSelector::EventsTraceId,
+        ColumnSelector::EventsSpanId,
+    ];
+    let mut surfaces = Vec::new();
+    for (index, hidden) in hides[..8].iter().enumerate() {
+        let current = access(
+            &project,
+            Restrictions {
+                hidden_columns: vec![*hidden],
+                ..Restrictions::default()
+            },
+            &format!("sha256:ceiling-{index}"),
+            1,
+        );
+        ensure_restricted(&admin, &project, &current)
+            .await
+            .expect("provision a ceiling surface")
+            .expect("credentials");
+        surfaces.push(current);
+    }
+    let ninth = access(
+        &project,
+        Restrictions {
+            hidden_columns: vec![hides[8]],
+            ..Restrictions::default()
+        },
+        "sha256:ceiling-ninth",
+        1,
+    );
+    let error = ensure_restricted(&admin, &project, &ninth)
+        .await
+        .expect_err("a ninth surface is over the ceiling");
+    assert!(
+        matches!(error, turmeric_chaccess::Error::Capacity(_)),
+        "expected a capacity refusal, got {error}"
+    );
+    // A layout or enforcement revision gives the same authority a new
+    // username, but the old surface still holds its native slot, so the
+    // replacement is refused exactly like a ninth surface.
+    let replaced = access(
+        &project,
+        Restrictions {
+            hidden_columns: vec![hides[9]],
+            ..Restrictions::default()
+        },
+        "sha256:ceiling-replaced",
+        2,
+    );
+    let error = ensure_restricted(&admin, &project, &replaced)
+        .await
+        .expect_err("a replacement also needs a free slot");
+    assert!(
+        matches!(error, turmeric_chaccess::Error::Capacity(_)),
+        "expected a capacity refusal for the replacement, got {error}"
+    );
+    // Deleting the withdrawn surface frees the slot; the replacement then
+    // provisions. This is the native half of the staged cutover.
+    let EffectiveScope::Restricted(withdrawn) = &surfaces[0].scope else {
+        unreachable!("every ceiling surface is restricted");
+    };
+    deprovision_restricted(&admin, &project, withdrawn)
+        .await
+        .expect("free the withdrawn surface's slot");
+    ensure_restricted(&admin, &project, &replaced)
+        .await
+        .expect("the freed slot fits the replacement")
+        .expect("the replacement is a new user");
+    for current in &surfaces[1..] {
+        let EffectiveScope::Restricted(restrictions) = &current.scope else {
+            unreachable!("every ceiling surface is restricted");
+        };
+        deprovision_restricted(&admin, &project, restrictions)
+            .await
+            .expect("deprovision a ceiling surface");
+    }
+    let EffectiveScope::Restricted(restrictions) = &replaced.scope else {
+        unreachable!("the replacement is restricted");
+    };
+    deprovision_restricted(&admin, &project, restrictions)
+        .await
+        .expect("deprovision the replacement");
 }

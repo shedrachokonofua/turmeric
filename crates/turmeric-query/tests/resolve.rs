@@ -45,6 +45,7 @@ fn context(project: &str) -> CompileContext<'_> {
         project_id: project,
         timezone: "Europe/Berlin",
         now: Utc::now(),
+        leaf: Default::default(),
     }
 }
 
@@ -63,6 +64,8 @@ async fn project(admin: &Client, url: &str) -> Project {
             slug: id.clone(),
             name: id.clone(),
             ch_project_id: id.clone(),
+            version: 1,
+            managed_by: None,
             created_at: Utc::now(),
         },
     )

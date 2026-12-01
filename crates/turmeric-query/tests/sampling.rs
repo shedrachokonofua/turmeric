@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use turmeric_query::{
-    FunnelStepResult, Insight, LifecycleInterval, QueryResult, RetentionCohort, SamplingEstimate,
-    SeriesResult, StickinessBucket, compile,
+    FunnelStepResult, Insight, LifecycleInterval, PathEdge, PathNode, QueryResult, RetentionCohort,
+    SamplingEstimate, SeriesResult, StickinessBucket, compile,
 };
 
 #[path = "support.rs"]
@@ -28,15 +28,16 @@ const PEOPLE: usize = 40;
 const ANON: &str = "anon-session";
 const ANON_N: i64 = 9;
 const DAY_MS: i64 = 86_400_000;
-/// The insight variants this file executes. Paths is refused as unsupported
-/// before any sampling applies.
-const NAMES: [&str; 6] = [
+/// The insight variants this file executes, one per compiled kind plus the
+/// ratio formula.
+const NAMES: [&str; 7] = [
     "trends",
     "ratio",
     "funnel",
     "retention",
     "stickiness",
     "lifecycle",
+    "paths",
 ];
 
 fn context(project: &str) -> turmeric_query::CompileContext<'_> {
@@ -44,6 +45,7 @@ fn context(project: &str) -> turmeric_query::CompileContext<'_> {
         project_id: project,
         timezone: "UTC",
         now: "2026-06-04T00:00:00Z".parse().unwrap(),
+        leaf: Default::default(),
     }
 }
 
@@ -173,6 +175,16 @@ fn lifecycle() -> Insight {
         "aggregation": {"by": "person"}
     }))
 }
+/// A forward path from the view, two steps out. Session counts are the
+/// sample's own counts: they are not divided by the factor.
+fn paths() -> Insight {
+    base(json!({
+        "kind": "paths",
+        "direction": "forward",
+        "start": {"source": "event", "name": "view"},
+        "max_steps": 2
+    }))
+}
 
 fn insight(name: &str) -> Insight {
     match name {
@@ -182,6 +194,7 @@ fn insight(name: &str) -> Insight {
         "retention" => retention(),
         "stickiness" => stickiness(),
         "lifecycle" => lifecycle(),
+        "paths" => paths(),
         other => panic!("unknown insight {other}"),
     }
 }
@@ -291,7 +304,9 @@ fn seed_row(project: &str, id: u128, event: &Ev) -> Seed {
         client_ts: ts,
         sent_at: ts,
         received_at: ts,
-        properties: json!({"n": event.n, "x": x_value(event.n)}).to_string(),
+        properties:
+            json!({"n": event.n, "x": x_value(event.n), "$pathname": format!("/{}", event.event)})
+                .to_string(),
         person_properties: "{}".to_owned(),
         groups: std::collections::BTreeMap::new(),
         release: String::new(),
@@ -320,6 +335,8 @@ async fn provision(admin: &clickhouse::Client, url: &str, id: &str) -> clickhous
         slug: id.to_owned(),
         name: id.to_owned(),
         ch_project_id: id.to_owned(),
+        version: 1,
+        managed_by: None,
         created_at: Utc::now(),
     };
     let credentials = turmeric_chaccess::ensure_project(admin, &project)
@@ -440,6 +457,7 @@ fn estimate_of(result: &QueryResult) -> Option<&SamplingEstimate> {
         QueryResult::Retention(result) => result.sampling.as_ref(),
         QueryResult::Stickiness(result) => result.sampling.as_ref(),
         QueryResult::Lifecycle(result) => result.sampling.as_ref(),
+        QueryResult::Paths(result) => result.sampling.as_ref(),
     }
 }
 
@@ -716,8 +734,93 @@ fn expect_lifecycle(
     }
 }
 
+/// The sessions a path may count: every actor in the session is kept, so no
+/// event of a dropped actor can open a gap the path would close across.
+fn complete_sessions(events: &[Ev], kept: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for event in events {
+        if !kept.contains(event.actor()) {
+            continue;
+        }
+        let mixed = events
+            .iter()
+            .any(|other| other.session == event.session && !kept.contains(other.actor()));
+        if !mixed {
+            out.insert(event.session.clone());
+        }
+    }
+    out
+}
+
+/// A node or edge count is the number of complete sessions with that shape.
+/// `scale` is ignored: session counts are not additive over actors.
+fn expect_paths(nodes: &[PathNode], edges: &[PathEdge], events: &[Ev], kept: &BTreeSet<String>) {
+    let sessions = complete_sessions(events, kept);
+    let steps = |session: &str| -> Vec<&str> {
+        // The events are not pageviews, so a step is the event name. The two
+        // views of one session are consecutive and collapse to one run; the
+        // buy, when it shares the session, is the next run.
+        let mut labels = vec!["view"];
+        if events
+            .iter()
+            .any(|event| event.session == session && event.event == "buy")
+        {
+            labels.push("buy");
+        }
+        labels
+    };
+    let mut node_counts: BTreeMap<(u32, String), (u64, u64)> = BTreeMap::new();
+    let mut edge_counts: BTreeMap<(u32, String, String), u64> = BTreeMap::new();
+    for session in &sessions {
+        let labels = steps(session);
+        let end = labels.len().min(3);
+        for (index, label) in labels.iter().take(end).enumerate() {
+            let node = node_counts
+                .entry((index as u32, (*label).to_owned()))
+                .or_insert((0, 0));
+            node.0 += 1;
+            if index + 1 == end {
+                node.1 += 1;
+            } else if index < 2 {
+                *edge_counts
+                    .entry((
+                        index as u32,
+                        (*label).to_owned(),
+                        labels[index + 1].to_owned(),
+                    ))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    let got_nodes: BTreeMap<(u32, String), (u64, u64)> = nodes
+        .iter()
+        .map(|node| {
+            (
+                (node.index, node.label.clone()),
+                (node.sessions, node.drop_off),
+            )
+        })
+        .collect();
+    let got_edges: BTreeMap<(u32, String, String), u64> = edges
+        .iter()
+        .map(|edge| {
+            (
+                (
+                    edge.source.index,
+                    edge.source.label.clone(),
+                    edge.target.label.clone(),
+                ),
+                edge.sessions,
+            )
+        })
+        .collect();
+    assert_eq!(got_nodes, node_counts, "path nodes");
+    assert_eq!(got_edges, edge_counts, "path edges");
+}
+
 /// Checks one executed result against the seeded events of the `kept` actors.
-/// Additive counts are multiplied by `scale`; averages and ratios are not.
+/// Additive counts are multiplied by `scale`; averages, ratios and path
+/// session counts are not.
 fn check(name: &str, result: &QueryResult, events: &[Ev], kept: &BTreeSet<String>, scale: f64) {
     match (name, result) {
         ("trends", QueryResult::Trends(result)) => {
@@ -735,6 +838,9 @@ fn check(name: &str, result: &QueryResult, events: &[Ev], kept: &BTreeSet<String
         }
         ("lifecycle", QueryResult::Lifecycle(result)) => {
             expect_lifecycle(&result.intervals, events, kept, scale)
+        }
+        ("paths", QueryResult::Paths(result)) => {
+            expect_paths(&result.nodes, &result.edges, events, kept)
         }
         _ => panic!("{name}: unexpected result kind"),
     }
