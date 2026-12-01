@@ -174,7 +174,7 @@ pub fn validated(
         "s",
         received,
         batch(
-            &batch_uuid(batch_id),
+            batch_id,
             sent,
             attempt,
             vec![event(id, sent, name)],
@@ -200,7 +200,7 @@ pub fn validated_wire(
         "s",
         received,
         batch(
-            batch_id,
+            &batch_uuid(batch_id),
             sent,
             attempt,
             vec![event(id, wire_ts, name)],
