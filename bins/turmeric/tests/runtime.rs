@@ -119,7 +119,7 @@ fn runtime_roles_reject_missing_control_before_serving() {
 #[test]
 fn runtime_roles_reject_unreachable_postgres_before_serving() {
     let config = Config::new(
-        "[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'",
+        "[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'\nacquire_timeout_secs = 2",
     );
     for role in ["api", "ingest", "worker", "migrate"] {
         let output = config.run(&[role]);
@@ -135,7 +135,7 @@ fn runtime_roles_reject_unreachable_postgres_before_serving() {
 #[test]
 fn runtime_roles_reject_malformed_nats_url_without_exposing_it() {
     let config = Config::new(
-        "[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'",
+        "[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'\nacquire_timeout_secs = 2",
     );
     for role in ["api", "ingest", "worker", "migrate"] {
         let output = config.run_with_env(
@@ -155,7 +155,7 @@ fn runtime_roles_reject_malformed_nats_url_without_exposing_it() {
 #[test]
 fn runtime_roles_reject_toml_type_errors_without_exposing_credentials() {
     let config = Config::new(
-        "nats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'",
+        "nats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'\nacquire_timeout_secs = 2",
     );
     for role in ["api", "ingest", "worker", "migrate"] {
         let output = config.run(&[role]);
@@ -169,7 +169,7 @@ fn runtime_roles_reject_toml_type_errors_without_exposing_credentials() {
 #[test]
 fn runtime_roles_reject_toml_unknown_fields_without_exposing_credentials() {
     let config = Config::new(
-        "\"nats://sentinel-user:sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'",
+        "\"nats://sentinel-user:sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'\nacquire_timeout_secs = 2",
     );
     for role in ["api", "ingest", "worker", "migrate"] {
         let output = config.run(&[role]);
@@ -183,7 +183,7 @@ fn runtime_roles_reject_toml_unknown_fields_without_exposing_credentials() {
 #[test]
 fn runtime_roles_reject_embedded_backtick_fields_without_exposing_credentials() {
     let config = Config::new(
-        "\"nats://sentinel-user:before`sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'",
+        "\"nats://sentinel-user:before`sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'\nacquire_timeout_secs = 2",
     );
     for role in ["api", "ingest", "worker", "migrate"] {
         let output = config.run(&[role]);

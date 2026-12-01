@@ -271,3 +271,24 @@ test("system jobs retry runner teardown instead of failing the merge request", (
     expect(ci[name].retry).toBeUndefined();
   }
 });
+
+test("rust-test runs the parallel stack runner, sized for its stacks, and still guards every target", () => {
+  const job = ci["rust-test"];
+  expect(job.script).toEqual(["bun ci/rust-test.ts"]);
+  // The runner starts its own services per stack; the shared template would
+  // start a second set on the default ports.
+  expect(job.extends).not.toContain(".services");
+  expect(job.extends).toContain(".cargo-job");
+  expect(job.variables.KUBERNETES_CPU_LIMIT).toBe("8");
+  expect(job.variables.KUBERNETES_MEMORY_LIMIT).toBe("16Gi");
+  expect(job.artifacts.when).toBe("always");
+  // A change to the runner must run the job it drives.
+  for (const rules of [ci[".on-rust"].rules]) {
+    expect(JSON.stringify(rules)).toContain("ci/**/*");
+  }
+  const runner = read("../../ci/rust-test.ts");
+  // Coverage: the build must produce exactly the targets `cargo metadata`
+  // lists, and doctests run through cargo.
+  expect(runner).toContain("built but not a workspace test target");
+  expect(runner).toContain('"--doc", "--workspace", "--locked"');
+});

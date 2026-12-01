@@ -82,7 +82,7 @@ use std::{
     future::Future,
     mem::size_of,
     sync::{Arc, LazyLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use turmeric_objects::sourcemap_key;
 use turmeric_protocol::ingested::IngestedStackFrame;
@@ -454,17 +454,28 @@ pub struct Symbolicator {
     budget: usize,
     used: usize,
     metrics: Metrics,
+    max_age: Duration,
 }
 
 impl Symbolicator {
     /// Creates a symbolicator whose accounted cache bytes stay within `budget`.
+    /// Parsed maps expire after [`CACHE_MAX_AGE`].
     pub fn new(budget: usize, metrics: Metrics) -> Self {
         Self {
             entries: LinkedList::new(),
             budget,
             used: 0,
             metrics,
+            max_age: CACHE_MAX_AGE,
         }
+    }
+    /// Replaces the age after which a parsed map is reloaded from object
+    /// storage. Every constructor defaults to [`CACHE_MAX_AGE`]; a shorter age
+    /// lets tests observe expiry without waiting out the production interval.
+    #[must_use]
+    pub fn with_cache_max_age(mut self, max_age: Duration) -> Self {
+        self.max_age = max_age;
+        self
     }
     /// Accounted retained bytes, never above `budget`.
     pub fn cache_bytes(&self) -> usize {
@@ -568,10 +579,11 @@ impl Symbolicator {
             self.used -= entry.bytes;
             entry
         });
+        let max_age = self.max_age;
         let mut expired = None;
         if let Some(entry) = cached {
             #[allow(clippy::collapsible_if)]
-            if entry.loaded_at.elapsed() < CACHE_MAX_AGE {
+            if entry.loaded_at.elapsed() < max_age {
                 self.metrics.record_symbolication_cache(true);
                 let original = lookup(&entry, line, column - 1, budget);
                 self.insert_cached(entry);
@@ -582,7 +594,7 @@ impl Symbolicator {
         if budget
             .uncached
             .as_ref()
-            .is_some_and(|entry| entry.key == key && entry.loaded_at.elapsed() < CACHE_MAX_AGE)
+            .is_some_and(|entry| entry.key == key && entry.loaded_at.elapsed() < max_age)
         {
             self.metrics.record_symbolication_cache(true);
             let entry = budget.uncached.take().expect("matching uncached entry");
@@ -593,7 +605,7 @@ impl Symbolicator {
         if budget
             .uncached
             .as_ref()
-            .is_some_and(|entry| entry.loaded_at.elapsed() >= CACHE_MAX_AGE)
+            .is_some_and(|entry| entry.loaded_at.elapsed() >= max_age)
         {
             budget.uncached = None;
         }

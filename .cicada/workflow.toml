@@ -20,7 +20,7 @@ paused = true
 # lines Cicada's old wrapper image set — the sandbox runs as uid 10001
 # with /workspace as the only writable path.
 [ci]
-sandbox_class = "turmeric"
+sandbox_class = "so"
 sandbox_image = "registry.gitlab.home.shdr.ch/so/turmeric/ci"
 env = { HOME = "/workspace/home", CARGO_HOME = "/workspace/home/.cargo", GOPATH = "/workspace/home/go", GOBIN = "/workspace/home/go/bin", GOFLAGS = "-modcacherw" }
 

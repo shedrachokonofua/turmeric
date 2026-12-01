@@ -1269,6 +1269,23 @@ async fn restricted_readers() {
     // ------------------------------------------------------------------
     let policy_definition = format!("SHOW CREATE ROW POLICY {main_surface} ON turmeric.events");
     let source_view_definition = format!("SHOW CREATE VIEW {persons_surface}.person_pass_source");
+    let ports = support::probe_ports();
+    let remote_sql = format!(
+        "SELECT count() AS rows FROM remote('127.0.0.1:{}', turmeric.events)",
+        ports.clickhouse_native
+    );
+    let url_sql = format!(
+        "SELECT count() AS rows FROM url('http://127.0.0.1:{}/', CSV, 'x UInt8')",
+        ports.clickhouse_http
+    );
+    let s3_sql = format!(
+        "SELECT count() AS rows FROM s3('http://127.0.0.1:{}/turmeric-ci/k', 'CSV', 'x UInt8')",
+        ports.s3
+    );
+    let postgresql_sql = format!(
+        "SELECT count() AS rows FROM postgresql('127.0.0.1:{}', 'turmeric', 't', 'u', 'p')",
+        ports.postgres
+    );
     for (sql, what) in [
         ("SELECT properties FROM turmeric.events", "raw event JSON"),
         (
@@ -1355,26 +1372,14 @@ async fn restricted_readers() {
         ),
         ("SELECT count() AS rows FROM system.parts", "parts"),
         ("SELECT count() AS rows FROM system.grants", "grants"),
-        (
-            "SELECT count() AS rows FROM remote('127.0.0.1', turmeric.events)",
-            "remote()",
-        ),
-        (
-            "SELECT count() AS rows FROM url('http://127.0.0.1:8123/', CSV, 'x UInt8')",
-            "url()",
-        ),
+        (remote_sql.as_str(), "remote()"),
+        (url_sql.as_str(), "url()"),
         (
             "SELECT count() AS rows FROM file('/tmp/x', CSV, 'x UInt8')",
             "file()",
         ),
-        (
-            "SELECT count() AS rows FROM s3('http://127.0.0.1:9002/turmeric-ci/k', 'CSV', 'x UInt8')",
-            "s3()",
-        ),
-        (
-            "SELECT count() AS rows FROM postgresql('127.0.0.1:5432', 'turmeric', 't', 'u', 'p')",
-            "postgresql()",
-        ),
+        (s3_sql.as_str(), "s3()"),
+        (postgresql_sql.as_str(), "postgresql()"),
         (
             "SELECT count() AS rows FROM system.row_policies",
             "row policy catalog",
