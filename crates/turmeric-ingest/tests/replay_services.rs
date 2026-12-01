@@ -1166,6 +1166,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         Arc::new(Unlimited),
         clock.clone(),
     ));
+    let evaluator_probe = evaluator.clone();
     let metrics_a = turmeric_telemetry::Metrics::in_memory();
     let metrics_b = turmeric_telemetry::Metrics::in_memory();
     let retention_a = Arc::new(turmeric_ingest::retention::Retention::new(
@@ -1370,6 +1371,12 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         .prepare(project, accept(&session, late), &storage)
         .await
         .unwrap();
+    let reserved_before = evaluator_probe
+        .projected(project, &ch)
+        .await
+        .unwrap()
+        .1
+        .replay_bytes_stored;
     assert!(retention_a.replay(&key(late), clock.now()).is_some());
     let active = Kek {
         kid: "rk1".into(),
@@ -1390,7 +1397,34 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         panic!("a shredded session was stored");
     };
     assert_eq!(error.to_string(), "session shredded");
+    let reserved_after = evaluator_probe
+        .projected(project, &ch)
+        .await
+        .unwrap()
+        .1
+        .replay_bytes_stored;
+    assert!(
+        reserved_after < reserved_before,
+        "a shredded-unattempted chunk kept its replay reservation: {reserved_before} -> {reserved_after}"
+    );
     assert!(retention_a.replay(&key(late), clock.now()).is_none());
+    // The release is terminal for the quota, but a retry of the same chunk
+    // must still see the tombstone and answer 410, not a retryable 503.
+    let Err(retry) = adapter_a
+        .store_and_publish(
+            project,
+            &late_prepared,
+            &storage,
+            &active,
+            &lookup(),
+            &js,
+            65536,
+        )
+        .await
+    else {
+        panic!("a shredded retry was stored");
+    };
+    assert_eq!(retry.to_string(), "session shredded");
     assert!(retention_a.replay(&key(chunk_other), clock.now()).is_some());
     assert_eq!(
         metrics_a

@@ -42,6 +42,8 @@ pub enum InsightError {
     FormulaWithoutSeries { formula: String },
     #[error("formula {formula:?} is not valid formula syntax")]
     FormulaSyntax { formula: String },
+    #[error("formula expands past the compiler's SQL size bound")]
+    FormulaTooLarge,
     #[error("a funnel needs at least 2 steps, found {found}")]
     FunnelSteps { found: usize },
     #[error("funnel exclusion step {step} is outside the step list (1..={steps})")]
@@ -143,6 +145,7 @@ impl InsightError {
             Self::UnknownSeries { .. } => "unknown-series",
             Self::FormulaWithoutSeries { .. } => "formula-without-series",
             Self::FormulaSyntax { .. } => "formula-syntax",
+            Self::FormulaTooLarge => "formula-too-large",
             Self::FunnelSteps { .. } => "funnel-steps",
             Self::ExclusionStep { .. } => "exclusion-step",
             Self::RetentionBrackets { .. } => "retention-brackets",
@@ -179,7 +182,8 @@ impl InsightError {
             Self::RetentionWindow { .. } => vec!["/date_range", "/insight/unit"],
             Self::UnknownSeries { .. }
             | Self::FormulaWithoutSeries { .. }
-            | Self::FormulaSyntax { .. } => {
+            | Self::FormulaSyntax { .. }
+            | Self::FormulaTooLarge => {
                 vec!["/insight/formula"]
             }
             Self::FunnelSteps { .. } => vec!["/insight/steps"],

@@ -289,6 +289,14 @@ response without project-specific CORS headers. No
 token, key or project lookup input is logged. The control plane is required:
 a deployment cannot configure a static project, signing key or origin list.
 
+The edge caches the fetched signing-key snapshot. If a refresh fails, it keeps
+serving the last snapshot for up to 600 seconds past freshness, so an edge
+during a rotation outage can mint with the rotated-away key until the next
+successful fetch. This stale-key window is an accepted risk (A-19 in the
+security audit); ingest still verifies the previous key until it is explicitly
+revoked, so the stale edge does not widen acceptance beyond that revocation
+window.
+
 2. Correct clock skew, normalize, enrich (UA, geo from `CF-IPCountry`, bot taxonomy inputs), apply the per-channel PII redaction floor, apply ingestion filters (dry-run support). `batch_id` must be a UUID (`format: uuid` in the wire schema); anything else is refused `400 malformed_batch` before quota, so a non-SDK client cannot lose warnings or a quota rejection to an unusable id.
 3. Replay chunks go to RGW (per-session encryption key, content-addressed assets); the index record goes to NATS.
 4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<project_id>:<batch_id>:<channel>:v2` - the warnings scheme plus a namespace marker, because the stream is shared across projects and its duplicate window is stream-wide: without the project, two projects reusing a batch id would silently drop the second channel. The trailing `:v2` keeps every scoped id disjoint from the pre-scoping namespace: a pre-scoping id is any visible-ASCII batch id (colons included) followed by `:<channel>`, so it always ends in a channel name and can never equal `<project_id>:<batch_id>:<channel>:v2`. A historical channel id therefore cannot occupy a scoped id. A duplicate ack on a scoped publish is success only when it names this channel's own message on this subject: a marker's claim under the same id proves nothing and is a retryable 503, never an acknowledgement of data the server did not store. `batch_id` is the canonical lowercase hyphenated UUID, so the equivalent spellings `parse_str` accepts (uppercase, 32-hex, braced, URN) are one batch for quota admission and for the scoped id. Before scoping, a channel was stored under `<batch_id>:<channel>` in the spelling the client sent. While the stream's current duplicate window has not elapsed since this process started - the window is re-read from the shared stream, so another role converging it to a larger value extends the probe - a channel this process has not yet acknowledged is first probed under the pre-scoping ids of the spellings a client actually sent: this request's spelling, and the spelling the acceptance was admitted under when one is retained, deduplicated, so at most two. Only those spellings are probed, and only when they carry no colon. A marker id is `<spelling>:<channel>`, and a spelling that carries a colon can equal another project's message id: `urn:uuid:<V>:events` is exactly the warning id of project `urn`, batch `V`, channel `events`, reason `events_rejected`, and `urn` is a legal project id (`^[a-z0-9_-]{1,64}$`). `parse_str` accepts that URN, so a request spelling with a colon is not probed, and a colon-free marker has fewer segments than a warning id and never the `warnings` segment. A braced spelling carries no colon, so it is probed. The other UUID forms are not guessed. A pre-upgrade channel was stored under the spelling its own request carried, and the SDK retries that batch verbatim, so the request spelling finds it; guessing the canonical and uppercase forms would store a marker per channel for every fresh batch, and a marker lives for the stream's max age rather than the probe window. A retry that changes spelling is found through the admitted spelling, which the first request stored. The probe publishes a marker carrying the id to `turmeric.ingest.<project_id>.migration`, a subject no consumer reads; the marker is stored only when no message in the window holds that id. A duplicate ack names the message that holds it. When that message is this channel (same subject and id), the channel is stored, and the scoped id is claimed by a marker on the same subject, so every later publish of the scoped id is a duplicate, in any spelling and in any process. Otherwise the channel is published under the scoped id. Either way the probed id is claimed for the rest of the window. The pre-scoping probe reads only the message a duplicate ack names, never the subject: a last-message read would return a stored payload that a client can size to `max_payload`, paid by every accepted channel. The scoped id is looked up without publishing anything: the last message on the channel's subject, read only for an oversize channel of an unpublished acceptance, proves the channel stored when it carries that id, so a channel an earlier attempt stored under it counts as stored even when this attempt's serialization has grown past the NATS cap, and an id nothing holds stays free for a fitting delivery of the same batch. A retained acceptance published in full, meaning every channel is held under its scoped id, is not probed for dedupe again. Markers are therefore stored at most once per channel and probed spelling: at most two per charged first admission, per retained unpublished acceptance, and per eviction replay. Two residual costs are accepted. A retry after an eviction reads the pre-scoping message its duplicate ack names, up to `max_payload`, on each replay while that id is inside the window (channels stored before the scoped deploy, for the first window after it). A pre-scoping copy stored under a spelling outside the probed set is not found after an eviction or a restart: that covers a retry that changes spelling when the admitted spelling was not retained, and a colon-bearing spelling, which is not probed because its marker can name another project's warning id. SDK clients send canonical UUIDs and retry them verbatim, so only non-SDK clients are affected, and the result is a duplicate copy, metered as usage, not lost data. The degradation ladder checks each projection's size before it reserves, and that check stores nothing: a body-bearing channel that does not fit can still fit once its body is stripped, and a console channel the same way once it is dropped, so the check must not refuse a batch the ladder can make publishable and must not claim a scoped id the stripped projection will publish under. Only the projection the ladder settles on, and only when that decision is an acceptance, is probed: under those spellings with a claiming marker, and under its scoped id with a read that stores nothing. A stored copy is landed and skipped, and a pre-scoping copy's scoped id is claimed so no later publish stores a second copy. A channel that must be published and cannot fit refuses the request `413 payload_too_large` before any reservation. A rejection publishes nothing, so its retry is never a 413 for size: the retained decision and its 429 stand even when a later attempt's serialization no longer fits. A retained published acceptance skips this size probe: every channel is already held, so an oversize one counts as landed and its retry is `200` with no second copy. The `[ingest] legacy_probe` fence (below) turns the probe off; a fenced process has no probe to find a landed copy, so every oversize channel of an unpublished acceptance is refused `413`. Because the probe claims the pre-scoping id, an old replica must never serve alongside a new one while unscoped ids can still be inside the duplicate window: the shipped chart rolls ingest with `Recreate`, and an upgrade outside the chart must stop every old ingest replica before starting a new one. **Downgrade:** the fence is `[ingest] legacy_probe = false` (chart value `config.ingest.legacyProbe`). A fenced process never claims a pre-scoping id. It publishes every channel under its scoped id, stores a retry of a batch from before the fence again as a metered duplicate, and refuses a new oversize channel with `413` without probing it. Roll back in three steps with ingest serving throughout: (1) roll out this release with `legacy_probe = false`, a ConfigMap change that the `Recreate` strategy rolls out, so no probing replica serves once the rollout completes; (2) wait `stream.duplicate_window` after that rollout completes, the claim lifetime, since a claim expires one window after its marker is stored and no probing replica stores one after the rollout; (3) start the older release by any means, including `helm rollback`, because a fenced replica never claims and cannot conflict with an older one. The wait is required: a probe can claim an id and crash before its scoped publish, and an old replica that receives the duplicate ack for that id treats it as landed, answers 200, and the SDK removes the batch, so that batch is lost. Within the fenced rollout the one residual loss is an unpublished acceptance whose oversize channel was landed under a pre-scoping id before the fence while its other channels were still unstored: its retry is refused `413`, which the SDK does not retry (`transport.ts`), so those channels are lost. A deployment that cannot accept that residual uses stop-wait-start instead: stop every replica of the new release, wait `stream.duplicate_window` after the last one stopped, then start the older release, at the cost of an outage. After the wait, an old replica may store a copy of a batch this release already stored under the scoped id, because the unscoped id has left the window: that is a duplicate, metered as usage, not a loss. The lookup is not an offer with `Nats-Expected-Last-Msg-Id`: a rejected offer still records the id as in flight on a replicated stream, and every later publish of that id fails as a duplicate in process. A probe failure, or a duplicate ack whose named message cannot be read, other than `no message found`, is a retryable 503 rather than an unproven publish or a terminal 413. After the duplicate window a batch is one scoped publish. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed; a channel that must be published now and cannot fit the scoped header is a definite 413.
@@ -491,12 +499,14 @@ Batch lifecycle:
   preparation, only the logical fingerprint, decision, ordered charges,
   warning reasons and retained timestamps; the normalized channels and payload
   are never retained. Identical logical retries re-normalize the incoming body
-  and return the retained decision, ordered charges, charge days, record
-  timestamps and reasons unchanged, including rejections after a limit
-  increase or release. Their attempt and request enrichment come from the
-  retry; a network body is republished only when its redacted byte length fits
-  the retained charge, so a retry cannot grow a reserved body. Changed logical
-  payload under a retained batch ID is a conflict.
+  and return the retained decision, ordered charges, charge days, corrected
+  record `ts` values, record `client_ts` values and reasons unchanged,
+  including rejections after a limit increase or release. The attempt and
+  request enrichment come from the retry; both timestamps are pinned in the
+  retained charge. A network body is republished only when its redacted byte
+  length fits the retained charge, so a retry cannot grow a reserved body.
+  Changed logical payload under a retained batch ID is a conflict.
+
 - Batch request, per-record and replay retention share one process-wide,
   byte-accounted budget configured by `[ingest] quota_retention_bytes`
   (default 64 MiB, at least 1). Request decisions and replay entries expire 48
@@ -509,18 +519,24 @@ Batch lifecycle:
   to drop. An earlier rejection is an unfinished preparation, and the retry
   resumes the degradation ladder; the evaluator's per-variant decisions make a
   resumed step repeat its stored result. A finished retry re-normalizes its
-  body and keeps that decision, its records, charge days and timestamps. It is
-  not admitted again, so a final rejected variant is not re-decided against a
-  changed quota and a reservation is not pruned by the recovery. The adapter's
-  own retained entry, including its exact warning reasons, is not re-inserted;
-  the warnings are re-derived from the recovered charge set. A replay retry
-  after expiry or eviction is a new admission with its own accepted input and
-  corrected timestamps; the evaluator's retained request decisions and
-  accounting reservations still apply, so an exact variant keeps its decision
-  and a changed payload conflicts while they retain it. The evaluator's request
-  decisions and accounting reservations are never released, and after their
-  window the retry is a plain new admission. The budget reports its accounted
-  bytes as `turmeric.ingest.quota_retained_bytes`.
+  body and keeps that decision, its records, charge days and corrected `ts`
+  and `client_ts` values; the retry supplies only the attempt and request
+  enrichment. It is not admitted again, so a final rejected variant is not
+  re-decided against a changed quota and a reservation is not pruned by the
+  recovery. The adapter's own retained entry, including its exact warning
+  reasons, is not re-inserted; the warnings are re-derived from the recovered
+  charge set. A replay retry after expiry or eviction is a new admission with
+  its own accepted input and corrected timestamps; the evaluator's retained
+  request decisions and accounting reservations still apply, so an exact
+  variant keeps its decision and a changed payload conflicts while they retain
+  it. The evaluator's request decisions are pruned after 48 hours; accounting
+  reservations are not released by adapter eviction. Batch reservations expire
+  at charge day + 2, and replay reservations last for the evaluator's lifetime
+  except when a shredded first attempt proves no write was attempted. After
+  the request window the retry is a plain new admission. The budget reports
+  its accounted bytes as `turmeric.ingest.quota_retained_bytes`; those bytes
+  cover the slot, key copies and charge vectors, not allocator or hash/index
+  node overhead, so the gauge is a lower bound on resident memory.
 - Batch preparation removes exhausted network request/response bodies at the
   validated pre-normalization seam, preserving headers and metadata. A rejected
   body-bearing variant retries body-free, then without console-kind errors;
@@ -650,7 +666,19 @@ retain the final ordered projection, its reasons and its timestamps inside the
 byte budget; replay adapters retain the first decision, ordered charges and
 first-admission timestamps inside the same budget. Evicting that retention
 never releases an evaluator reservation. Batch reservations survive through
-charge day + 2; replay reservations survive for the evaluator's lifetime.
+charge day + 2; replay reservations survive for the evaluator's lifetime,
+except a shredded first attempt proven unattempted is released. Each replay
+reservation holds a chunk key, fingerprint and counters, never plaintext.
+A replay retry after its retained adapter entry is evicted is a new admission
+for input timestamps, but it reuses an existing reservation's charge day. A
+restamped `sent_at` that moves `first_ts` across UTC midnight therefore cannot
+reserve the same chunk on a second day. The retry's byte count is admitted only
+when it does not exceed the existing reservation.
+The evaluator's request map is pruned after 48 hours, but neither it nor the
+replay reservations are part of the byte budget: accepted and quota-rejected
+request entries and replay reservations are time-pruned only, so unique
+client-controlled ids are not byte-bounded. A bounded evaluator ledger is
+tracked separately.
 State is in memory: restart loses local decisions, fingerprints and residuals.
 Object metadata recovers replay ownership, not a distributed admission
 decision. Durable usage remains metered after restart.

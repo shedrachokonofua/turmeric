@@ -28,6 +28,11 @@ pub struct DedupeOutcome {
     pub extracted_bytes: u64,
 }
 
+/// Most assets one replay chunk may extract. Each asset costs one object
+/// HEAD at admission and, when new, one PUT at storage; the 8 MiB decompressed
+/// cap alone still allows tens of thousands of minimum-size assets.
+pub const MAX_CHUNK_ASSETS: usize = 1024;
+
 // A data URI in a CSS url() cannot contain an unescaped quote, whitespace or
 // closing parenthesis. Attribute data URIs are handled as a whole instead.
 static CSS_URI: LazyLock<Regex> =

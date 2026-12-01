@@ -20,7 +20,7 @@ Configure the Caddy edge's required `project <project UUID>` subdirective (JSON:
 8. `remote_config`: signed `tmc1` string described below.
 9. `max_age_secs`: nonnegative integer freshness lifetime.
 
-Freshness starts when a valid response is received. Refetch stale configuration with single-flight coordination (one request per project, concurrent callers share it). On refresh failure, cached configuration may serve for at most 600 seconds beyond its freshness deadline; thereafter return application pages unmodified. A cold failure negatively caches absence for 5 seconds to avoid request storms. Invalid responses are failures, not replacements for good cached configuration. Key/config rotation becomes visible within `max_age_secs`, without restarting or reloading the edge. `sdk: null` means a binary built without the SDK and disables injection.
+Freshness starts when a valid response is received. Refetch stale configuration with single-flight coordination (one request per project, concurrent callers share it). On refresh failure, cached configuration may serve for at most 600 seconds beyond its freshness deadline; thereafter return application pages unmodified. A cold failure negatively caches absence for 5 seconds to avoid request storms. Invalid responses are failures, not replacements for good cached configuration. Key/config rotation becomes visible within `max_age_secs` while the API is reachable, without restarting or reloading the edge; a rotation that lands during a refresh outage becomes visible on the next successful fetch, within the 600-second stale bound. `sdk: null` means a binary built without the SDK and disables injection.
 
 ## Immutable SDK asset
 

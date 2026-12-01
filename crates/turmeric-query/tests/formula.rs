@@ -369,3 +369,29 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .await
         .unwrap();
 }
+
+/// A right-nested division re-emits its right subtree three times per level,
+/// so a short formula can expand into megabytes of SQL. The compiler must
+/// reject a formula whose rendered SQL would exceed its size bound instead of
+/// materializing it.
+#[test]
+fn formula_sql_length_is_bounded() {
+    let mut formula = "1".to_owned();
+    for _ in 0..10 {
+        formula = format!("A / ({formula})");
+    }
+    match compile(
+        &document(&formula, totals(&["visit"]), None),
+        context("project-a"),
+    ) {
+        Ok(compiled) => assert!(
+            compiled.sql().len() <= 64 * 1024,
+            "compiled formula SQL is {} bytes, over the 64 KiB bound",
+            compiled.sql().len()
+        ),
+        Err(error) => assert!(
+            matches!(error, InsightError::FormulaTooLarge),
+            "unexpected formula error: {error:?}"
+        ),
+    }
+}

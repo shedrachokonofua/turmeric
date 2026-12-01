@@ -499,6 +499,7 @@ impl Adapter {
         let mut input = input;
         // Bodies are measured separately, never passed through normalization.
         let mut bodies = HashMap::new();
+        let mut delivery_ts = HashMap::new();
         for record in &input.batch.network {
             let Ok(uuid) = Uuid::parse_str(&record.uuid) else {
                 continue;
@@ -539,22 +540,35 @@ impl Adapter {
                         ensure!(known.payload == payload, "record payload conflict");
                         record.ts = known.ts;
                     }
-                    if let Some(reserved) = self
+                    // Snapshot this record's own raw timestamp before a
+                    // retained reservation replaces `client_ts`. A later
+                    // duplicate UUID has a different timestamp, so a map keyed
+                    // only by UUID would attach its body instead.
+                    let offered_at = record.client_ts;
+                    if matches!(identity, Contribution::Network(_)) {
+                        delivery_ts.insert(record.uuid, offered_at);
+                    }
+                    let reserved = self
                         .evaluator
                         .retained_reservation(project, ch_project, &identity, payload)
-                        .await
-                    {
+                        .await;
+                    if let Some(reserved) = &reserved {
                         // Keep the reserved day and amount: the record was
                         // already charged, so a retry must not charge it again.
                         record.ts = reserved
                             .retained_ts
                             .unwrap_or_else(|| reserved.day.and_time(NaiveTime::MIN).and_utc());
                         if let Contribution::Network(id) = &identity {
-                            reserved_network.insert(*id, reserved);
+                            reserved_network.insert(*id, reserved.clone());
+                        }
+                        if let Some(client_ts) = reserved.client_ts {
+                            record.client_ts = client_ts;
                         }
                     }
-                    let amount = ($amount)(&*record);
-                    charges.push(Charge::at(identity.clone(), payload, record.ts, amount));
+                    let amount = ($amount)(&*record, offered_at);
+                    let mut charge = Charge::at(identity.clone(), payload, record.ts, amount);
+                    charge.client_ts = Some(record.client_ts);
+                    charges.push(charge);
                     let ts = record.ts;
                     let expires = known
                         .map_or_else(|| identity_expiry(ts.date_naive()), |known| known.expires);
@@ -570,16 +584,16 @@ impl Adapter {
                 }
             };
         }
-        collect!(&mut channels.events.events, Event, |_| Counters {
+        collect!(&mut channels.events.events, Event, |_, _| Counters {
             events: 1,
             ..Counters::default()
         });
         collect!(
             &mut channels.network.records,
             Network,
-            |record: &turmeric_protocol::ingested::IngestedNetworkRecord| Counters {
+            |record: &turmeric_protocol::ingested::IngestedNetworkRecord, delivery_ts| Counters {
                 network_bytes: bodies
-                    .get(&(record.uuid, record.client_ts))
+                    .get(&(record.uuid, delivery_ts))
                     .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
                     .unwrap_or(0),
                 ..Counters::default()
@@ -588,7 +602,7 @@ impl Adapter {
         collect!(
             &mut channels.errors.records,
             Error,
-            |record: &turmeric_protocol::ingested::IngestedErrorRecord| Counters {
+            |record: &turmeric_protocol::ingested::IngestedErrorRecord, _| Counters {
                 console: if record.kind == "console" {
                     u64::from(record.count)
                 } else {
@@ -597,7 +611,7 @@ impl Adapter {
                 ..Counters::default()
             }
         );
-        collect!(&mut channels.vitals.records, Vital, |_| {
+        collect!(&mut channels.vitals.records, Vital, |_, _| {
             Counters::default()
         });
         // A body is published only when the charge that will be admitted
@@ -606,9 +620,10 @@ impl Adapter {
         // cannot change it.
         let mut stripped = false;
         for record in &mut channels.network.records {
+            let offered_at = delivery_ts.get(&record.uuid).copied();
             let reserved = reserved_network.get(&record.uuid).cloned();
-            let offered = bodies
-                .get(&(record.uuid, record.client_ts))
+            let offered = offered_at
+                .and_then(|ts| bodies.get(&(record.uuid, ts)))
                 .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
                 .unwrap_or(0);
             let covered = reserved
@@ -623,13 +638,13 @@ impl Adapter {
                 stripped = true;
             }
             if publish
-                && let Some((request, response)) = bodies.get(&(record.uuid, record.client_ts))
+                && let Some(ts) = offered_at
+                && let Some((request, response)) = bodies.get(&(record.uuid, ts))
             {
                 record.request_body = request.clone();
                 record.response_body = response.clone();
             }
             if let Some(reserved) = reserved {
-                reserved_network.insert(record.uuid, reserved.clone());
                 if let Some(charge) = charges
                     .iter_mut()
                     .find(|charge| charge.identity == Contribution::Network(record.uuid))
@@ -1178,7 +1193,11 @@ fn apply_projection(
         |record| record.ts,
     )?;
     for record in &mut channels.events.events {
-        record.ts = retained_ts(&by_identity[&Contribution::Event(record.uuid)]);
+        let charge = &by_identity[&Contribution::Event(record.uuid)];
+        record.ts = retained_ts(charge);
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     kept += keep_retained(
         &mut channels.network.records,
@@ -1194,7 +1213,9 @@ fn apply_projection(
         // decision is not re-decided, so a larger body would publish bytes
         // the quota never reserved. The body is the admitted record's own:
         // a duplicate that shares its UUID but not its payload cannot donate
-        // one, and the first attempt's body, or none, stays.
+        // one, and the first attempt's body, or none, stays. The lookup uses
+        // this attempt's client_ts; the retained one is pinned afterwards so
+        // the stored timestamp columns stay unchanged.
         if charge.amount.network_bytes > 0
             && measured
                 .get(&(record.uuid, record.client_ts))
@@ -1206,6 +1227,9 @@ fn apply_projection(
             record.request_body = request.clone();
             record.response_body = response.clone();
         }
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     kept += keep_retained(
         &mut channels.errors.records,
@@ -1215,7 +1239,11 @@ fn apply_projection(
         |record| record.ts,
     )?;
     for record in &mut channels.errors.records {
-        record.ts = retained_ts(&by_identity[&Contribution::Error(record.uuid)]);
+        let charge = &by_identity[&Contribution::Error(record.uuid)];
+        record.ts = retained_ts(charge);
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     kept += keep_retained(
         &mut channels.vitals.records,
@@ -1225,7 +1253,11 @@ fn apply_projection(
         |record| record.ts,
     )?;
     for record in &mut channels.vitals.records {
-        record.ts = retained_ts(&by_identity[&Contribution::Vital(record.uuid)]);
+        let charge = &by_identity[&Contribution::Vital(record.uuid)];
+        record.ts = retained_ts(charge);
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     Ok(kept)
 }

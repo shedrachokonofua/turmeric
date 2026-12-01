@@ -96,13 +96,13 @@ impl Fingerprint {
 /// One contribution's quota charge on the UTC day its retained timestamp
 /// belongs to. `day` must come from the retained record time (or a replay
 /// chunk's `first_ts`), never from the receipt time.
-///
 /// A charge's identity is the logical contribution: identity, payload, day
-/// and amount. `retained_ts` is the record time that produced `day`, kept so
-/// a matching retry republishes the record with its first attempt's
-/// timestamp; it moves with the delivery's receipt skew, so it is outside
-/// equality and hashing. The evaluator matches a retry against the charge
-/// variants it decided, and a retry can only reproduce the logical charge.
+/// and amount. `retained_ts` is the record time that produced `day`, and
+/// `client_ts` is that attempt's raw record time. Both are kept so a matching
+/// retry republishes the record with its first attempt's timestamps; they
+/// move with the delivery's receipt skew, so they are outside equality and
+/// hashing. The evaluator matches a retry against the charge variants it
+/// decided, and a retry can only reproduce the logical charge.
 #[derive(Debug, Clone)]
 pub struct Charge {
     pub identity: Contribution,
@@ -112,6 +112,10 @@ pub struct Charge {
     /// their record metadata has expired or been evicted; replay charges do
     /// not need it. Never part of the logical charge.
     pub retained_ts: Option<DateTime<Utc>>,
+    /// The first attempt's raw `client_ts`. A matching retry reuses it so the
+    /// stored timestamp columns do not move when only the logical
+    /// fingerprint is checked. Never part of the logical charge.
+    pub client_ts: Option<DateTime<Utc>>,
     pub amount: Counters,
 }
 
@@ -181,6 +185,7 @@ impl Charge {
             payload,
             day: retained_ts.date_naive(),
             retained_ts: Some(retained_ts),
+            client_ts: None,
             amount,
         }
     }
@@ -780,6 +785,32 @@ impl Evaluator {
         Ok(())
     }
 
+    /// Drops a reservation that provably never published, so a shredded
+    /// first attempt does not pin a replay identity until restart. Replay
+    /// reservations are otherwise never pruned; `DefiniteFailure` zeroed the
+    /// residual but left the entry.
+    pub(crate) async fn release(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identity: &Contribution,
+        day: NaiveDate,
+    ) -> Result<()> {
+        let project = self.project(id, ch_project).await;
+        let mut state = project.state.lock().await;
+        let key = (identity.clone(), day);
+        let Some(reservation) = state.reservations.remove(&key) else {
+            return Ok(());
+        };
+        if !matches!(reservation.outcome, None | Some(Outcome::DefiniteFailure)) {
+            state.reservations.insert(key.clone(), reservation);
+            bail!("a possibly published reservation cannot be released");
+        }
+        state.forget_reservation(&key);
+        state.retotal(day, reservation.residual, Counters::default());
+        Ok(())
+    }
+
     /// Whether every identity may still be published. One lock for the channel.
     pub async fn channel_publishable(
         &self,
@@ -840,6 +871,12 @@ impl Evaluator {
             .is_some_and(|reservation| reservation.outcome != Some(Outcome::DefiniteFailure))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn debug_reservations(&self, id: Uuid, ch_project: &str) -> usize {
+        let project = self.project(id, ch_project).await;
+        project.state.lock().await.reservations.len()
+    }
+
     /// The reservation a retry must keep when its retained record metadata is
     /// gone. The day is the evaluator's own index, not a caller guess: a
     /// record retained on day D is still reserved there on day D+2.
@@ -857,6 +894,24 @@ impl Evaluator {
             let reservation = state.reservations.get(&(identity.clone(), *day))?;
             (reservation.charge.payload == payload).then(|| reservation.charge.clone())
         })
+    }
+
+    /// The recorded outcome of one contribution/day. The replay store uses it
+    /// to distinguish a first publish attempt, which a shred can prove
+    /// unattempted, from a retry whose earlier attempt may have published.
+    pub(crate) async fn reservation_outcome(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identity: &Contribution,
+        day: NaiveDate,
+    ) -> Option<Outcome> {
+        let project = self.project(id, ch_project).await;
+        let state = project.state.lock().await;
+        state
+            .reservations
+            .get(&(identity.clone(), day))
+            .and_then(|reservation| reservation.outcome)
     }
 
     /// The charge variant a retry must rebuild after its adapter entry was

@@ -383,7 +383,7 @@ impl Adapter {
                 Err(error) => return Err(error.into()),
             }
         }
-        let charge = Charge::at(
+        let mut charge = Charge::at(
             Contribution::Replay(object_key.clone()),
             payload,
             chunk.first_ts,
@@ -392,6 +392,19 @@ impl Adapter {
                 ..Counters::default()
             },
         );
+        // An evicted retained entry can move `first_ts` to the next UTC day
+        // when `sent_at` is restamped. The chunk already has a reservation;
+        // keeping its day avoids charging the same chunk twice. The new byte
+        // count is kept, and `admit` rejects growth beyond the reservation.
+        if let Some(reserved) = self
+            .evaluator
+            .retained_reservation(project, &chunk.project_id, &charge.identity, payload)
+            .await
+        {
+            charge.day = reserved.day;
+            charge.retained_ts = reserved.retained_ts;
+            charge.client_ts = reserved.client_ts;
+        }
         let decision = self
             .evaluator
             .admit(
@@ -446,6 +459,20 @@ impl Adapter {
                 &prepared.charge.identity,
                 prepared.charge.day,
                 outcome,
+            )
+            .await
+    }
+
+    /// A shredded first attempt proved no write was attempted; drop the
+    /// reservation entirely rather than leaving a zero-residual entry.
+    async fn release(&self, project: Uuid, prepared: &Prepared) -> Result<()> {
+        ensure!(prepared.decision == Decision::Accepted, "replay rejected");
+        self.evaluator
+            .release(
+                project,
+                &prepared.chunk.project_id,
+                &prepared.charge.identity,
+                prepared.charge.day,
             )
             .await
     }
@@ -511,19 +538,21 @@ impl Adapter {
         lookup: &KekLookup,
     ) -> Result<(Stored, turmeric_protocol::replay_index::IngestedReplayIndex)> {
         ensure!(
-            prepared.decision == Decision::Accepted
-                && self
-                    .evaluator
-                    .publishable(
-                        project,
-                        &prepared.chunk.project_id,
-                        &prepared.charge.identity,
-                        prepared.charge.day
-                    )
-                    .await,
+            prepared.decision == Decision::Accepted,
             "replay not publishable"
         );
-        self.outcome(project, prepared, Outcome::Ambiguous).await?;
+        // A previous attempt may already have published this chunk. The
+        // shredded branch may release the reservation only when this store
+        // attempt is the first one to reach storage.
+        let prior = self
+            .evaluator
+            .reservation_outcome(
+                project,
+                &prepared.chunk.project_id,
+                &prepared.charge.identity,
+                prepared.charge.day,
+            )
+            .await;
         let chunk = &prepared.chunk;
         let SessionKey::Open { dek, key_ref } = replay::open_session(
             objects,
@@ -543,8 +572,35 @@ impl Adapter {
                 &chunk.session_id,
                 self.clock.now(),
             );
+            if matches!(prior, None | Some(Outcome::DefiniteFailure)) {
+                // The tombstone precedes any object write, so this chunk was
+                // never attempted: drop the reservation instead of leaving a
+                // permanent replay entry after `DefiniteFailure`. A retry
+                // finds no reservation, admits again, sees the tombstone and
+                // releases the new one.
+                self.release(project, prepared).await?;
+            }
             anyhow::bail!("session shredded")
         };
+        // A chunk released as DefiniteFailure after an earlier shred stays
+        // rejected by the evaluator. The tombstone above proves this attempt
+        // is shredded too, so answer 410 instead of surfacing that terminal
+        // outcome as a retryable 503.
+        ensure!(
+            self.evaluator
+                .publishable(
+                    project,
+                    &prepared.chunk.project_id,
+                    &prepared.charge.identity,
+                    prepared.charge.day
+                )
+                .await,
+            "replay not publishable"
+        );
+        // Mark the attempt only after the shred check and before the chunk
+        // write: a shredded session proved no write was attempted, while a
+        // cancellation after this point must keep the reservation.
+        self.outcome(project, prepared, Outcome::Ambiguous).await?;
         let stored = store_chunk(objects, chunk, &prepared.object_key, &dek).await?;
         self.evaluator
             .settle_replay(
@@ -972,6 +1028,41 @@ mod tests {
             .unwrap();
     }
 
+    /// An evicted replay entry re-admits with a restamped `sent_at`. If that
+    /// moves `first_ts` across UTC midnight, the chunk must keep its existing
+    /// reservation day instead of reserving the same bytes on both days.
+    #[tokio::test]
+    async fn an_evicted_replay_retry_keeps_one_reservation_across_midnight() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical: DateTime<Utc> = "2026-10-27T23:59:00Z".parse().unwrap();
+        let retry_ts: DateTime<Utc> = "2026-10-28T00:01:00Z".parse().unwrap();
+        clock.0.store(logical.timestamp(), Ordering::SeqCst);
+        let first = adapter
+            .prepare(project, chunk(id, logical, logical, logical, "a"), &Absent)
+            .await
+            .unwrap();
+        assert_eq!(first.decision(), Decision::Accepted);
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 1);
+        retention.shrink(0, clock.now());
+        let retry = adapter
+            .prepare(
+                project,
+                chunk(id, logical, retry_ts, retry_ts, "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.decision(), Decision::Accepted);
+        assert_eq!(retry.chunk().first_ts, retry_ts, "a new admission");
+        assert_eq!(
+            adapter.evaluator.debug_reservations(project, "p").await,
+            1,
+            "the retry charged the same chunk on a second day"
+        );
+    }
+
     #[tokio::test]
     async fn publication_locks_survive_a_matching_retry_and_eviction() {
         let (clock, retention, adapter) = fixture(1 << 20);
@@ -1174,5 +1265,44 @@ mod tests {
         }
         assert_eq!(adapter.debug_inflight(), 0);
         assert_eq!(retention.retained_bytes(), 0);
+    }
+    /// The shred path released the residual with `DefiniteFailure` but kept
+    /// the reservation, and replay reservations are never pruned. Releasing
+    /// the entry itself must leave no trace, whether it was still ambiguous
+    /// or already proven failed.
+    #[tokio::test]
+    async fn releasing_a_shredded_first_attempt_drops_its_reservation() {
+        let (_clock, _retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let prepared = adapter
+            .prepare(
+                project,
+                chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.decision(), Decision::Accepted);
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 1);
+        adapter.release(project, &prepared).await.unwrap();
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 0);
+    }
+
+    #[tokio::test]
+    async fn releasing_a_definite_failure_drops_its_reservation() {
+        let (_clock, _retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let prepared = adapter
+            .prepare(
+                project,
+                chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        adapter.cancel(project, &prepared).await.unwrap();
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 1);
+        adapter.release(project, &prepared).await.unwrap();
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 0);
     }
 }
