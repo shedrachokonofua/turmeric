@@ -325,7 +325,10 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     let Some(c) = control().await else { return };
     let actor = Actor::Platform;
     let suffix = Uuid::new_v4().simple().to_string();
-    let org = c.create_org(&format!("org-{suffix}"), "Org", &actor).await.unwrap();
+    let org = c
+        .create_org(&format!("org-{suffix}"), "Org", &actor)
+        .await
+        .unwrap();
     let filters: Vec<turmeric_query::PropertyFilter> = serde_json::from_value(json!([{
         "source": "person",
         "key": "email",
