@@ -1819,6 +1819,7 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | `/projects/{project}/queries/{id}` | GET state, result, or the failed job's problem (`query:read`); DELETE cancels (`query:write`) |
 | `/projects/{project}/erasures` | POST erasure request (`erasure:write`, admin): 202 new or 200 the live request |
 | `/projects/{project}/erasures/{id}` | GET request state, phase, counts and timestamps (`erasure:write`, admin) |
+| `/projects/{project}/sql` | POST `{"sql"}` (`sql:read`, viewer+): columns and rows as the project's ClickHouse reader, or an RFC 9457 problem for a profile or quota limit |
 
 Lists are JSON arrays. Creates return 201 with `Location`; updates return 200
 with the representation; revocations and deletes return 204. Project GET, PUT,
@@ -3031,9 +3032,46 @@ no native surface yet; a native descriptor never weakens or widens it.
 
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
-- **Raw SQL** (editor, Grafana datasource): runs through the `ReadCapability`
-  selected from the same mounted `ReaderFactory` and the server-derived
-  effective access context, never the writer.
+- **Raw SQL** (editor, Grafana datasource): `POST /api/v1/projects/{project UUID}/sql`
+  with `{"sql":"<one statement>"}`, scope `sql:read` (viewer and above, added by
+  `015_sql_scope.sql`). It runs as that project's ClickHouse user from the same
+  mounted `ReaderFactory` as every other project read, never the writer, and it
+  does not mint, store or rotate a password. Read-only is the `turmeric_ro`
+  profile's `readonly = 1`. An `ALTER` or `SETTINGS` change is ClickHouse code
+  164, and an `INSERT` the reader was never granted is code 497. Both come back
+  as a 400 problem with code `readonly`.
+  The route itself only rejects an empty body and more than one statement. The
+  profile's limits surface as RFC 9457 problems: `timeout` (159, or 160 when
+  `sleep` exceeds ClickHouse's own 3-second cap, 422),
+  `too_many_rows` (158 or 396, 422), `memory_limit` (241, 422) and `quota`
+  (201, 429). The route copies at most 10,000 rows and 8 MiB of the response;
+  past either it is a 422 problem titled `Query result too large`, which is
+  this route's cap and not the profile's ten million `max_result_rows`.
+  At most 16 statements run in one API process; another is 429 and is not
+  queued. The reader role has no SELECT on materialized views: a view's row
+  policy is the view's, not its target's, so the grant would read the target
+  without the project policy. The target table stays granted and policy-bound.
+  Any other ClickHouse refusal is `query_failed` (400). The problem
+  detail and `turmeric.sql.duration` (label `outcome` only) carry neither the
+  statement nor the exception text, so a literal in the SQL is not logged.
+  `SELECT * FROM turmeric.events` also returns the four stored §8.1 columns
+  `prop_current_url`, `prop_pathname`, `prop_host` and `prop_event_type`. Each
+  is the decoded string of the matching `properties` key (what
+  `JSONExtractString` returns, not the raw JSON text), or `''` when the key is
+  missing, null or not a string. They are a stored copy, not a second source:
+  the `properties` JSON still carries the same key.
+  A missing reader manifest fails closed. Property-level restrictions and
+  mandatory row views are not enforced on this route yet: the revision-bound
+  mounted restricted-reader capability, which carries a principal's effective
+  assignment and its ready native surface, has not landed. This route does not
+  rewrite SQL to imitate it. A member or service account with any effective
+  assignment gets a 503 problem titled `Restricted SQL unavailable` instead of
+  the general project reader, and the check runs per request so a token issued
+  before the assignment is covered. The route consumes that capability instead
+  once it exists. Grafana has no Turmeric datasource plugin: add a
+  datasource whose user is `turmeric_ro_<ch_project_id>`, whose password is the
+  value aether mounted for that project, and whose database is `turmeric`. That
+  is the same user and the same profile; the HTTP route is not required.
 
 ## 12. Exploration UI (v1)
 

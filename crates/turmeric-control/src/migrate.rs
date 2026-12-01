@@ -90,6 +90,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "014_test_account_filters.sql",
         sql: include_str!("../migrations/014_test_account_filters.sql"),
     },
+    Migration {
+        version: 15,
+        name: "015_sql_scope.sql",
+        sql: include_str!("../migrations/015_sql_scope.sql"),
+    },
 ];
 
 // Any constant is fine; this one is arbitrary but fixed. The ClickHouse
@@ -508,7 +513,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .expect("read the recorded versions");
-        assert_eq!(versions, (1..=14).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=MIGRATIONS.len() as i64).collect::<Vec<_>>());
         let versioned: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM information_schema.columns
              WHERE table_name = 'projects' AND column_name = 'version'",
@@ -582,7 +587,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("read the last migration");
-        assert_eq!(latest, 14);
+        assert_eq!(latest, MIGRATIONS.len() as i64);
 
         // An old replica's role change carries no version; the trigger moves it.
         sqlx::query("UPDATE members SET role = 'admin' WHERE id = $1")

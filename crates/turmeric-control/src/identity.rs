@@ -75,11 +75,13 @@ pub enum Scope {
     QueryRead,
     QueryWrite,
     ErasureWrite,
+    /// Raw SQL against the project's ClickHouse reader (spec §11). Not a write.
+    SqlRead,
 }
 
 impl Scope {
     /// Every scope, in contract order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::ProjectsRead,
         Self::ProjectsWrite,
         Self::EventsRead,
@@ -95,6 +97,7 @@ impl Scope {
         Self::QueryRead,
         Self::QueryWrite,
         Self::ErasureWrite,
+        Self::SqlRead,
     ];
 
     /// The value stored in Postgres.
@@ -115,6 +118,7 @@ impl Scope {
             Self::QueryRead => "query:read",
             Self::QueryWrite => "query:write",
             Self::ErasureWrite => "erasure:write",
+            Self::SqlRead => "sql:read",
         }
     }
 

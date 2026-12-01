@@ -14,6 +14,7 @@ pub mod replay;
 mod replay_shred;
 pub mod runner;
 pub mod sourcemaps;
+mod sql;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -330,6 +331,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{project}/releases/{release}/sourcemaps/{*path}",
             axum::routing::put(sourcemaps::put).delete(sourcemaps::delete),
         );
+    let api = api.merge(sql::routes());
     let api = api
         .merge(control::routes())
         .route_layer(middleware::from_fn_with_state(
@@ -460,6 +462,29 @@ impl Problem {
             StatusCode::FORBIDDEN,
             "Forbidden",
             "the operation cannot be performed under the current data-view restriction",
+        )
+    }
+
+    /// The route's own response cap, distinct from a ClickHouse profile limit.
+    pub fn result_too_large(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Query result too large",
+            detail,
+        )
+    }
+
+    pub fn too_many(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "Too Many Requests", detail)
+    }
+
+    /// A restricted principal on a route that needs the native restricted
+    /// read surface. Distinct from a control-plane outage.
+    pub fn restricted_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Restricted SQL unavailable",
+            "this deployment has no published restricted read surface",
         )
     }
 

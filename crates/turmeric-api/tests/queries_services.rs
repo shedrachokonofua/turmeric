@@ -22,7 +22,7 @@ use turmeric_chaccess::{ReaderFactory, ReaderManifest};
 use turmeric_control::{
     Actor, Control, NewApiToken, NewProject, NewQueryJob, Project, ProjectSettings, Role, Scope,
 };
-use turmeric_query::{CompileContext, Insight, compile_resolved};
+use turmeric_query::{AccessSubject, CompileContext, Insight, compile_resolved};
 use uuid::Uuid;
 
 /// Provisioning rewrites the shared reader profile, so tests take this lock.
@@ -263,8 +263,13 @@ async fn send(
     request.push_str(body);
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     stream.write_all(request.as_bytes()).await.expect("write");
+    // The reader profile allows 120s. A limit that fires at that bound still
+    // has to come back as a response; a hung connection must not hang the test.
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.expect("read");
+    tokio::time::timeout(Duration::from_secs(180), stream.read_to_end(&mut raw))
+        .await
+        .expect("the API answered within the reader profile plus headroom")
+        .expect("read");
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1036,4 +1041,410 @@ async fn submit_with(server: &Server, tenant: &Tenant, token: &str, insight: &Va
         .as_str()
         .expect("the 202 names the job")
         .to_owned()
+}
+
+fn sql_path(tenant: &Tenant) -> String {
+    format!("/api/v1/projects/{}/sql", tenant.id)
+}
+
+/// Raw SQL runs as the mounted project reader (spec §11). Project A counts only
+/// its own rows, a write is ClickHouse's readonly refusal, a second statement
+/// never reaches ClickHouse, a missing scope is 403, another project's id is
+/// 404, and a statement past the reader profile's execution time is a problem.
+/// The refusal body quotes neither the statement nor a literal in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_sql_runs_as_the_project_reader() {
+    let Some(world) = world().await else { return };
+    let a = tenant(&world, ProjectSettings::default()).await;
+    let b = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &a.ch, 3).await;
+    seed_views(&world.admin, &b.ch, 7).await;
+    let readers = readers(&world, &[&a, &b]).await;
+    let server = start(&world, readers).await;
+
+    let counted = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT count() AS n FROM turmeric.events"}"#,
+    )
+    .await;
+    assert_eq!(counted.status, 200, "{}", counted.text());
+    let body = counted.json();
+    assert_eq!(body["columns"][0]["name"], "n");
+    assert_eq!(body["rows"][0]["n"], 3, "A sees only its own events");
+
+    let empty = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT 1 AS z, 2 AS a WHERE 0"}"#,
+    )
+    .await;
+    assert_eq!(empty.status, 200, "{}", empty.text());
+    assert_eq!(empty.json()["columns"][0]["name"], "z");
+    assert_eq!(empty.json()["columns"][1]["name"], "a");
+    assert_eq!(empty.json()["rows"], json!([]));
+
+    let ordered = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT 1 AS z, 2 AS a"}"#,
+    )
+    .await;
+    assert_eq!(ordered.status, 200, "{}", ordered.text());
+    assert_eq!(ordered.json()["columns"][0]["name"], "z");
+    assert_eq!(ordered.json()["columns"][1]["name"], "a");
+
+    let capped = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT number FROM numbers(10001)"}"#,
+    )
+    .await;
+    assert_eq!(capped.status, 422, "{}", capped.text());
+    assert_eq!(capped.json()["title"], "Query result too large");
+    assert_eq!(capped.json()["status"], 422);
+
+    let wide = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT repeat('x', 1000000) AS s FROM numbers(9)"}"#,
+    )
+    .await;
+    assert_eq!(wide.status, 422, "{}", wide.text());
+    assert_eq!(wide.json()["title"], "Query result too large");
+
+    let literal = "https://example.test/?id=1";
+    let marked = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &format!(r#"{{"sql":"SELECT '{literal}' AS url"}}"#),
+    )
+    .await;
+    assert_eq!(marked.status, 200, "{}", marked.text());
+    assert_eq!(marked.json()["rows"][0]["url"], literal);
+
+    let array = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT [']', ';'] AS items"}"#,
+    )
+    .await;
+    assert_eq!(array.status, 200, "{}", array.text());
+
+    let view = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT project_id FROM turmeric.usage_events_mv"}"#,
+    )
+    .await;
+    assert_eq!(view.status, 400, "{}", view.text());
+    assert_eq!(view.json()["code"], "readonly");
+
+    let hostile = "secret-literal-9f3a";
+    let written = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &format!(r#"{{"sql":"INSERT INTO turmeric.events (project_id) VALUES ('{hostile}')"}}"#),
+    )
+    .await;
+    assert_eq!(written.status, 400, "{}", written.text());
+    let problem = written.json();
+    assert_eq!(problem["code"], "readonly");
+    assert_eq!(problem["type"], "urn:turmeric:sql:readonly");
+    assert_eq!(
+        written.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    assert!(
+        !written.text().contains(hostile),
+        "the refusal quotes neither the statement nor the literal"
+    );
+
+    let altered = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"ALTER TABLE turmeric.events ADD COLUMN nope UInt8"}"#,
+    )
+    .await;
+    assert_eq!(altered.status, 400, "{}", altered.text());
+    assert_eq!(altered.json()["code"], "readonly");
+    assert_eq!(altered.json()["type"], "urn:turmeric:sql:readonly");
+
+    let doubled = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT 1; SELECT 2"}"#,
+    )
+    .await;
+    assert_eq!(doubled.status, 400, "{}", doubled.text());
+    assert_eq!(doubled.json()["title"], "Bad Request");
+
+    let without = issue(
+        &world,
+        a.org,
+        Some(a.id),
+        vec![Scope::QueryRead, Scope::EventsRead],
+    )
+    .await;
+    let refused = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&without),
+        r#"{"sql":"SELECT 1"}"#,
+    )
+    .await;
+    assert_eq!(refused.status, 403, "raw sql needs sql:read");
+
+    let foreign = send(
+        server.addr,
+        "POST",
+        &sql_path(&b),
+        Some(&a.token),
+        r#"{"sql":"SELECT count() AS n FROM turmeric.events"}"#,
+    )
+    .await;
+    assert_eq!(
+        foreign.status, 404,
+        "a pinned token cannot read another project"
+    );
+
+    // The profile's max_execution_time is 120s. sleep() cannot reach it:
+    // ClickHouse caps sleep at 3s and returns code 160. This cross join runs
+    // until the profile stops it with code 159.
+    let timed_out = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &format!(
+            r#"{{"sql":"SELECT sum(a.number) FROM numbers(100000000) AS a, numbers(100000000) AS b WHERE '{hostile}' != ''"}}"#
+        ),
+    )
+    .await;
+    assert_eq!(timed_out.status, 422, "{}", timed_out.text());
+    assert_eq!(timed_out.json()["code"], "timeout");
+    assert_eq!(timed_out.json()["type"], "urn:turmeric:sql:timeout");
+    assert!(
+        !timed_out.text().contains(hostile),
+        "the timeout problem quotes neither the statement nor the literal"
+    );
+
+    let still = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT count() AS n FROM turmeric.events"}"#,
+    )
+    .await;
+    assert_eq!(still.status, 200, "{}", still.text());
+    assert_eq!(
+        still.json()["rows"][0]["n"],
+        3,
+        "the refused insert wrote nothing"
+    );
+
+    // Assignment is live: a token issued before it cannot keep the earlier
+    // unrestricted access. Until the restricted capability lands, the route
+    // refuses rather than running the general project reader.
+    let member = world
+        .control
+        .add_member(
+            a.org,
+            &format!("sql-{}", Uuid::new_v4().simple()),
+            "sql@example.test",
+            Role::Owner,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
+    let member_token = world
+        .control
+        .create_api_token(
+            NewApiToken {
+                org: a.org,
+                actor: Actor::Member(member.id),
+                scopes: Scope::ALL.to_vec(),
+                project: Some(a.id),
+                min_role: Role::Owner,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("member token")
+        .plaintext;
+    let before = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&member_token),
+        r#"{"sql":"SELECT 1 AS n"}"#,
+    )
+    .await;
+    assert_eq!(before.status, 200, "{}", before.text());
+    let policy = world
+        .control
+        .create_access_policy(
+            a.id,
+            json!({
+                "version": 1,
+                "hidden_columns": ["events.release"],
+                "hidden_keys": [],
+                "data_view": []
+            }),
+            &Actor::Platform,
+        )
+        .await
+        .expect("policy");
+    world
+        .control
+        .assign_access_policy(
+            a.id,
+            AccessSubject::Member(member.id),
+            policy.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+    let after = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&member_token),
+        r#"{"sql":"SELECT 1 AS n"}"#,
+    )
+    .await;
+    assert_eq!(after.status, 503, "{}", after.text());
+    assert_eq!(after.json()["title"], "Restricted SQL unavailable");
+    assert_eq!(
+        after.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+
+    // `sql:read` is viewer+: a viewer token with only that scope runs SQL.
+    let viewer = world
+        .control
+        .add_member(
+            a.org,
+            &format!("sql-viewer-{}", Uuid::new_v4().simple()),
+            "sql-viewer@example.test",
+            Role::Viewer,
+            &Actor::Platform,
+        )
+        .await
+        .expect("viewer");
+    let viewer_token = world
+        .control
+        .create_api_token(
+            NewApiToken {
+                org: a.org,
+                actor: Actor::Member(viewer.id),
+                scopes: vec![Scope::SqlRead],
+                project: Some(a.id),
+                min_role: Role::Viewer,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("viewer token")
+        .plaintext;
+    let viewer_run = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&viewer_token),
+        r#"{"sql":"SELECT 1 AS n"}"#,
+    )
+    .await;
+    assert_eq!(viewer_run.status, 200, "{}", viewer_run.text());
+
+    // The stored §8.1 property columns are part of the raw table surface
+    // (185): SELECT * names them, and each is the decoded string of the
+    // matching JSON key, not the raw JSON text.
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             VALUES ('{}', generateUUIDv4(), 'pageview', 'visitor', 's', now64(3), \
+             '{{\"$current_url\":\"https://example.test/p\",\"$pathname\":\"/p\",\
+             \"$host\":\"example.test\",\"$event_type\":\"pageview\"}}', \
+             '{{}}', toDateTime('2099-01-01 00:00:00'))",
+            a.ch
+        ))
+        .execute()
+        .await
+        .expect("seed a pageview");
+    let all_sql = "SELECT * FROM turmeric.events WHERE event = 'pageview' LIMIT 1";
+    let all_columns = json!({"sql": all_sql}).to_string();
+    let stored = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &all_columns,
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    let stored = stored.json();
+    let names: Vec<&str> = stored["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .filter_map(|column| column["name"].as_str())
+        .collect();
+    for name in [
+        "prop_current_url",
+        "prop_pathname",
+        "prop_host",
+        "prop_event_type",
+    ] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    let decoded_sql = "SELECT prop_current_url AS url, prop_pathname AS path, \
+        prop_host AS host, prop_event_type AS event_type, \
+        JSONExtractString(properties, '$current_url') AS raw FROM turmeric.events \
+        WHERE event = 'pageview' LIMIT 1";
+    let decoded_query = json!({"sql": decoded_sql}).to_string();
+    let decoded = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &decoded_query,
+    )
+    .await;
+    assert_eq!(decoded.status, 200, "{}", decoded.text());
+    let row = &decoded.json()["rows"][0];
+    assert_eq!(row["url"], "https://example.test/p");
+    assert_eq!(row["path"], "/p");
+    assert_eq!(row["host"], "example.test");
+    assert_eq!(row["event_type"], "pageview");
+    assert_eq!(row["url"], row["raw"]);
+    server.finish().await;
 }

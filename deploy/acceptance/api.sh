@@ -88,7 +88,7 @@ org_a_id=$(bootstrap org create --slug "$org_a_slug" --name "Acceptance A" |
   sed -n 's/^org_id=//p')
 [ -n "$org_a_id" ] || fail "bootstrap org create printed no id"
 platform=$(bootstrap api-token create --org "$org_a_slug" --actor platform \
-  --scopes projects:read,projects:write,events:read,replay:read,replay:shred,sourcemaps:write,members:write,tokens:write,audit:read,metering:read,definition:read,definition:write,query:read,query:write \
+  --scopes projects:read,projects:write,events:read,replay:read,replay:shred,sourcemaps:write,members:write,tokens:write,audit:read,metering:read,definition:read,definition:write,query:read,query:write,sql:read \
   --role owner | sed -n 's/^token=//p')
 [ -n "$platform" ] || fail "bootstrap api-token create printed no token"
 echo "ok bootstrap platform token"

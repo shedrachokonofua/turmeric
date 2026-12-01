@@ -389,10 +389,15 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     // Source SELECT can authorize dictGet in ClickHouse 26.6, bypassing source
     // row policies. Only explicit grants on project-filtered dictionaries are
     // safe; deny both dictionary tables and their shared identity source.
+    // Materialized views are excluded with dictionaries. A view's row policy
+    // is the policy of the view name, not of its TO target, so SELECT on the
+    // view would read the target without the tenant's project policy. The
+    // target table keeps its own grant and policy. No reader query names an
+    // `_mv`; the compiler and the fixed API statements use the targets.
     let tables = admin
         .query(
             "SELECT name FROM system.tables \
-             WHERE database = ? AND engine != 'Dictionary' \
+             WHERE database = ? AND engine NOT IN ('Dictionary', 'MaterializedView') \
              AND name != 'person_distinct_id' AND name != ?",
         )
         .bind(DATABASE)
@@ -414,6 +419,26 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         ))
         .execute()
         .await?;
+    // A grant issued before materialized views were excluded stays until it is
+    // revoked. ClickHouse accepts a revoke of a privilege the role does not
+    // hold, so this is safe on a database that never had the grant.
+    let views = admin
+        .query(
+            "SELECT name FROM system.tables \
+             WHERE database = ? AND engine = 'MaterializedView'",
+        )
+        .bind(DATABASE)
+        .fetch_all::<TableName>()
+        .await?;
+    for view in views {
+        admin
+            .query(&format!(
+                "REVOKE SELECT ON {DATABASE}.{} FROM {ROLE}",
+                ident(&view.name)
+            ))
+            .execute()
+            .await?;
+    }
     // A legacy release kept the hidden-key registry in this tenant database.
     // Exclude and revoke it even though current provisioning uses the private
     // internal database, so an upgraded or partially migrated cluster cannot
