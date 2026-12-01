@@ -19,6 +19,10 @@ spec:
         checksum/config: {{ include "turmeric.config" $ | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- with $.Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         {{- include "turmeric.container" (dict "root" $ "role" $role) | nindent 8 }}
       volumes:

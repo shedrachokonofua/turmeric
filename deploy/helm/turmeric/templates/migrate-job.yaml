@@ -13,6 +13,10 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         {{- include "turmeric.container" (dict "root" . "role" "migrate") | nindent 8 }}
       volumes:
