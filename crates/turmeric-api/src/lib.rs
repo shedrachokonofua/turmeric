@@ -3,12 +3,14 @@
 mod access;
 pub mod assets;
 pub mod control;
+pub mod debug;
 mod definitions;
 pub mod edge;
 pub mod erasure;
 mod erasures_http;
 pub mod events;
 mod iac;
+pub mod mcp;
 mod queries;
 pub mod query_cache;
 pub mod replay;
@@ -337,7 +339,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{project}/releases/{release}/sourcemaps/{*path}",
             axum::routing::put(sourcemaps::put).delete(sourcemaps::delete),
         );
-    let api = api.merge(sql::routes());
+    let api = api
+        .merge(sql::routes())
+        .merge(debug::routes())
+        .merge(mcp::routes());
     let api = api
         .merge(control::routes())
         .route_layer(middleware::from_fn_with_state(

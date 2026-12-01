@@ -25,6 +25,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "syn
 tracing.workspace = true
 turmeric-telemetry.workspace = true
 turmeric-control.workspace = true
+turmeric-derive.workspace = true
 turmeric-chaccess.workspace = true
 turmeric-objects.workspace = true
 turmeric-protocol.workspace = true

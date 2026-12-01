@@ -1,0 +1,544 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReproBundle",
+  "description": "Complete reproducible bug bundle (`spec/repro-bundle.schema.json`).",
+  "type": "object",
+  "properties": {
+    "actions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ReproAction"
+      }
+    },
+    "backend_traces": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DebugTraceSpan"
+      }
+    },
+    "environment": true,
+    "errors": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DebugError"
+      }
+    },
+    "exported_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "har": true,
+    "project_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "project_slug": {
+      "type": "string"
+    },
+    "replay_stream_path": {
+      "type": "string"
+    },
+    "repro_steps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "root_cause": {
+      "$ref": "#/$defs/RootCauseReport"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "session": {
+      "$ref": "#/$defs/DebugSessionSummary"
+    },
+    "vitals": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DebugVital"
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "exported_at",
+    "project_id",
+    "project_slug",
+    "session",
+    "environment",
+    "replay_stream_path",
+    "actions",
+    "har",
+    "errors",
+    "vitals",
+    "backend_traces",
+    "root_cause",
+    "repro_steps"
+  ],
+  "$defs": {
+    "CausalLink": {
+      "description": "One step in a causal chain from user action to root cause.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layer": {
+          "type": "string"
+        },
+        "trace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "layer",
+        "ts",
+        "description"
+      ]
+    },
+    "DebugError": {
+      "description": "One captured error or console entry (`turmeric.errors`).",
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": "string"
+        },
+        "error_type": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "level": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "raw_stack": {
+          "type": "string"
+        },
+        "release": {
+          "type": "string"
+        },
+        "symbolicated_stack": {
+          "type": "string"
+        },
+        "trace_id": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "url": {
+          "type": "string"
+        },
+        "uuid": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "uuid",
+        "ts",
+        "kind",
+        "level",
+        "error_type",
+        "message",
+        "raw_stack",
+        "symbolicated_stack",
+        "fingerprint",
+        "args",
+        "release",
+        "url",
+        "trace_id"
+      ]
+    },
+    "DebugSessionSummary": {
+      "description": "Aggregated session metadata (from `turmeric.sessions`).",
+      "type": "object",
+      "properties": {
+        "api_error_click_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "autocapture_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "console_error_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "dead_click_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "distinct_id": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "end": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "entry_url": {
+          "type": "string"
+        },
+        "error_click_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "error_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "event_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "exit_url": {
+          "type": "string"
+        },
+        "frustration_score": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "in_progress": {
+          "type": "boolean"
+        },
+        "network_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "network_error_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "notability": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pageview_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rageclick_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "replay_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "replay_chunks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "slow_click_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "start": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "worst_cls": {
+          "type": "number",
+          "format": "double"
+        },
+        "worst_inp": {
+          "type": "number",
+          "format": "double"
+        },
+        "worst_lcp": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "session_id",
+        "distinct_id",
+        "start",
+        "end",
+        "duration_ms",
+        "event_count",
+        "pageview_count",
+        "autocapture_count",
+        "error_count",
+        "console_error_count",
+        "network_count",
+        "network_error_count",
+        "frustration_score",
+        "notability",
+        "rageclick_count",
+        "dead_click_count",
+        "slow_click_count",
+        "error_click_count",
+        "api_error_click_count",
+        "worst_lcp",
+        "worst_inp",
+        "worst_cls",
+        "replay_chunks",
+        "replay_bytes",
+        "entry_url",
+        "exit_url",
+        "in_progress"
+      ]
+    },
+    "DebugTraceSpan": {
+      "description": "One backend OpenTelemetry span joined from `otel.otel_traces`.",
+      "type": "object",
+      "properties": {
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "duration_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "parent_span_id": {
+          "type": "string"
+        },
+        "service_name": {
+          "type": "string"
+        },
+        "span_id": {
+          "type": "string"
+        },
+        "span_kind": {
+          "type": "string"
+        },
+        "span_name": {
+          "type": "string"
+        },
+        "status_code": {
+          "type": "string"
+        },
+        "status_message": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "trace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "timestamp",
+        "trace_id",
+        "span_id",
+        "parent_span_id",
+        "service_name",
+        "span_name",
+        "span_kind",
+        "duration_ms",
+        "status_code",
+        "status_message",
+        "attributes"
+      ]
+    },
+    "DebugVital": {
+      "description": "One captured Web Vital / LoAF entry (`turmeric.vitals`).",
+      "type": "object",
+      "properties": {
+        "attribution": {
+          "type": "string"
+        },
+        "loaf_scripts": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "navigation_type": {
+          "type": "string"
+        },
+        "rating": {
+          "type": "string"
+        },
+        "release": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "url": {
+          "type": "string"
+        },
+        "uuid": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "value": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "uuid",
+        "ts",
+        "name",
+        "value",
+        "rating",
+        "navigation_type",
+        "attribution",
+        "loaf_scripts",
+        "url",
+        "release"
+      ]
+    },
+    "ReproAction": {
+      "description": "One reconstructed user interaction or navigation step.",
+      "type": "object",
+      "properties": {
+        "element_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "element_selector": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "type": "string"
+        },
+        "offset_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "step": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "trace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "step",
+        "offset_ms",
+        "ts",
+        "event",
+        "url"
+      ]
+    },
+    "RootCauseFinding": {
+      "description": "One diagnosed root-cause finding within a session.",
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "chain": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CausalLink"
+          }
+        },
+        "confidence": {
+          "type": "number",
+          "format": "float"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "category",
+        "confidence",
+        "summary",
+        "chain"
+      ]
+    },
+    "RootCauseReport": {
+      "description": "Full click-to-root-cause analysis for a session.",
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RootCauseFinding"
+          }
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "findings"
+      ]
+    }
+  }
+}

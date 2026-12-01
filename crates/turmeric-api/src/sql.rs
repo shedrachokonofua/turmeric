@@ -51,6 +51,63 @@ const MAX_CONCURRENT: usize = 16;
 
 static ADMISSION: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_CONCURRENT));
 
+/// Reusable entry point for the MCP `raw_sql` tool: applies the exact same
+/// authorization, restricted-access refusal, admission semaphore, statement
+/// validation, and ClickHouse `turmeric_ro` execution as `POST .../sql`.
+pub(crate) async fn execute_sql_json(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+    raw_sql: &str,
+) -> Result<Value, Problem> {
+    let project = state
+        .control
+        .resolve_project(project_id, principal, Role::Viewer, Scope::SqlRead)
+        .await?;
+    if principal.actor.access_subject().is_some() {
+        let access = state
+            .control
+            .resolve_effective_access(principal, project.id)
+            .await?;
+        if !matches!(access.scope, turmeric_query::EffectiveScope::Unrestricted) {
+            return Err(Problem::restricted_unavailable());
+        }
+    }
+    if raw_sql.len() > MAX_STATEMENT_BYTES {
+        return Err(Problem::bad_request(format!(
+            "sql must be at most {MAX_STATEMENT_BYTES} bytes"
+        )));
+    }
+    let trimmed = raw_sql.trim();
+    if trimmed.is_empty() {
+        return Err(Problem::bad_request("sql must not be empty"));
+    }
+    if !single_statement(trimmed) {
+        return Err(Problem::bad_request("sql must be a single statement"));
+    }
+    let reader = state.project_reader(&project.ch_project_id)?;
+    let started = Instant::now();
+    let permit = ADMISSION.try_acquire().map_err(|_| too_many())?;
+    let outcome = run(reader.client(), trimmed).await;
+    drop(permit);
+    match outcome {
+        Ok(result) => {
+            state.metrics.record_sql(started.elapsed(), "ok");
+            Ok(result)
+        }
+        Err(SqlFailure::ClickHouse(error)) => {
+            let class = classify(&error);
+            tracing::warn!(class = class.code, "mcp: raw sql refused by clickhouse");
+            state.metrics.record_sql(started.elapsed(), class.code);
+            Err(Problem::new(class.status, class.title, class.detail))
+        }
+        Err(SqlFailure::Problem(problem)) => {
+            state.metrics.record_sql(started.elapsed(), "query_failed");
+            Err(problem)
+        }
+    }
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/projects/{project}/sql", post(execute))
 }

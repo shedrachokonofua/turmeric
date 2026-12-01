@@ -93,6 +93,7 @@ tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 turmeric-chaccess = { path = "crates/turmeric-chaccess" }
 turmeric-control = { path = "crates/turmeric-control" }
+turmeric-derive = { path = "crates/turmeric-derive" }
 turmeric-api = { path = "crates/turmeric-api" }
 turmeric-ingest = { path = "crates/turmeric-ingest" }
 turmeric-objects = { path = "crates/turmeric-objects" }
