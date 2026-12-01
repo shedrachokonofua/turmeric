@@ -1,21 +1,24 @@
 //! Insight compilation. SQL text and parameter storage are immutable after
-//! compilation; execution must use the authenticated project's reader client.
-//! Definitions (virtual events, actions, property rules, lookup tables) are
-//! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
-//! single expansion path every insight kind shares.
+//! compilation; execution uses the trusted read capability the SQL was
+//! compiled against. Definitions (virtual events, actions, property rules,
+//! lookup tables) are resolved by [`crate::resolve`] and expanded here by
+//! [`compile_with`], the single expansion path every insight kind shares.
 use super::compile_common::{
     CompileContext, DateWindows, Parameter, bind, bind_sampling, bucket_key, date_windows,
     for_each_row, guarded_sql, result_too_large,
 };
+use super::policy_sql::{numeric, predicate_on};
 use super::result_budget::{BudgetError, ResultBudget, json_len, sampling_suffix};
 use serde::{Deserialize, Serialize};
 
+use crate::capability::{ReadBinding, ReadPlan, capability_mismatch};
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FunnelOrder, FunnelStep,
-    Funnels, Insight, InsightError, InsightKind, Math, PathCleaning, PathDirection, PathPoint,
-    Paths, PropertyFilter, RetentionEvent, Series, Trends,
+    Aggregation, ColumnSelector, DateRange, DurationUnit, FilterOperator, FilterSource,
+    FunnelOrder, FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PathCleaning,
+    PathDirection, PathPoint, Paths, PropertyFilter, ReadCapability, RetentionEvent, Series,
+    Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
@@ -76,12 +79,24 @@ impl Compiled {
         }
     }
 
-    /// Execute with the authenticated project's existing reader client and
-    /// keep only the result. The statement is unguarded and uses the reader's
-    /// own settings. See [`Compiled::execute_measured`].
+    fn binding(&self) -> &ReadBinding {
+        match self {
+            Self::Trends(compiled) => &compiled.binding,
+            Self::Funnels(compiled) => &compiled.binding,
+            Self::Paths(compiled) => &compiled.binding,
+            Self::Retention(compiled) => &compiled.binding,
+            Self::Stickiness(compiled) => &compiled.binding,
+            Self::Lifecycle(compiled) => &compiled.binding,
+        }
+    }
+
+    /// Execute with the trusted read capability the statement was compiled
+    /// against and keep only the result. The statement is unguarded and uses
+    /// the capability client's own settings. See
+    /// [`Compiled::execute_measured`].
     pub async fn execute(
         &self,
-        reader: &clickhouse::Client,
+        reader: &(dyn ReadCapability + Send + Sync),
     ) -> Result<QueryResult, clickhouse::error::Error> {
         self.execute_measured(reader, None, None, None, None)
             .await
@@ -113,13 +128,16 @@ impl Compiled {
     /// crossed the cap. `None` is the direct compiler path: no extra limit.
     pub async fn execute_measured(
         &self,
-        reader: &clickhouse::Client,
+        reader: &(dyn ReadCapability + Send + Sync),
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
         budget: Option<ResultBudget>,
     ) -> Result<Measured, clickhouse::error::Error> {
-        let mut reader = reader.clone();
+        if !self.binding().matches(reader) {
+            return Err(capability_mismatch());
+        }
+        let mut reader = reader.client().clone();
         if let Some(query_id) = query_id {
             reader = reader.with_setting("query_id", query_id);
         }
@@ -222,6 +240,7 @@ pub struct CompiledTrends {
     formula: Option<String>,
     compare_previous: bool,
     sampling: Option<crate::SamplingEstimate>,
+    binding: ReadBinding,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -1275,9 +1294,203 @@ fn unsupported(feature: &str) -> InsightError {
     }
 }
 
+/// Refuse a requested analysis that genuinely needs a hidden physical column.
+/// Hidden JSON keys are deliberately not checked: the restricted surface
+/// sanitizes both JSON documents, so the compiler's existing missing/null/
+/// negative semantics are the documented masked behavior. A hidden structural
+/// column is different: time, event name, identity, session, row UUID and the
+/// two JSON columns cannot be synthesized from safe values.
+fn require_visible_inputs(
+    insight: &Insight,
+    test_account_filters: &[PropertyFilter],
+    references: &References,
+    definitions: &Definitions,
+    derived: &derived::DerivedPlan,
+    read: &ReadPlan<'_>,
+) -> Result<(), InsightError> {
+    if read.restrictions().is_none() {
+        return Ok(());
+    }
+    let mut event_properties = false;
+    let mut person_properties = false;
+    let mut identity = false;
+    let mut uuid = false;
+    let mut session = false;
+
+    fn scan_filters(
+        filters: &[PropertyFilter],
+        event_properties: &mut bool,
+        person_properties: &mut bool,
+        identity: &mut bool,
+        uuid: &mut bool,
+    ) {
+        for filter in filters {
+            match filter.source {
+                FilterSource::Event => {
+                    if !filter.key.starts_with(crate::resolve::DERIVED_PREFIX) {
+                        *event_properties = true;
+                    }
+                }
+                FilterSource::Person => {
+                    *person_properties = true;
+                    *identity = true;
+                    *uuid = true;
+                }
+                FilterSource::Group => {}
+            }
+        }
+    }
+    scan_filters(
+        &insight.filters,
+        &mut event_properties,
+        &mut person_properties,
+        &mut identity,
+        &mut uuid,
+    );
+    if insight.bots != crate::BotHandling::Include {
+        event_properties = true;
+    }
+    if insight.filter_test_accounts {
+        scan_filters(
+            test_account_filters,
+            &mut event_properties,
+            &mut person_properties,
+            &mut identity,
+            &mut uuid,
+        );
+    }
+    if crate::SamplingEstimate::from_request(insight.sampling.as_ref()).is_some() {
+        identity = true;
+    }
+
+    match &insight.insight {
+        InsightKind::Trends(trends) => {
+            for series in &trends.series {
+                let (Series::Event { math, .. }
+                | Series::VirtualEvent { math, .. }
+                | Series::Action { math, .. }) = series;
+                match math {
+                    Math::UniquePersons => identity = true,
+                    Math::UniqueSessions => session = true,
+                    Math::Sum { key }
+                    | Math::Avg { key }
+                    | Math::Min { key }
+                    | Math::Max { key }
+                    | Math::Median { key }
+                    | Math::Percentile { key, .. }
+                    | Math::UniqueProperty { key } => {
+                        if !key.starts_with(crate::resolve::DERIVED_PREFIX) {
+                            event_properties = true;
+                        }
+                    }
+                    Math::Total => {}
+                }
+            }
+            if let Some(breakdown) = &trends.breakdown {
+                match breakdown {
+                    crate::Breakdown::Event { key } => {
+                        if !key.starts_with(crate::resolve::DERIVED_PREFIX) {
+                            event_properties = true;
+                        }
+                    }
+                    crate::Breakdown::Person { .. } => {
+                        person_properties = true;
+                        identity = true;
+                        uuid = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        InsightKind::Funnels(funnels) => {
+            identity = true;
+            uuid = true;
+            if let Some(held) = &funnels.hold_constant
+                && !held.key.starts_with(crate::resolve::DERIVED_PREFIX)
+            {
+                event_properties = true;
+            }
+            if let Some(breakdown) = &funnels.breakdown {
+                match breakdown {
+                    crate::Breakdown::Event { key } => {
+                        if !key.starts_with(crate::resolve::DERIVED_PREFIX) {
+                            event_properties = true;
+                        }
+                    }
+                    crate::Breakdown::Person { .. } => {
+                        person_properties = true;
+                        identity = true;
+                        uuid = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        InsightKind::Retention(_) | InsightKind::Stickiness(_) | InsightKind::Lifecycle(_) => {
+            identity = true;
+        }
+        InsightKind::Paths(_) => {
+            session = true;
+            uuid = true;
+            event_properties = true;
+        }
+    }
+
+    if derived.reads_event() {
+        event_properties = true;
+    }
+    if derived.reads_person() {
+        person_properties = true;
+        identity = true;
+        uuid = true;
+    }
+    for name in &references.virtual_events {
+        let Some(definition) = definitions.virtual_event(name) else {
+            continue;
+        };
+        for matcher in &definition.matchers {
+            scan_filters(
+                &matcher.filters,
+                &mut event_properties,
+                &mut person_properties,
+                &mut identity,
+                &mut uuid,
+            );
+        }
+    }
+
+    read.require_visible(
+        &[ColumnSelector::EventsTs, ColumnSelector::EventsEvent],
+        "this insight's time and event grouping",
+    )?;
+    if session {
+        read.require_visible(&[ColumnSelector::EventsSessionId], "distinct-session math")?;
+    }
+    if identity {
+        read.require_visible(&[ColumnSelector::EventsDistinctId], "identity resolution")?;
+    }
+    if uuid {
+        read.require_visible(
+            &[ColumnSelector::EventsUuid],
+            "the row order of this insight",
+        )?;
+    }
+    if event_properties {
+        read.require_visible(&[ColumnSelector::EventsProperties], "event property reads")?;
+    }
+    if person_properties {
+        read.require_visible(
+            &[ColumnSelector::EventsPersonProperties],
+            "person property reads and snapshots",
+        )?;
+    }
+    Ok(())
+}
+
 /// Compile without project definitions: any virtual event, action or derived
-/// property reference is an unknown-definition error. Callers holding a
-/// project's reader client use [`crate::compile_resolved`].
+/// property reference is an unknown-definition error. This is the explicit
+/// project-reader mapping; callers with a read capability use
+/// [`crate::compile_resolved`].
 pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compiled, InsightError> {
     compile_with(insight, context, Definitions::none())
 }
@@ -1292,41 +1505,99 @@ pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compile
 /// performs calendar arithmetic in the project's timezone.
 ///
 /// Expansion is compiler-owned: only closed expression grammar reaches SQL
-/// text and every name, key and value is a bound parameter.
+/// text and every name, key and value is a bound parameter. This entry uses
+/// the project-reader source mapping; [`compile_with_capability`] uses the
+/// trusted capability's mapping.
 pub fn compile_with(
     insight: &Insight,
     context: CompileContext<'_>,
     definitions: &Definitions,
 ) -> Result<Compiled, InsightError> {
+    let read = ReadPlan::project(context.project_id)?;
+    compile_with_read(insight, context, definitions, &read)
+}
+
+/// Compile against a trusted read capability's sources and restrictions.
+/// Callers holding only resolved definitions but no client use this when they
+/// must keep the effective access context. Resolution and execution use the
+/// same capability in [`crate::compile_resolved`].
+pub fn compile_with_capability(
+    insight: &Insight,
+    context: CompileContext<'_>,
+    definitions: &Definitions,
+    capability: &(dyn ReadCapability + Send + Sync),
+) -> Result<Compiled, InsightError> {
+    let read = ReadPlan::from_capability(capability, context.project_id)?;
+    compile_with_read(insight, context, definitions, &read)
+}
+
+pub(crate) fn compile_with_read(
+    insight: &Insight,
+    context: CompileContext<'_>,
+    definitions: &Definitions,
+    read: &ReadPlan<'_>,
+) -> Result<Compiled, InsightError> {
     crate::validate(insight)?;
-    let identity = context.validate()?;
+    let identity = context.validate(read)?;
     let references = References::of_insight(insight, context.test_account_filters)?;
     let plan = derived::DerivedPlan::build(&references, definitions)?;
+    require_visible_inputs(
+        insight,
+        context.test_account_filters,
+        &references,
+        definitions,
+        &plan,
+        read,
+    )?;
     match &insight.insight {
         InsightKind::Trends(trends) => {
-            compile_trends(insight, trends, context, identity, definitions, &plan)
+            compile_trends(insight, trends, context, identity, definitions, &plan, read)
                 .map(Compiled::Trends)
         }
-        InsightKind::Funnels(funnels) => {
-            compile_funnels(insight, funnels, context, identity, definitions, &plan)
-                .map(Compiled::Funnels)
-        }
+        InsightKind::Funnels(funnels) => compile_funnels(
+            insight,
+            funnels,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Funnels),
         InsightKind::Paths(paths) => {
-            compile_paths(insight, paths, context, identity, definitions, &plan)
+            compile_paths(insight, paths, context, identity, definitions, &plan, read)
                 .map(Compiled::Paths)
         }
-        InsightKind::Retention(retention) => {
-            compile_retention(insight, retention, context, identity, definitions, &plan)
-                .map(Compiled::Retention)
-        }
-        InsightKind::Stickiness(stickiness) => {
-            compile_stickiness(insight, stickiness, context, identity, definitions, &plan)
-                .map(Compiled::Stickiness)
-        }
-        InsightKind::Lifecycle(lifecycle) => {
-            compile_lifecycle(insight, lifecycle, context, identity, definitions, &plan)
-                .map(Compiled::Lifecycle)
-        }
+        InsightKind::Retention(retention) => compile_retention(
+            insight,
+            retention,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Retention),
+        InsightKind::Stickiness(stickiness) => compile_stickiness(
+            insight,
+            stickiness,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Stickiness),
+        InsightKind::Lifecycle(lifecycle) => compile_lifecycle(
+            insight,
+            lifecycle,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Lifecycle),
     }
 }
 
@@ -1337,6 +1608,7 @@ fn compile_trends(
     identity: String,
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
+    read: &ReadPlan<'_>,
 ) -> Result<CompiledTrends, InsightError> {
     let formula = trends
         .formula
@@ -1390,17 +1662,12 @@ fn compile_trends(
     let estimate = crate::SamplingEstimate::from_request(insight.sampling.as_ref());
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let sampled = estimate.is_some();
-    let source = plan.source(
-        &identity,
-        &mut parameters,
-        insight.sampling.as_ref(),
-        &context.leaf,
-    )?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), read)?;
     let filters = predicates(
         &insight.filters,
         &identity,
         insight.sampling.as_ref(),
-        &context.leaf,
+        read,
         &mut parameters,
     )?;
     let audience = audience(
@@ -1408,7 +1675,7 @@ fn compile_trends(
         context.test_account_filters,
         &identity,
         insight.sampling.as_ref(),
-        &context.leaf,
+        read,
         &mut parameters,
     )?;
     let filters = format!("{filters}{audience}");
@@ -1437,7 +1704,7 @@ fn compile_trends(
                             property,
                             &bound,
                             FilterSource::Event,
-                            context.leaf.stored(),
+                            read.property_access(),
                         )
                     ),
                     true,
@@ -1481,13 +1748,7 @@ fn compile_trends(
                 aggregation
             };
         let event_predicate = if is_virtual {
-            derived::matcher_predicate(
-                name,
-                definitions,
-                &identity,
-                &context.leaf,
-                &mut parameters,
-            )?
+            derived::matcher_predicate(name, definitions, &identity, &mut parameters, read)?
         } else {
             parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
             format!("event = {{event_{index}:String}}")
@@ -1511,9 +1772,8 @@ fn compile_trends(
                         until,
                         filters: &filters,
                         bucket: &bucket,
-                        leaf: &context.leaf,
                     }
-                    .render(&mut parameters)?,
+                    .render(read, &mut parameters)?,
                 );
             } else {
                 queries.push(format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE {event_predicate} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
@@ -1583,5 +1843,6 @@ fn compile_trends(
         formula: trends.formula.clone().filter(|_| formula.is_some()),
         compare_previous: trends.compare_previous,
         sampling: estimate,
+        binding: read.binding(),
     })
 }

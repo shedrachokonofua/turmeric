@@ -1,4 +1,3 @@
-//! Expansion of resolved definitions into SQL: derived event properties
 //! (property rules and lookup tables) and virtual event predicates.
 //!
 //! Every name, key and value is a bound parameter. Only the closed
@@ -9,7 +8,9 @@
 //! reads as an absent property.
 use chrono::DateTime;
 
-use super::{Parameter, bind, numeric, predicates};
+use super::{Parameter, bind, predicates};
+use crate::capability::ReadPlan;
+use crate::policy_sql::numeric;
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
@@ -32,6 +33,13 @@ impl Derived {
             Self::Lookup(table) => table.source.source == FilterSource::Person,
         }
     }
+
+    fn reads_event(&self) -> bool {
+        match self {
+            Self::Rule(rule) => expression_reads_event(&rule.expression),
+            Self::Lookup(table) => table.source.source == FilterSource::Event,
+        }
+    }
 }
 
 fn expression_reads_person(expression: &Expression) -> bool {
@@ -41,6 +49,17 @@ fn expression_reads_person(expression: &Expression) -> bool {
         Expression::Lower { value } => expression_reads_person(value),
         Expression::Add { left, right } => {
             expression_reads_person(left) || expression_reads_person(right)
+        }
+    }
+}
+
+fn expression_reads_event(expression: &Expression) -> bool {
+    match expression {
+        Expression::Literal { .. } => false,
+        Expression::Property { property, .. } => property.source == FilterSource::Event,
+        Expression::Lower { value } => expression_reads_event(value),
+        Expression::Add { left, right } => {
+            expression_reads_event(left) || expression_reads_event(right)
         }
     }
 }
@@ -76,6 +95,14 @@ impl DerivedPlan {
         Ok(Self { items })
     }
 
+    pub(super) fn reads_person(&self) -> bool {
+        self.items.iter().any(|(_, derived)| derived.reads_person())
+    }
+
+    pub(super) fn reads_event(&self) -> bool {
+        self.items.iter().any(|(_, derived)| derived.reads_event())
+    }
+
     /// The event source the query reads. Without derived references this is
     /// the plain guarded events source. Otherwise it is events with a
     /// `derived_properties` column; person sources join the latest nonempty
@@ -86,15 +113,15 @@ impl DerivedPlan {
         identity: &str,
         parameters: &mut Vec<(String, Parameter)>,
         sampling: Option<&crate::Sampling>,
-        leaf: &crate::ReadLeaf,
+        read: &ReadPlan<'_>,
     ) -> Result<String, InsightError> {
-        let events = Source::sampled_events(leaf, sampling, identity).render();
+        let events = Source::sampled_events(sampling, identity).render(read);
         if self.items.is_empty() {
             return Ok(events);
         }
         let mut from = format!("{events} AS base");
         if self.items.iter().any(|(_, derived)| derived.reads_person()) {
-            let snapshots = Source::sampled_events(leaf, sampling, identity).render();
+            let snapshots = Source::sampled_events(sampling, identity).render(read);
             from.push_str(&format!(" LEFT JOIN (SELECT {identity} AS dp_person, argMax(person_properties, tuple(ts, uuid)) AS dp_props FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY dp_person) AS dp ON {identity} = dp.dp_person"));
         }
         let mut fragments = Vec::with_capacity(self.items.len());
@@ -112,16 +139,12 @@ impl DerivedPlan {
                             detail,
                         }
                     })?;
-                    (
-                        expression(&rule.expression, parameters, leaf.stored())?,
-                        value_type,
-                    )
+                    (expression(&rule.expression, parameters, read)?, value_type)
                 }
                 Derived::Lookup(table) => {
                     let table_name = bind(parameters, Parameter::String(name.clone()));
-                    let rows = Source::lookup_rows(table_name).render();
-                    let key =
-                        property(&table.source, ValueType::String, parameters, leaf.stored())?;
+                    let rows = Source::lookup_rows(table_name).render(read);
+                    let key = property(&table.source, ValueType::String, parameters, read)?;
                     from.push_str(&format!(" LEFT JOIN (SELECT key AS dl{index}_key, value AS dl{index}_value FROM {rows}) AS dl{index} ON ifNull({key}, '') = dl{index}.dl{index}_key"));
                     (
                         lookup_value(&format!("dl{index}_value"), table.value_type),
@@ -157,7 +180,7 @@ fn fragment(name_json: &str, value: &str, value_type: ValueType) -> String {
 fn expression(
     expression_: &Expression,
     parameters: &mut Vec<(String, Parameter)>,
-    stored: bool,
+    read: &ReadPlan<'_>,
 ) -> Result<String, InsightError> {
     Ok(match expression_ {
         Expression::Literal { value } => match value {
@@ -174,14 +197,14 @@ fn expression(
         Expression::Property {
             property: source,
             value_type,
-        } => property(source, *value_type, parameters, stored)?,
+        } => property(source, *value_type, parameters, read)?,
         Expression::Lower { value } => {
-            format!("lowerUTF8({})", expression(value, parameters, stored)?)
+            format!("lowerUTF8({})", expression(value, parameters, read)?)
         }
         Expression::Add { left, right } => format!(
             "({} + {})",
-            expression(left, parameters, stored)?,
-            expression(right, parameters, stored)?
+            expression(left, parameters, read)?,
+            expression(right, parameters, read)?
         ),
     })
 }
@@ -191,7 +214,7 @@ fn property(
     source: &SourceProperty,
     value_type: ValueType,
     parameters: &mut Vec<(String, Parameter)>,
-    stored: bool,
+    read: &ReadPlan<'_>,
 ) -> Result<String, InsightError> {
     let json = match source.source {
         FilterSource::Event => "properties",
@@ -208,7 +231,13 @@ fn property(
     Ok(match value_type {
         ValueType::String => format!(
             "if(JSONType({json}, {key}) = 'String', {}, NULL)",
-            crate::materialized::string_expr(json, logical, &key, source.source, stored)
+            crate::materialized::string_expr(
+                json,
+                logical,
+                &key,
+                source.source,
+                read.property_access()
+            )
         ),
         ValueType::Number => numeric(json, &key),
         ValueType::Bool => {
@@ -216,8 +245,20 @@ fn property(
         }
         ValueType::DateTime => format!(
             "if(JSONType({json}, {key}) = 'String' AND parseDateTime64BestEffortOrNull({}, 3, 'UTC') IS NOT NULL, {}, NULL)",
-            crate::materialized::string_expr(json, logical, &key, source.source, stored),
-            crate::materialized::string_expr(json, logical, &key, source.source, stored)
+            crate::materialized::string_expr(
+                json,
+                logical,
+                &key,
+                source.source,
+                read.property_access()
+            ),
+            crate::materialized::string_expr(
+                json,
+                logical,
+                &key,
+                source.source,
+                read.property_access()
+            )
         ),
     })
 }
@@ -255,8 +296,8 @@ pub(super) fn matcher_predicate(
     name: &str,
     definitions: &Definitions,
     identity: &str,
-    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
+    read: &ReadPlan<'_>,
 ) -> Result<String, InsightError> {
     let definition =
         definitions
@@ -268,7 +309,7 @@ pub(super) fn matcher_predicate(
     let mut matchers = Vec::with_capacity(definition.matchers.len());
     for matcher in &definition.matchers {
         let event = bind(parameters, Parameter::String(matcher.event.clone()));
-        let filters = predicates(&matcher.filters, identity, None, leaf, parameters)?;
+        let filters = predicates(&matcher.filters, identity, None, read, parameters)?;
         matchers.push(format!("(event = {event}{filters})"));
     }
     Ok(format!("({})", matchers.join(" OR ")))

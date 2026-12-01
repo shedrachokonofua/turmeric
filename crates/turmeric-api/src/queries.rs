@@ -87,12 +87,8 @@ async fn submit(
         timezone: &details.settings.timezone,
         now,
         test_account_filters: &details.settings.test_account_filters,
-        leaf: reader
-            .events_view()
-            .map(turmeric_query::ReadLeaf::surface)
-            .unwrap_or_default(),
     };
-    if let Err(error) = compile_resolved(reader.client(), &insight, context).await {
+    if let Err(error) = compile_resolved(&reader, &insight, context).await {
         return match error {
             ResolveError::Insight(error) => Ok(insight_problem(&error)),
             ResolveError::ClickHouse(_) => Err(Problem::internal()),

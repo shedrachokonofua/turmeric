@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use turmeric_query::{
-    FunnelStepResult, Insight, LifecycleInterval, PathEdge, PathNode, QueryResult, RetentionCohort,
-    SamplingEstimate, SeriesResult, StickinessBucket, compile,
+    FunnelStepResult, Insight, LifecycleInterval, PathEdge, PathNode, ProjectReadCapability,
+    QueryResult, RetentionCohort, SamplingEstimate, SeriesResult, StickinessBucket, compile,
 };
 
 #[path = "support.rs"]
@@ -46,7 +46,6 @@ fn context(project: &str) -> turmeric_query::CompileContext<'_> {
         timezone: "UTC",
         now: "2026-06-04T00:00:00Z".parse().unwrap(),
         test_account_filters: &[],
-        leaf: Default::default(),
     }
 }
 
@@ -329,7 +328,7 @@ async fn insert(admin: &clickhouse::Client, rows: &[Seed]) {
     insert.end().await.unwrap();
 }
 
-async fn provision(admin: &clickhouse::Client, url: &str, id: &str) -> clickhouse::Client {
+async fn provision(admin: &clickhouse::Client, url: &str, id: &str) -> ProjectReadCapability {
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
         org_id: uuid::Uuid::new_v4(),
@@ -343,7 +342,10 @@ async fn provision(admin: &clickhouse::Client, url: &str, id: &str) -> clickhous
     let credentials = turmeric_chaccess::ensure_project(admin, &project)
         .await
         .unwrap();
-    turmeric_store::client(url, &credentials.user, &credentials.password)
+    ProjectReadCapability::new(
+        turmeric_store::client(url, &credentials.user, &credentials.password),
+        id.to_owned(),
+    )
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
@@ -462,7 +464,7 @@ fn estimate_of(result: &QueryResult) -> Option<&SamplingEstimate> {
     }
 }
 
-async fn run(insight: &Insight, project: &str, reader: &clickhouse::Client) -> QueryResult {
+async fn run(insight: &Insight, project: &str, reader: &ProjectReadCapability) -> QueryResult {
     compile(insight, context(project))
         .unwrap()
         .execute(reader)
@@ -965,13 +967,14 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     }
 
     // Project B never reaches A's reader, sampled or not.
-    let leaked = run(&with_factor(trends(), Some(FACTOR)), &other, &reader).await;
-    let QueryResult::Trends(leaked) = leaked else {
-        panic!("trends")
-    };
+    let error = compile(&with_factor(trends(), Some(FACTOR)), context(&other))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .expect_err("A's reader cannot execute project B's sampled SQL");
     assert!(
-        leaked.series.iter().all(|series| series.buckets.is_empty()),
-        "A's reader saw project B"
+        error.to_string().contains("different read capability"),
+        "{error}"
     );
 
     // B is sampled by its own keys: its one view counts only if B keeps p00.

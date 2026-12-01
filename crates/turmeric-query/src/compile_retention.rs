@@ -17,6 +17,7 @@ pub struct CompiledRetention {
     parameters: Vec<(String, Parameter)>,
     brackets: Vec<u32>,
     sampling: Option<crate::SamplingEstimate>,
+    binding: ReadBinding,
 }
 
 /// One compiled stickiness query. The interval count, including a partial
@@ -26,6 +27,7 @@ pub struct CompiledStickiness {
     sql: String,
     parameters: Vec<(String, Parameter)>,
     sampling: Option<crate::SamplingEstimate>,
+    binding: ReadBinding,
 }
 
 /// One compiled lifecycle query. Every interval that begins inside the window
@@ -35,6 +37,7 @@ pub struct CompiledLifecycle {
     sql: String,
     parameters: Vec<(String, Parameter)>,
     sampling: Option<crate::SamplingEstimate>,
+    binding: ReadBinding,
 }
 
 /// Cohorts ordered by their start. Bracket 0 is the start unit.
@@ -342,8 +345,8 @@ fn actor_query(
     event: &RetentionEvent,
     definitions: &Definitions,
     identity: &str,
-    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
+    read: &ReadPlan<'_>,
 ) -> Result<ActorQuery, InsightError> {
     match event {
         RetentionEvent::Event { name } => {
@@ -354,13 +357,20 @@ fn actor_query(
         }
         RetentionEvent::VirtualEvent { name } | RetentionEvent::Action { name } => {
             Ok(ActorQuery {
-                predicate: derived::matcher_predicate(name, definitions, identity, leaf, parameters)?,
+                predicate: derived::matcher_predicate(
+                    name,
+                    definitions,
+                    identity,
+                    parameters,
+                    read,
+                )?,
             })
         }
     }
 }
 
 fn base_parameters(project_id: &str, timezone: &str) -> Vec<(String, Parameter)> {
+
     vec![
         ("project".to_owned(), Parameter::String(project_id.to_owned())),
         (
@@ -480,6 +490,7 @@ fn compile_retention(
     identity: String,
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
+    read: &ReadPlan<'_>,
 ) -> Result<CompiledRetention, InsightError> {
     reject_common(insight)?;
     require_person(&retention.aggregation)?;
@@ -506,18 +517,42 @@ fn compile_retention(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let start = actor_query(&retention.start, definitions, &identity, &context.leaf, &mut parameters)?;
+    let start = actor_query(
+        &retention.start,
+        definitions,
+        &identity,
+        &mut parameters,
+        read,
+    )?;
     let returning = actor_query(
         &retention.returning,
         definitions,
         &identity,
-        &context.leaf,
+        &mut parameters,
+        read,
+    )?;
+    let filters = predicates(
+        &insight.filters,
+        &identity,
+        insight.sampling.as_ref(),
+        read,
         &mut parameters,
     )?;
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
-    let audience = audience(insight, context.test_account_filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
+    let source = plan.source(
+        &identity,
+        &mut parameters,
+        insight.sampling.as_ref(),
+        read,
+    )?;
+    let audience = audience(
+        insight,
+        context.test_account_filters,
+        &identity,
+        insight.sampling.as_ref(),
+        read,
+        &mut parameters,
+    )?;
     let filters = format!("{filters}{audience}");
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     let unit = CalendarUnit::from(retention.unit);
     let bucket = bucket_ms("ts", unit);
     let last = bucket_ms(&last_instant(&until), unit);
@@ -545,6 +580,7 @@ fn compile_retention(
         parameters,
         brackets: retention.brackets.clone(),
         sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
+        binding: read.binding(),
     })
 }
 
@@ -555,6 +591,7 @@ fn compile_stickiness(
     identity: String,
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
+    read: &ReadPlan<'_>,
 ) -> Result<CompiledStickiness, InsightError> {
     reject_common(insight)?;
     require_person(&stickiness.aggregation)?;
@@ -563,11 +600,35 @@ fn compile_stickiness(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let event = actor_query(&stickiness.event, definitions, &identity, &context.leaf, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
-    let audience = audience(insight, context.test_account_filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
+    let event = actor_query(
+        &stickiness.event,
+        definitions,
+        &identity,
+        &mut parameters,
+        read,
+    )?;
+    let filters = predicates(
+        &insight.filters,
+        &identity,
+        insight.sampling.as_ref(),
+        read,
+        &mut parameters,
+    )?;
+    let audience = audience(
+        insight,
+        context.test_account_filters,
+        &identity,
+        insight.sampling.as_ref(),
+        read,
+        &mut parameters,
+    )?;
     let filters = format!("{filters}{audience}");
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
+    let source = plan.source(
+        &identity,
+        &mut parameters,
+        insight.sampling.as_ref(),
+        read,
+    )?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
     // `intervals` counts every interval from the one holding `since` through the
@@ -589,6 +650,7 @@ fn compile_stickiness(
         sql,
         parameters,
         sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
+        binding: read.binding(),
     })
 }
 
@@ -599,6 +661,7 @@ fn compile_lifecycle(
     identity: String,
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
+    read: &ReadPlan<'_>,
 ) -> Result<CompiledLifecycle, InsightError> {
     reject_common(insight)?;
     require_person(&lifecycle.aggregation)?;
@@ -607,11 +670,35 @@ fn compile_lifecycle(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let event = actor_query(&lifecycle.event, definitions, &identity, &context.leaf, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
-    let audience = audience(insight, context.test_account_filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
+    let event = actor_query(
+        &lifecycle.event,
+        definitions,
+        &identity,
+        &mut parameters,
+        read,
+    )?;
+    let filters = predicates(
+        &insight.filters,
+        &identity,
+        insight.sampling.as_ref(),
+        read,
+        &mut parameters,
+    )?;
+    let audience = audience(
+        insight,
+        context.test_account_filters,
+        &identity,
+        insight.sampling.as_ref(),
+        read,
+        &mut parameters,
+    )?;
     let filters = format!("{filters}{audience}");
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
+    let source = plan.source(
+        &identity,
+        &mut parameters,
+        insight.sampling.as_ref(),
+        read,
+    )?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
     let window_start = bucket_ms(&zoned(&since), unit);
@@ -656,5 +743,6 @@ fn compile_lifecycle(
         sql,
         parameters,
         sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
+        binding: read.binding(),
     })
 }

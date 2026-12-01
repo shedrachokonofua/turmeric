@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use clickhouse::{Client, Row};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Connection as _;
 use turmeric_chaccess::{
@@ -195,6 +195,158 @@ fn cli_with(config: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         command.env(name, value);
     }
     command.output().unwrap()
+}
+
+/// One person/profile fixture row, written the way the store writes an event.
+#[derive(Serialize, clickhouse::Row)]
+struct ProfileEvent {
+    project_id: String,
+    #[serde(with = "clickhouse::serde::uuid")]
+    uuid: Uuid,
+    event: String,
+    distinct_id: String,
+    session_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    ts: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    client_ts: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    sent_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    received_at: chrono::DateTime<chrono::Utc>,
+    properties: String,
+    groups: BTreeMap<String, String>,
+    person_properties: String,
+    release: String,
+    trace_id: String,
+    span_id: String,
+    batch_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: chrono::DateTime<chrono::Utc>,
+}
+
+async fn insert_profile(
+    admin: &Client,
+    project: &str,
+    distinct_id: &str,
+    at: &str,
+    person: serde_json::Value,
+) {
+    let ts: chrono::DateTime<chrono::Utc> = at.parse().expect("profile timestamp");
+    let mut insert = admin
+        .insert_unescaped::<ProfileEvent>("turmeric.events")
+        .await
+        .expect("profile insert");
+    insert
+        .write(&ProfileEvent {
+            project_id: project.to_owned(),
+            uuid: Uuid::new_v4(),
+            event: "profile".into(),
+            distinct_id: distinct_id.into(),
+            session_id: format!("session-{distinct_id}"),
+            ts,
+            client_ts: ts,
+            sent_at: ts,
+            received_at: ts,
+            properties: json!({
+                "environment": "staging",
+                "secret-key": "hidden-profile",
+            })
+            .to_string(),
+            groups: BTreeMap::new(),
+            person_properties: person.to_string(),
+            release: "2.0.0".into(),
+            trace_id: String::new(),
+            span_id: String::new(),
+            batch_id: String::new(),
+            expire_at: "2099-01-01T00:00:00Z".parse().expect("profile retention"),
+        })
+        .await
+        .expect("profile row");
+    insert.end().await.expect("profile end");
+}
+
+async fn column_expression(admin: &Client, column: &str) -> String {
+    #[derive(Row, Deserialize)]
+    struct Expression {
+        expression: String,
+    }
+    admin
+        .query(
+            "SELECT default_expression AS expression FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name = ?",
+        )
+        .bind(column)
+        .fetch_one::<Expression>()
+        .await
+        .expect("sanitizer expression")
+        .expression
+}
+
+async fn column_comment(admin: &Client, column: &str) -> String {
+    #[derive(Row, Deserialize)]
+    struct Comment {
+        comment: String,
+    }
+    admin
+        .query(
+            "SELECT comment FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name = ?",
+        )
+        .bind(column)
+        .fetch_one::<Comment>()
+        .await
+        .expect("sanitizer comment")
+        .comment
+}
+
+/// The real pre-upgrade person expression: the current expression without the
+/// latest-profile nonemptiness marker.
+fn without_snapshot_presence(expression: &str) -> String {
+    let prefix_end = expression
+        .find(", arrayStringConcat")
+        .expect("person sanitizer expression shape");
+    expression.replacen(&expression[..prefix_end], "concat('{'", 1)
+}
+
+async fn latest_profile(admin: &Client, project: &str, column: &str, distinct_id: &str) -> String {
+    #[derive(Row, Deserialize)]
+    struct Value {
+        value: String,
+    }
+    admin
+        .query(&format!(
+            "SELECT {column} AS value FROM turmeric.events \
+             WHERE project_id = ? AND distinct_id = ? ORDER BY ts DESC, uuid DESC LIMIT 1"
+        ))
+        .bind(project)
+        .bind(distinct_id)
+        .fetch_one::<Value>()
+        .await
+        .expect("stored sanitized profile")
+        .value
+}
+
+async fn restricted_latest_profile(
+    capability: &turmeric_chaccess::ReadCapability,
+    source: &str,
+    distinct_id: &str,
+) -> String {
+    #[derive(Row, Deserialize)]
+    struct Profile {
+        profile: String,
+    }
+    capability
+        .client()
+        .query(&format!(
+            "SELECT argMax(person_properties, tuple(ts, uuid)) AS profile \
+             FROM {source} WHERE distinct_id = ? AND person_properties != '{{}}'"
+        ))
+        .bind(distinct_id)
+        .fetch_one::<Profile>()
+        .await
+        .expect("restricted latest profile")
+        .profile
 }
 async fn restricted_count(capability: &turmeric_chaccess::ReadCapability, source: &str) -> u64 {
     capability
@@ -473,7 +625,11 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         .update_access_policy(
             project_a.id,
             policy.id,
-            policy_value("staging", &["event.secret-key"], &["events.release"]),
+            policy_value(
+                "staging",
+                &["event.secret-key", "person.ssn"],
+                &["events.release"],
+            ),
             &Actor::Platform,
         )
         .await
@@ -539,6 +695,38 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     assert!(state.project_reader(ch).is_ok());
     std::fs::write(&manifest, &revised_bytes).unwrap();
 
+    // The pruned production surface's spend stays recorded in production.
+    // This test owns a temporary fixture, so release it before the upgrade
+    // scenarios to start from known capacity.
+    release_test_materializations(&admin, &descriptor.user)
+        .await
+        .expect("release the pruned surface ledger");
+
+    // A provisioner sanitizer upgrade is re-asserted in place before the
+    // rotation below: the published surface keeps its name and descriptor,
+    // and `--rotate` must not fail on the older expression or replace it.
+    let surface_suffix = revised_descriptor
+        .user
+        .strip_prefix("turmeric_r_")
+        .expect("surface prefix");
+    let sanitizer = format!("trp_{surface_suffix}_p");
+    admin
+        .query(&format!(
+            "ALTER TABLE turmeric.events MODIFY COLUMN {sanitizer} String \
+             MATERIALIZED '{{}}' COMMENT 'turmeric-restricted:{}:previous'",
+            revised_descriptor.user
+        ))
+        .execute()
+        .await
+        .expect("simulate the previous sanitizer expression");
+    assert!(
+        restricted_descriptor(&admin, &project_a, &revised_access)
+            .await
+            .expect("verify the stale surface")
+            .is_none(),
+        "the stale sanitizer expression is not ready"
+    );
+
     // Rotation replaces both the project-reader and restricted passwords and
     // the same mounted factory observes them.
     let before_rotation = ReaderManifest::load(&manifest).expect("pre-rotation manifest");
@@ -572,10 +760,441 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         .capability(&project_a, &revised_access, Some(&rotated_descriptor))
         .expect("rotated capability");
     assert_safe_reads(&rotated_capability, &rotated_descriptor, 1).await;
+    assert_eq!(
+        rotated_descriptor.user, revised_descriptor.user,
+        "the in-place upgrade keeps the surface name"
+    );
+    #[derive(Row, Deserialize)]
+    struct SanitizerState {
+        default_kind: String,
+        comment: String,
+    }
+    let sanitizer_state: SanitizerState = admin
+        .query(
+            "SELECT default_kind, comment FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name = ?",
+        )
+        .bind(&sanitizer)
+        .fetch_one()
+        .await
+        .expect("the upgraded sanitizer column");
+    assert_eq!(sanitizer_state.default_kind, "MATERIALIZED");
+    assert!(
+        sanitizer_state.comment.ends_with(":ready"),
+        "the upgraded sanitizer is ready: {}",
+        sanitizer_state.comment
+    );
     assert!(
         revised_capability.check(&revised_access).is_err(),
         "a rotated document invalidates the already-issued client"
     );
+
+    // A sanitizer expression change keeps the native surface and credential
+    // but advances the enforcement revision. Simulate a real pre-upgrade
+    // surface: the previous person expression is already materialized into
+    // the profile parts inserted below, so MODIFY COLUMN alone would not
+    // recompute them. Helen's newest profile hides every key; Iris's newest
+    // profile is raw empty, so the documented nonempty fallback applies.
+    let person_sanitizer = format!("trp_{surface_suffix}_pp");
+    let current_person_expression = column_expression(&admin, &person_sanitizer).await;
+    let previous_person_expression = without_snapshot_presence(&current_person_expression);
+    admin
+        .query(&format!(
+            "ALTER TABLE turmeric.events MODIFY COLUMN {person_sanitizer} String \
+             MATERIALIZED {previous_person_expression} COMMENT 'turmeric-restricted:{}:previous'",
+            rotated_descriptor.user
+        ))
+        .execute()
+        .await
+        .expect("simulate the previous person sanitizer expression");
+    insert_profile(
+        &admin,
+        ch,
+        "sync-helen",
+        "2026-11-01T11:00:00Z",
+        json!({"plan": "pro"}),
+    )
+    .await;
+    insert_profile(
+        &admin,
+        ch,
+        "sync-helen",
+        "2026-11-01T13:00:00Z",
+        json!({"ssn": "SSN-H"}),
+    )
+    .await;
+    insert_profile(
+        &admin,
+        ch,
+        "sync-iris",
+        "2026-11-01T13:30:00Z",
+        json!({"plan": "free"}),
+    )
+    .await;
+    insert_profile(&admin, ch, "sync-iris", "2026-11-01T14:00:00Z", json!({})).await;
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-helen").await,
+        "{}",
+        "the previous expression stored no nonempty marker for a hidden-only profile"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-iris").await,
+        "{}",
+        "a raw empty profile stores exactly the empty document"
+    );
+
+    // A real pre-upgrade manifest carries enforcement revision 5. It loads
+    // and keeps the credential, but publishes no ready descriptor: the stored
+    // person values were computed by the previous expression.
+    let current_document = String::from_utf8(std::fs::read(&manifest).expect("current document"))
+        .expect("utf8 document");
+    let pre_upgrade_document = current_document.replace(
+        &format!("\"schema_revision\":{RESTRICTED_SCHEMA_REVISION},"),
+        "\"schema_revision\":5,",
+    );
+    assert_ne!(pre_upgrade_document, current_document);
+    std::fs::write(&manifest, &pre_upgrade_document).expect("pre-upgrade document");
+    let legacy = ReaderManifest::load(&manifest).expect("pre-upgrade document loads");
+    assert!(
+        legacy
+            .restricted_password_for_surface(ch, &rotated_descriptor.user)
+            .is_some(),
+        "the pre-upgrade entry keeps the surface's password"
+    );
+    assert!(
+        factory.published_descriptor(ch, &revised_access).is_none(),
+        "a pre-upgrade entry never publishes a ready descriptor"
+    );
+    assert!(
+        restricted_descriptor(&admin, &project_a, &revised_access)
+            .await
+            .expect("verify the pre-upgrade surface")
+            .is_none(),
+        "a changed expression is not ready before its backfill"
+    );
+    let refusal = state
+        .read_capability(&project_a, &principal)
+        .await
+        .expect_err("the API refuses the pre-upgrade document");
+    assert_eq!(refusal.status_code().as_u16(), 503);
+
+    // The required backfill also pays for a full-table rewrite. Exhaust the
+    // rolling ledger and the sync refuses before touching the column; the
+    // pre-upgrade manifest, credential and stored values stay unchanged.
+    admin
+        .query(
+            "INSERT INTO turmeric_internal.sanitizer_materializations \
+             (project_id, surface, at) VALUES (?, ?, now())",
+        )
+        .bind(ch)
+        .bind(&rotated_descriptor.user)
+        .execute()
+        .await
+        .expect("fill the project's materialization budget");
+    let refused = cli(&config.0, &routine);
+    assert!(
+        !refused.status.success(),
+        "the capacity-limited sync must refuse"
+    );
+    let refused_text = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_text.contains("sanitizer materialization budget exhausted"),
+        "{refused_text}"
+    );
+    assert_eq!(
+        std::fs::read(&manifest).expect("refused manifest bytes"),
+        pre_upgrade_document.as_bytes(),
+        "a refused sync does not republish a descriptor"
+    );
+    assert_eq!(
+        column_expression(&admin, &person_sanitizer).await,
+        previous_person_expression,
+        "a refused sync rewrites nothing"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-helen").await,
+        "{}",
+        "the refused sync leaves the previous stored values"
+    );
+
+    // With room in the ledger, the same routine sync backfills every part,
+    // republishes the current enforcement revision and keeps the credential.
+    release_test_materializations(&admin, &rotated_descriptor.user)
+        .await
+        .expect("release the fixture's exhausted budget");
+    let before_upgrade = ReaderManifest::load(&manifest).expect("document before the upgrade");
+    succeeded(&cli(&config.0, &routine));
+    let upgraded = ReaderManifest::load(&manifest).expect("upgraded manifest");
+    assert_eq!(
+        upgraded.restricted_password_for_surface(ch, &rotated_descriptor.user),
+        before_upgrade.restricted_password_for_surface(ch, &rotated_descriptor.user),
+        "an expression backfill rewrites no credential"
+    );
+    let upgraded_descriptor =
+        restricted_descriptor_present(&control, &admin, &project_a, member.id).await;
+    assert_eq!(upgraded_descriptor.user, rotated_descriptor.user);
+    assert_eq!(
+        upgraded_descriptor.schema_revision,
+        RESTRICTED_SCHEMA_REVISION
+    );
+    assert!(
+        upgraded
+            .restricted_descriptors(ch)
+            .iter()
+            .any(|descriptor| descriptor.schema_revision == RESTRICTED_SCHEMA_REVISION),
+        "the republished entry carries the current enforcement revision"
+    );
+    assert_eq!(
+        column_expression(&admin, &person_sanitizer).await,
+        current_person_expression,
+        "the ready column carries the current expression"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-helen").await,
+        "{ }",
+        "the current expression keeps a nonempty marker for a hidden-only profile"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-iris").await,
+        "{}",
+        "a raw empty profile still stores the empty document"
+    );
+    let upgraded_capability = factory
+        .capability(&project_a, &revised_access, Some(&upgraded_descriptor))
+        .expect("the upgraded surface stays selectable");
+    assert_safe_reads(&upgraded_capability, &upgraded_descriptor, 5).await;
+    let helen = restricted_latest_profile(
+        &upgraded_capability,
+        &upgraded_descriptor.sources.events,
+        "sync-helen",
+    )
+    .await;
+    assert!(
+        !helen.contains("plan") && !helen.contains("SSN-"),
+        "the newest hidden-only profile wins without exposing the hidden key: {helen}"
+    );
+    let iris = restricted_latest_profile(
+        &upgraded_capability,
+        &upgraded_descriptor.sources.events,
+        "sync-iris",
+    )
+    .await;
+    assert!(
+        iris.contains("\"plan\":\"free\"") && !iris.contains("SSN-"),
+        "a raw empty newest profile still falls back to the older visible profile: {iris}"
+    );
+
+    // The interrupted rewrite must be reachable as a FIRST upgrade: the
+    // pending marker is written and the ledger charged while the persisted
+    // values still come from the previous expression and the legacy
+    // revision-5 mount is the only document. Re-drift the person sanitizer,
+    // seed a second pre-upgrade profile pair and mount the legacy document.
+    let ready_comment = column_comment(&admin, &person_sanitizer).await;
+    let pending_comment = ready_comment
+        .strip_suffix(":ready")
+        .expect("ready sanitizer comment");
+    admin
+        .query(&format!(
+            "ALTER TABLE turmeric.events MODIFY COLUMN {person_sanitizer} String \
+             MATERIALIZED {previous_person_expression} COMMENT 'turmeric-restricted:{}:previous'",
+            rotated_descriptor.user
+        ))
+        .execute()
+        .await
+        .expect("re-drift the person sanitizer to the previous expression");
+    insert_profile(
+        &admin,
+        ch,
+        "sync-helen2",
+        "2026-11-02T11:00:00Z",
+        json!({"plan": "pro"}),
+    )
+    .await;
+    insert_profile(
+        &admin,
+        ch,
+        "sync-helen2",
+        "2026-11-02T13:00:00Z",
+        json!({"ssn": "SSN-H2"}),
+    )
+    .await;
+    insert_profile(
+        &admin,
+        ch,
+        "sync-iris2",
+        "2026-11-02T13:30:00Z",
+        json!({"plan": "free"}),
+    )
+    .await;
+    insert_profile(&admin, ch, "sync-iris2", "2026-11-02T14:00:00Z", json!({})).await;
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-helen2").await,
+        "{}",
+        "the previous expression again stores no nonempty marker"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-iris2").await,
+        "{}",
+        "a raw empty profile again stores the empty document"
+    );
+    let upgraded_document = String::from_utf8(std::fs::read(&manifest).expect("upgraded document"))
+        .expect("utf8 document");
+    let legacy_again = upgraded_document.replace(
+        &format!("\"schema_revision\":{RESTRICTED_SCHEMA_REVISION},"),
+        "\"schema_revision\":5,",
+    );
+    assert_ne!(legacy_again, upgraded_document);
+    std::fs::write(&manifest, &legacy_again).expect("second pre-upgrade document");
+    assert!(
+        factory.published_descriptor(ch, &revised_access).is_none(),
+        "the legacy revision again publishes no ready descriptor"
+    );
+
+    // The interrupted first upgrade: the attempt paid the ledger, applied the
+    // current expression with its exact pending marker, and stopped before
+    // the backfill. Existing parts keep the previous expression's values,
+    // so nothing current can be served from this surface yet.
+    admin
+        .query(&format!(
+            "ALTER TABLE turmeric.events MODIFY COLUMN {person_sanitizer} String \
+             MATERIALIZED {current_person_expression} COMMENT '{pending_comment}'"
+        ))
+        .execute()
+        .await
+        .expect("simulate the interrupted first person backfill");
+    admin
+        .query(
+            "INSERT INTO turmeric_internal.sanitizer_materializations \
+             (project_id, surface, at) VALUES (?, ?, now())",
+        )
+        .bind(ch)
+        .bind(&rotated_descriptor.user)
+        .execute()
+        .await
+        .expect("record the interrupted attempt's reservation");
+    admin
+        .query(
+            "INSERT INTO turmeric_internal.sanitizer_materializations \
+             (project_id, surface, at) SELECT ?, ?, now() FROM numbers(3)",
+        )
+        .bind(ch)
+        .bind(&rotated_descriptor.user)
+        .execute()
+        .await
+        .expect("exhaust the rest of the project's budget");
+    let reserved: u64 = admin
+        .query(
+            "SELECT count() AS n FROM turmeric_internal.sanitizer_materializations \
+             WHERE project_id = ? AND surface = ?",
+        )
+        .bind(ch)
+        .bind(&rotated_descriptor.user)
+        .fetch_one::<Count>()
+        .await
+        .expect("ledger rows while the upgrade is pending")
+        .n;
+    assert!(
+        reserved >= 4,
+        "the project's budget is exhausted: {reserved}"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-helen2").await,
+        "{}",
+        "the interrupted rewrite backfills nothing yet"
+    );
+    assert_eq!(
+        std::fs::read(&manifest).expect("pending manifest bytes"),
+        legacy_again.as_bytes(),
+        "the interrupted upgrade never republished a descriptor"
+    );
+    assert!(
+        restricted_descriptor(&admin, &project_a, &revised_access)
+            .await
+            .expect("verify the pending surface")
+            .is_none(),
+        "a pending expression is not ready"
+    );
+    let pending_refusal = state
+        .read_capability(&project_a, &principal)
+        .await
+        .expect_err("the API refuses the pending pre-upgrade document");
+    assert_eq!(pending_refusal.status_code().as_u16(), 503);
+    assert!(
+        state.project_reader(ch).is_ok(),
+        "the refusal is not a missing project fallback"
+    );
+    let pending_password = ReaderManifest::load(&manifest)
+        .expect("pending document loads")
+        .restricted_password_for_surface(ch, &rotated_descriptor.user)
+        .unwrap()
+        .to_owned();
+
+    // Resume against the reservation the interrupted attempt already made:
+    // the ledger is exhausted, so a second charge would refuse. The resume
+    // backfills every part, republishes the current revision and keeps the
+    // native surface and credential.
+    succeeded(&cli(&config.0, &routine));
+    let after_resume: u64 = admin
+        .query(
+            "SELECT count() AS n FROM turmeric_internal.sanitizer_materializations \
+             WHERE project_id = ? AND surface = ?",
+        )
+        .bind(ch)
+        .bind(&rotated_descriptor.user)
+        .fetch_one::<Count>()
+        .await
+        .expect("ledger rows after the resumed upgrade")
+        .n;
+    assert_eq!(
+        after_resume, reserved,
+        "the resumed rewrite charges no second materialization"
+    );
+    let resumed = restricted_descriptor_present(&control, &admin, &project_a, member.id).await;
+    assert_eq!(resumed.schema_revision, RESTRICTED_SCHEMA_REVISION);
+    assert_eq!(
+        resumed.user, rotated_descriptor.user,
+        "the resumed upgrade keeps the native surface"
+    );
+    assert_eq!(
+        ReaderManifest::load(&manifest)
+            .expect("resumed manifest")
+            .restricted_password_for_surface(ch, &rotated_descriptor.user),
+        Some(pending_password.as_str()),
+        "the resumed upgrade rewrites no credential"
+    );
+    assert_eq!(
+        column_comment(&admin, &person_sanitizer).await,
+        ready_comment,
+        "the interrupted first upgrade resumes and becomes ready"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-helen2").await,
+        "{ }",
+        "the current expression keeps a nonempty marker for a hidden-only profile"
+    );
+    assert_eq!(
+        latest_profile(&admin, ch, &person_sanitizer, "sync-iris2").await,
+        "{}",
+        "a raw empty profile still stores the empty document"
+    );
+    assert_safe_reads(&upgraded_capability, &resumed, 9).await;
+    let helen2 =
+        restricted_latest_profile(&upgraded_capability, &resumed.sources.events, "sync-helen2")
+            .await;
+    assert!(
+        !helen2.contains("plan") && !helen2.contains("SSN-"),
+        "the newest hidden-only profile wins without exposing the hidden key: {helen2}"
+    );
+    let iris2 =
+        restricted_latest_profile(&upgraded_capability, &resumed.sources.events, "sync-iris2")
+            .await;
+    assert!(
+        iris2.contains("\"plan\":\"free\"") && !iris2.contains("SSN-"),
+        "a raw empty newest profile still falls back to the older visible profile: {iris2}"
+    );
+    release_test_materializations(&admin, &rotated_descriptor.user)
+        .await
+        .expect("refund the resumed ledger");
 
     // A missing enforcement object makes the surface unready. The canonical
     // path has no descriptor to hand the factory, so no restricted read is
@@ -609,7 +1228,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     let repaired_capability = factory
         .capability(&project_a, &revised_access, Some(&ready))
         .expect("repaired capability");
-    assert_safe_reads(&repaired_capability, &ready, 1).await;
+    assert_safe_reads(&repaired_capability, &ready, 9).await;
 
     // An unrelated project keeps working while the first project's credential
     // is replaced, removed or malformed.
@@ -722,7 +1341,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     let cutover_capability = cutover_factory
         .capability(&project_a, &cutover_access, Some(&cutover_descriptor))
         .expect("cutover capability");
-    assert_safe_reads(&cutover_capability, &cutover_descriptor, 1).await;
+    assert_safe_reads(&cutover_capability, &cutover_descriptor, 9).await;
 
     // The pre-cutover project credential is retired by the same rotation.
     let stale = factory

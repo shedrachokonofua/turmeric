@@ -265,7 +265,7 @@ fn count_of(source: &str, name: &str) -> Insight {
 
 /// Compiles through the mirrors with `reader`, then executes on it.
 async fn trends(
-    reader: &Client,
+    reader: &turmeric_chaccess::ReadCapability,
     project: &str,
     insight: &Insight,
 ) -> Result<TrendsResult, ResolveError> {
@@ -274,7 +274,6 @@ async fn trends(
         timezone: "Europe/Berlin",
         now: Utc::now(),
         test_account_filters: &[],
-        leaf: Default::default(),
     };
     let compiled = compile_resolved(reader, insight, context).await?;
     let QueryResult::Trends(result) = compiled.execute(reader).await? else {
@@ -284,7 +283,11 @@ async fn trends(
 }
 
 /// The typed definition error a query fails with.
-async fn failure(reader: &Client, project: &str, insight: Insight) -> InsightError {
+async fn failure(
+    reader: &turmeric_chaccess::ReadCapability,
+    project: &str,
+    insight: Insight,
+) -> InsightError {
     match trends(reader, project, &insight).await {
         Err(ResolveError::Insight(error)) => error,
         other => panic!("expected a typed definition error, got {other:?}"),
@@ -332,7 +335,12 @@ fn expected(pairs: &[(&str, f64)]) -> Vec<(String, f64)> {
     rows
 }
 
-async fn check(reader: &Client, project: &str, insight: Insight, pairs: &[(&str, f64)]) {
+async fn check(
+    reader: &turmeric_chaccess::ReadCapability,
+    project: &str,
+    insight: Insight,
+    pairs: &[(&str, f64)],
+) {
     let result = trends(reader, project, &insight)
         .await
         .unwrap_or_else(|error| panic!("trends query failed: {error:?}"));
@@ -528,7 +536,7 @@ async fn define_b(h: &Harness, b: &Tenant) {
 }
 
 /// Exact results for project A's definitions over its seeded events.
-async fn assert_project_a(reader: &Client, project: &str) {
+async fn assert_project_a(reader: &turmeric_chaccess::ReadCapability, project: &str) {
     check(
         reader,
         project,
@@ -651,7 +659,7 @@ async fn assert_project_a(reader: &Client, project: &str) {
 }
 
 /// Exact results for project B's same-named definitions.
-async fn assert_project_b(reader: &Client, project: &str) {
+async fn assert_project_b(reader: &turmeric_chaccess::ReadCapability, project: &str) {
     check(
         reader,
         project,
@@ -739,8 +747,14 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     seed(&h.admin, &b.ch, &project_b_events()).await;
     assert_eq!(stored_events(&h.admin, &a.ch).await, 8);
     assert_eq!(stored_events(&h.admin, &b.ch).await, 4);
-    check(&reader_a, &a.ch, count_of("event", "click"), &[("-", 3.0)]).await;
-    let error = failure(&reader_a, &a.ch, count_of("action", "buy_click")).await;
+    check(
+        &capability_a,
+        &a.ch,
+        count_of("event", "click"),
+        &[("-", 3.0)],
+    )
+    .await;
+    let error = failure(&capability_a, &a.ch, count_of("action", "buy_click")).await;
     assert!(
         matches!(error, InsightError::UnknownDefinition { .. }),
         "{error:?}"
@@ -749,21 +763,21 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     // The API stores the definitions; the worker has not run, so the mirrors
     // still hold nothing for project A.
     define_a(&h, &a).await;
-    let error = failure(&reader_a, &a.ch, count_of("action", "buy_click")).await;
+    let error = failure(&capability_a, &a.ch, count_of("action", "buy_click")).await;
     assert!(
         matches!(error, InsightError::UnknownDefinition { .. }),
         "{error:?}"
     );
     h.reconcile().await;
-    assert_project_a(&reader_a, &a.ch).await;
+    assert_project_a(&capability_a, &a.ch).await;
 
     // B's same-named definitions never apply to A, and A-only names are unknown
     // to B.
     define_b(&h, &b).await;
     h.reconcile().await;
-    assert_project_b(&reader_b, &b.ch).await;
-    assert_project_a(&reader_a, &a.ch).await;
-    let error = failure(&reader_b, &b.ch, count_of("virtual_event", "pro_or_us")).await;
+    assert_project_b(&capability_b, &b.ch).await;
+    assert_project_a(&capability_a, &a.ch).await;
+    let error = failure(&capability_b, &b.ch, count_of("virtual_event", "pro_or_us")).await;
     assert!(
         matches!(error, InsightError::UnknownDefinition { .. }),
         "{error:?}"
@@ -780,7 +794,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     ]});
     update(&h, &a, "virtual-events", "buy_click", changed, json!({}), 2).await;
     check(
-        &reader_a,
+        &capability_a,
         &a.ch,
         count_of("action", "buy_click"),
         &[("-", 2.0)],
@@ -788,7 +802,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     .await;
     h.reconcile().await;
     check(
-        &reader_a,
+        &capability_a,
         &a.ch,
         count_of("action", "buy_click"),
         &[("-", 1.0)],
@@ -800,9 +814,9 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         Some(by_event("derived:country_name")),
     );
     let rows = [("(missing)", 2.0), ("Germany", 1.0), ("USA", 2.0)];
-    check(&reader_a, &a.ch, by_name, &rows).await;
+    check(&capability_a, &a.ch, by_name, &rows).await;
     check(
-        &reader_a,
+        &capability_a,
         &a.ch,
         count_of("virtual_event", "pro_or_us"),
         &[("-", 4.0)],
@@ -828,7 +842,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         json!([]),
         Some(by_event("derived:country_name")),
     );
-    let error = failure(&reader_a, &a.ch, ambiguous).await;
+    let error = failure(&capability_a, &a.ch, ambiguous).await;
     assert!(
         matches!(error, InsightError::AmbiguousDefinition { .. }),
         "{error:?}"
@@ -841,7 +855,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         Some(by_event("derived:country_name")),
     );
     let rows = [("(missing)", 2.0), ("Germany", 1.0), ("USA", 2.0)];
-    check(&reader_a, &a.ch, restored, &rows).await;
+    check(&capability_a, &a.ch, restored, &rows).await;
 
     // Rejected documents answer problem+json and store nothing.
     let rejected = [
@@ -894,7 +908,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     // Deletion: the tombstone is visible only after the worker's poll.
     remove(&h, &a, "virtual-events", "buy_click").await;
     check(
-        &reader_a,
+        &capability_a,
         &a.ch,
         count_of("action", "buy_click"),
         &[("-", 1.0)],
@@ -902,16 +916,16 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     .await;
     h.reconcile().await;
     for kind in ["action", "virtual_event"] {
-        let error = failure(&reader_a, &a.ch, count_of(kind, "buy_click")).await;
+        let error = failure(&capability_a, &a.ch, count_of(kind, "buy_click")).await;
         assert!(
             matches!(error, InsightError::DeletedDefinition { .. }),
             "{kind}: {error:?}"
         );
     }
     // B's same-named definition is untouched by A's deletion.
-    assert_project_b(&reader_b, &b.ch).await;
+    assert_project_b(&capability_b, &b.ch).await;
     check(
-        &reader_a,
+        &capability_a,
         &a.ch,
         count_of("virtual_event", "pro_or_us"),
         &[("-", 4.0)],
@@ -924,7 +938,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     store(&h, &a, "virtual-events", "buy_click", revived, json!({}), 4).await;
     h.reconcile().await;
     check(
-        &reader_a,
+        &capability_a,
         &a.ch,
         count_of("action", "buy_click"),
         &[("-", 2.0)],
@@ -940,7 +954,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         json!([]),
         None,
     );
-    let error = failure(&reader_a, &a.ch, score).await;
+    let error = failure(&capability_a, &a.ch, score).await;
     assert!(
         matches!(error, InsightError::DeletedDefinition { .. }),
         "{error:?}"
@@ -950,7 +964,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         json!([]),
         None,
     );
-    let error = failure(&reader_a, &a.ch, seats).await;
+    let error = failure(&capability_a, &a.ch, seats).await;
     assert!(
         matches!(error, InsightError::DeletedDefinition { .. }),
         "{error:?}"

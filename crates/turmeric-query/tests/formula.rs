@@ -1,8 +1,8 @@
 use chrono::Utc;
 use serde_json::{Number, json};
 use turmeric_query::{
-    BreakdownDimension, Bucket, CompileContext, Insight, InsightError, Parameter, SeriesResult,
-    compile,
+    BreakdownDimension, Bucket, CompileContext, Insight, InsightError, Parameter,
+    ProjectReadCapability, compile,
 };
 
 #[path = "support.rs"]
@@ -36,7 +36,6 @@ fn context(project: &str) -> CompileContext<'_> {
         timezone: "Europe/Berlin",
         now: Utc::now(),
         test_account_filters: &[],
-        leaf: Default::default(),
     }
 }
 
@@ -152,7 +151,10 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
     assert!(matches!(
         compile(
             &document("1 OR 1; SELECT {p0:String} --", totals(&["visit"]), None),
@@ -337,23 +339,17 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         broken.series[1].buckets,
         vec![at("2026-03-28", number(0.0))]
     );
-    let isolated = compile(
+    let error = compile(
         &document("(A + B) / 2", totals(&["visit", "signup"]), None),
         context(&b),
     )
     .unwrap()
     .execute(&reader)
     .await
-    .map(|r| match r {
-        turmeric_query::QueryResult::Trends(r) => r,
-        _ => panic!("expected Trends"),
-    })
-    .unwrap();
+    .expect_err("a project-A reader cannot execute project-B SQL");
     assert!(
-        isolated
-            .series
-            .iter()
-            .all(|series: &SeriesResult| series.buckets.is_empty())
+        error.to_string().contains("different read capability"),
+        "{error}"
     );
     let zero = run("A / 0", totals(&["visit"]), None)
         .unwrap()

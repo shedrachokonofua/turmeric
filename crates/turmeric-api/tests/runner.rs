@@ -263,19 +263,18 @@ async fn persisted_result_equals_a_direct_compile() {
         .expect("reader");
     let parsed: Insight = serde_json::from_value(insight).unwrap();
     let direct = compile_resolved(
-        reader.client(),
+        &reader,
         &parsed,
         CompileContext {
             project_id: &world.ch_project_id,
             timezone: "UTC",
             now: chrono::Utc::now(),
             test_account_filters: &[],
-            leaf: Default::default(),
         },
     )
     .await
     .expect("compile")
-    .execute(reader.client())
+    .execute(&reader)
     .await
     .expect("direct");
     let QueryResult::Trends(direct) = direct else {
@@ -613,14 +612,13 @@ async fn compile_world(world: &World, insight: Value) -> turmeric_query::Compile
         .expect("reader");
     let parsed: Insight = serde_json::from_value(insight).expect("insight");
     compile_resolved(
-        reader.client(),
+        &reader,
         &parsed,
         CompileContext {
             project_id: &world.ch_project_id,
             timezone: "UTC",
             now: chrono::Utc::now(),
             test_account_filters: &[],
-            leaf: Default::default(),
         },
     )
     .await
@@ -647,13 +645,7 @@ async fn a_start_after_the_lease_deadline_is_refused_before_it_registers() {
         .project_capability(&world.ch_project_id)
         .expect("reader");
     let error = compiled
-        .execute_measured(
-            reader.client(),
-            Some(id.as_str()),
-            None,
-            Some(deadline),
-            None,
-        )
+        .execute_measured(&reader, Some(id.as_str()), None, Some(deadline), None)
         .await
         .expect_err("a start after the deadline is refused");
     assert!(
@@ -680,15 +672,15 @@ async fn a_start_before_the_deadline_matches_an_unguarded_run() {
         let mut judged = false;
         for _ in 0..3 {
             let first = compiled
-                .execute_measured(reader.client(), None, None, None, None)
+                .execute_measured(&reader, None, None, None, None)
                 .await
                 .expect("unguarded");
             let guarded = compiled
-                .execute_measured(reader.client(), None, None, Some(deadline), None)
+                .execute_measured(&reader, None, None, Some(deadline), None)
                 .await
                 .expect("guarded");
             let second = compiled
-                .execute_measured(reader.client(), None, None, None, None)
+                .execute_measured(&reader, None, None, None, None)
                 .await
                 .expect("unguarded again");
             assert_eq!(guarded.result, first.result, "the guard changes no result");
