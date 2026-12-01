@@ -18,6 +18,7 @@ mod replay_shred;
 pub mod runner;
 pub mod sourcemaps;
 mod sql;
+pub mod workspace_http;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -351,6 +352,7 @@ pub fn router(state: AppState) -> Router {
         ));
     Router::new()
         .merge(api)
+        .merge(workspace_http::auth_routes())
         .route("/api/v1/edge/config", get(edge::config_route))
         .route("/healthz", get(healthz))
         .route("/", get(|| async { Redirect::permanent("/app/") }))
@@ -394,17 +396,27 @@ async fn require_bearer(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    match presented {
-        Some(token) => match state.control.authenticate(token).await {
+    if let Some(token) = presented {
+        return match state.control.authenticate(token).await {
             Ok(principal) => {
                 request.extensions_mut().insert(principal);
                 next.run(request).await
             }
             Err(turmeric_control::Error::Unauthorized) => Problem::unauthorized().into_response(),
             Err(_) => Problem::internal().into_response(),
-        },
-        None => Problem::unauthorized().into_response(),
+        };
     }
+    if let Some(cookie) = workspace_http::extract_session_cookie(request.headers()) {
+        return match state.control.authenticate_oidc_cookie(&cookie).await {
+            Ok(principal) => {
+                request.extensions_mut().insert(principal);
+                next.run(request).await
+            }
+            Err(turmeric_control::Error::Unauthorized) => Problem::unauthorized().into_response(),
+            Err(_) => Problem::internal().into_response(),
+        };
+    }
+    Problem::unauthorized().into_response()
 }
 
 /// The RFC 9457 `type` of a problem that has no more specific URI.

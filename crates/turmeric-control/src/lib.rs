@@ -44,6 +44,7 @@ mod resources;
 mod retention_cache;
 pub use retention_cache::{Retention, RetentionCache};
 mod signing_keys;
+pub mod workspace;
 pub use signing_keys::*;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -228,6 +229,11 @@ pub(crate) fn generate_key() -> (String, Vec<u8>) {
         random_bytes().to_vec(),
     )
 }
+
+pub use workspace::{
+    AiScanner, AiScannerResult, AlertEvent, AlertRule, Annotation, Cohort, Dashboard,
+    OidcSessionInfo, SavedInsight,
+};
 
 #[cfg(test)]
 mod tests {

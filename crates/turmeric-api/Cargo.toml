@@ -17,7 +17,10 @@ chrono.workspace = true
 clickhouse.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
+regex.workspace = true
+reqwest = { workspace = true, features = ["form", "json", "rustls-no-provider"] }
 rust-embed.workspace = true
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

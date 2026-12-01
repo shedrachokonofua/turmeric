@@ -1,134 +1,222 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
-  import * as echarts from 'echarts/core';
-  import { LineChart } from 'echarts/charts';
-  import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components';
-  import { CanvasRenderer } from 'echarts/renderers';
-  import { createApi, type EventPage, type Interval } from '$lib/api';
-  import { appendPage, mergeEvents, pollEvents } from '$lib/events';
-  import { chartOption } from '$lib/chart';
+  import { onMount } from 'svelte';
+  import { createApi, type ProjectSummary, type TurmericApi } from '$lib/api';
+  import AiHubView from '$lib/components/AiHubView.svelte';
+  import SessionsView from '$lib/components/SessionsView.svelte';
+  import ErrorsView from '$lib/components/ErrorsView.svelte';
+  import InsightsView from '$lib/components/InsightsView.svelte';
+  import SqlView from '$lib/components/SqlView.svelte';
+  import WebAnalyticsView from '$lib/components/WebAnalyticsView.svelte';
+  import PeopleView from '$lib/components/PeopleView.svelte';
+  import DashboardsAlertsView from '$lib/components/DashboardsAlertsView.svelte';
+  import LiveDataView from '$lib/components/LiveDataView.svelte';
 
-  echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer]);
-  const storageKey = 'turmeric_api_token';
+  type NavTab =
+    | 'ai'
+    | 'sessions'
+    | 'errors'
+    | 'insights'
+    | 'sql'
+    | 'web'
+    | 'people'
+    | 'dashboards'
+    | 'live';
+
+  const NAV: Array<{ id: NavTab; label: string }> = [
+    { id: 'ai', label: 'AI Hub' },
+    { id: 'sessions', label: 'Sessions & Replay' },
+    { id: 'errors', label: 'Errors & Patterns' },
+    { id: 'insights', label: 'Insights Studio' },
+    { id: 'sql', label: 'SQL Editor' },
+    { id: 'web', label: 'Web & Heatmaps' },
+    { id: 'people', label: 'People' },
+    { id: 'dashboards', label: 'Dashboards & Alerts' },
+    { id: 'live', label: 'Live & Data' },
+  ];
+
+  let tab = $state<NavTab>('ai');
   let token = $state('');
-  let draft = $state('');
-  let ready = $state(false);
-  let page = $state<EventPage>({ events: [], next_cursor: null });
-  let interval = $state<Interval>('minute');
-  let eventError = $state('');
-  let chartError = $state('');
-  let loading = $state(false);
-  let updated = $state('Waiting for events');
-  let chartElement: HTMLDivElement;
-  let chart: echarts.ECharts | undefined;
-  let loadMore = async () => {};
+  let tokenInput = $state('');
+  let authed = $state(false);
+  let oidcEnabled = $state(false);
+  let authError = $state('');
+  let actorLabel = $state('');
+  let projects = $state<ProjectSummary[]>([]);
+  let activeProjectId = $state('');
+  let rangeHours = $state(24 * 7);
+  let jumpSessionId = $state('');
 
-  function forgetToken() {
-    localStorage.removeItem(storageKey);
+  const sinceIso = $derived(new Date(Date.now() - rangeHours * 3600 * 1000).toISOString());
+  const activeProject = $derived(projects.find((p) => p.id === activeProjectId) ?? null);
+
+  function handleUnauthorized() {
+    authed = false;
+  }
+
+  const api: TurmericApi = $derived(createApi(token, handleUnauthorized));
+
+  async function tryBootstrapSession(tok: string) {
+    authError = '';
+    const client = createApi(tok, () => {});
+    try {
+      const me = await client.me();
+      token = tok;
+      if (tok) sessionStorage.setItem('turmeric_token', tok);
+      actorLabel = `${me.actor} (${me.role})`;
+      projects = me.projects;
+      if (!activeProjectId && projects.length > 0) {
+        activeProjectId = projects[0].id;
+      }
+      authed = true;
+    } catch (e) {
+      if (tok) {
+        authError = e instanceof Error ? e.message : 'Authentication failed';
+      }
+      authed = false;
+    }
+  }
+
+  function submitToken(e: Event) {
+    e.preventDefault();
+    if (!tokenInput.trim()) return;
+    void tryBootstrapSession(tokenInput.trim());
+  }
+
+  function signOut() {
+    sessionStorage.removeItem('turmeric_token');
     token = '';
-    draft = '';
-    page = { events: [], next_cursor: null };
+    tokenInput = '';
+    authed = false;
+    projects = [];
+    activeProjectId = '';
+    if (oidcEnabled) {
+      window.location.href = '/auth/logout';
+    }
   }
 
-  function connect(event: SubmitEvent) {
-    event.preventDefault();
-    if (!draft.trim()) return;
-    localStorage.setItem(storageKey, draft.trim());
-    token = draft.trim();
-    draft = '';
+  function openSession(sid: string) {
+    jumpSessionId = sid;
+    tab = 'sessions';
   }
 
-  onMount(() => {
-    token = localStorage.getItem(storageKey) ?? '';
-    ready = true;
-    chart = echarts.init(chartElement);
-    const observer = new ResizeObserver(() => chart?.resize());
-    observer.observe(chartElement);
-    return () => { observer.disconnect(); chart?.dispose(); };
-  });
-
-  $effect(() => {
-    const currentToken = token;
-    if (!ready || !currentToken) { chart?.clear(); return; }
-    const controller = new AbortController();
-    const api = createApi(currentToken, forgetToken);
-    let polling = false;
-    async function poll() {
-      if (polling) return;
-      polling = true;
-      try {
-        const snapshot = page;
-        const incoming = await pollEvents(snapshot, (cursor) => api.events({ limit: 100, cursor }, controller.signal));
-        if (controller.signal.aborted) return;
-        page = { events: mergeEvents(page.events, incoming.events), next_cursor: page === snapshot ? incoming.next_cursor : page.next_cursor };
-        eventError = '';
-        updated = `Updated ${new Date().toLocaleTimeString()}`;
-      } catch (error) {
-        if (!controller.signal.aborted) eventError = String(error);
-      } finally { polling = false; }
+  onMount(async () => {
+    try {
+      const res = await fetch('/auth/config');
+      if (res.ok) {
+        const cfg = (await res.json()) as { oidc_enabled?: boolean };
+        oidcEnabled = Boolean(cfg.oidc_enabled);
+      }
+    } catch {
+      // ignore
     }
-    loadMore = async () => {
-      if (!page.next_cursor || loading) return;
-      loading = true;
-      try {
-        const incoming = await api.events({ limit: 100, cursor: page.next_cursor }, controller.signal);
-        if (!controller.signal.aborted) { page = appendPage(page, incoming); eventError = ''; }
-      } catch (error) {
-        if (!controller.signal.aborted) eventError = String(error);
-      } finally { loading = false; }
-    };
-    untrack(() => { void poll(); });
-    const timer = setInterval(poll, 2000);
-    return () => { controller.abort(); clearInterval(timer); };
-  });
-
-  $effect(() => {
-    const currentInterval = interval;
-    if (!ready || !token) return;
-    const controller = new AbortController();
-    const api = createApi(token, forgetToken);
-    let pending = false;
-    async function refresh() {
-      if (pending) return;
-      pending = true;
-      const to = new Date();
-      const windowMs = currentInterval === 'minute' ? 3600000 : currentInterval === 'hour' ? 86400000 : 2592000000;
-      try {
-        const counts = await api.counts(currentInterval, new Date(to.getTime() - windowMs).toISOString(), to.toISOString(), controller.signal);
-        if (!controller.signal.aborted) { chart?.setOption(chartOption(counts), true); chartError = ''; }
-      } catch (error) {
-        if (!controller.signal.aborted) chartError = String(error);
-      } finally { pending = false; }
-    }
-    void refresh();
-    const timer = setInterval(refresh, 10000);
-    return () => { controller.abort(); clearInterval(timer); };
+    const stored = sessionStorage.getItem('turmeric_token') ?? '';
+    await tryBootstrapSession(stored);
   });
 </script>
 
-<svelte:head><title>Turmeric / Live events</title><meta name="description" content="Live event stream and event counts" /></svelte:head>
+<svelte:head>
+  <title>Turmeric — Product Analytics & Session Intelligence</title>
+</svelte:head>
 
-<main>
-  <header>
-    <a class="brand" href="/app">turmeric<span> / observatory</span></a>
-    <div class="status"><span class:connected={!!token} class="dot"></span>{token ? 'LIVE / 2s' : 'DISCONNECTED'}{#if token}<button class="quiet" onclick={forgetToken}>Change token</button>{/if}</div>
-  </header>
-  <section class="intro"><p class="eyebrow">YOUR PRODUCT, IN MOTION</p><h1>Every event.<br /><em>One clear view.</em></h1><p class="subtitle">A live window into the signals that matter.</p></section>
-  <section class="panel chart-panel" aria-label="Event counts">
-    <div class="section-head"><div><p class="eyebrow">01 / VOLUME</p><h2>Event counts</h2></div><label>Interval <select bind:value={interval}><option value="minute">Minute / last hour</option><option value="hour">Hour / last day</option><option value="day">Day / last 30 days</option></select></label></div>
-    {#if chartError}<p role="alert" class="error">{chartError}</p>{/if}
-    <div class="chart" bind:this={chartElement}></div>
-  </section>
-  <section class="panel">
-    <div class="section-head"><div><p class="eyebrow">02 / STREAM</p><h2>Live events <span class="count">{page.events.length}</span></h2></div><small aria-live="polite">{updated}</small></div>
-    {#if eventError}<p role="alert" class="error">{eventError}</p>{/if}
-    <div class="table-scroll"><table><thead><tr><th>Time</th><th>Event</th><th>Distinct ID</th><th>Session ID</th><th>Element / URL</th><th>Properties</th></tr></thead><tbody>
-      {#each page.events as event (event.uuid)}<tr><td class="time">{new Date(event.ts).toLocaleString()}</td><td class="event-name">{event.event}</td><td>{event.distinct_id}</td><td>{event.session_id || '—'}</td><td><div>{String(event.properties.$el_name ?? '—')}</div><div class="url">{String(event.properties.$current_url ?? '')}</div></td><td><details><summary>Inspect JSON</summary><pre>{JSON.stringify(event.properties, null, 2)}</pre></details></td></tr>{:else}<tr><td colspan="6" class="empty">{token ? 'Listening for your first event…' : 'Connect with an API token to see your event stream.'}</td></tr>{/each}
-    </tbody></table></div>
-    {#if page.next_cursor}<footer><button onclick={() => loadMore()} disabled={loading}>{loading ? 'Loading…' : 'Load more events'}</button></footer>{/if}
-  </section>
-  <p class="footnote">TURMERIC / Events poll every 2 seconds · Counts refresh every 10 seconds</p>
-</main>
-{#if ready && !token}
-  <div class="scrim"><section class="token-panel" aria-labelledby="token-title"><p class="eyebrow">A PRIVATE WINDOW</p><h2 id="token-title">Connect your stream.</h2><p>Enter your API token to start watching events. It stays in this browser and is sent only to this server.</p><form onsubmit={connect}><label for="token">API token</label><input id="token" type="password" bind:value={draft} required autocomplete="off" placeholder="Paste your API token" /><button type="submit">Connect →</button></form></section></div>
+{#if !authed}
+  <div class="scrim">
+    <div class="token-panel">
+      <p class="eyebrow">SELF-HOSTED SESSION INTELLIGENCE</p>
+      <h2>Turmeric</h2>
+      <p>
+        Sign in with your organization SSO or paste a scoped Turmeric Bearer token to explore live
+        sessions, AI dossiers, errors, OTel traces, insights, and SQL.
+      </p>
+      {#if oidcEnabled}
+        <div class="mt-4">
+          <a
+            href="/auth/login"
+            class="block text-center py-2.5 px-4 bg-[var(--accent)] text-white no-underline rounded font-bold text-sm"
+          >
+            Sign in with SSO (OIDC)
+          </a>
+        </div>
+      {/if}
+      <form onsubmit={submitToken}>
+        <label>
+          API Bearer Token
+          <input
+            type="password"
+            bind:value={tokenInput}
+            placeholder="tmk_..."
+            autocomplete="off"
+          />
+        </label>
+        <button type="submit">Connect</button>
+      </form>
+      {#if authError}
+        <p class="text-xs text-[#a23723] mt-3">{authError}</p>
+      {/if}
+    </div>
+  </div>
+{:else}
+  <div class="min-h-screen flex flex-col">
+    <header class="px-6 bg-[#fffef8]">
+      <div class="flex items-center gap-4">
+        <a href="/app/" class="brand">turmeric <span>intelligence</span></a>
+        {#if projects.length > 0}
+          <select bind:value={activeProjectId} aria-label="Project">
+            {#each projects as p}
+              <option value={p.id}>{p.name} ({p.slug})</option>
+            {/each}
+          </select>
+        {/if}
+        <select bind:value={rangeHours} aria-label="Time window">
+          <option value={24}>Last 24h</option>
+          <option value={24 * 7}>Last 7d</option>
+          <option value={24 * 30}>Last 30d</option>
+        </select>
+      </div>
+      <div class="status">
+        <span class="dot connected"></span>
+        <span>{actorLabel}</span>
+        <button type="button" onclick={signOut} class="quiet">Sign out</button>
+      </div>
+    </header>
+
+    <div class="flex-1 flex flex-col md:flex-row max-w-[1600px] w-full mx-auto">
+      <nav class="md:w-56 shrink-0 p-4 border-b md:border-b-0 md:border-r border-[var(--line)] flex md:flex-col gap-1 overflow-x-auto">
+        {#each NAV as item}
+          <button
+            type="button"
+            onclick={() => (tab = item.id)}
+            class="text-left px-3 py-2 text-xs font-mono border-0 rounded whitespace-nowrap {tab === item.id
+              ? 'bg-[var(--ink)] text-[#fffef8]'
+              : 'bg-transparent text-[var(--ink)] hover:bg-[#e9eddf]'}"
+          >
+            {item.label}
+          </button>
+        {/each}
+      </nav>
+
+      <section class="flex-1 p-5 min-w-0">
+        {#if !activeProjectId}
+          <div class="panel empty">No projects found in your organization. Bootstrap a project with <code>turmeric bootstrap project create</code>.</div>
+        {:else if tab === 'ai'}
+          <AiHubView {api} projectId={activeProjectId} onOpenSession={openSession} />
+        {:else if tab === 'sessions'}
+          <SessionsView {api} projectId={activeProjectId} since={sinceIso} initialSessionId={jumpSessionId} />
+        {:else if tab === 'errors'}
+          <ErrorsView {api} projectId={activeProjectId} since={sinceIso} onOpenSession={openSession} />
+        {:else if tab === 'insights'}
+          <InsightsView {api} projectId={activeProjectId} />
+        {:else if tab === 'sql'}
+          <SqlView {api} projectId={activeProjectId} />
+        {:else if tab === 'web'}
+          <WebAnalyticsView {api} projectId={activeProjectId} since={sinceIso} />
+        {:else if tab === 'people'}
+          <PeopleView {api} projectId={activeProjectId} onOpenSession={openSession} />
+        {:else if tab === 'dashboards'}
+          <DashboardsAlertsView {api} projectId={activeProjectId} />
+        {:else if tab === 'live'}
+          <LiveDataView {api} projectId={activeProjectId} projectSlug={activeProject?.slug ?? ''} />
+        {/if}
+      </section>
+    </div>
+  </div>
 {/if}
