@@ -95,6 +95,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "015_sql_scope.sql",
         sql: include_str!("../migrations/015_sql_scope.sql"),
     },
+    Migration {
+        version: 16,
+        name: "016_data_marks.sql",
+        sql: include_str!("../migrations/016_data_marks.sql"),
+    },
 ];
 
 // Any constant is fine; this one is arbitrary but fixed. The ClickHouse

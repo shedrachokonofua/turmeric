@@ -2253,10 +2253,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   ClickHouse client and returns the result only. It sends the statement
   unguarded, with the reader's own settings.
   `Compiled::execute_measured(reader, query_id, max_execution_time,
-  lease_not_after, budget)` is the same call and also returns the insight query's
-  `read_rows`. `query_id` is the attempt's stable ClickHouse id, or absent
-  for a direct execution; `max_execution_time` is the server-side cap in
-  seconds, or absent to leave the reader profile's own cap. Both are client
+  lease_not_after, budget)` is the same call and also returns the insight
+  query's `read_rows`. `query_id` is the attempt's stable ClickHouse id, or
+  absent for a direct execution; `max_execution_time` is the server-side cap
+  in seconds, or absent to leave the reader profile's own cap. Both are client
   settings, applied before the kind-specific query, so a caller does not
   match on kind to set them. `lease_not_after` is the attempt's lease
   deadline: set, it wraps the statement in the start guard (§11, "Query
@@ -2264,14 +2264,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   statement is sent as `execute` sends it. `budget`, when set, is the compact
   JSON cap of the `QueryResult`. Every kind charges that JSON as it appends a
   series, step, cohort, bucket or interval, including the sampling object and
-  counts scaled after the read, and drops the piece that does not fit. A trends
-  series and a retention cohort are reserved as their compact JSON before the
-  series, cohort or next bucket or value is stored, and that reservation is
-  replaced by the finished element's charge. The read stops, so the tree never
-  holds the oversized piece. A dimension repeated on every input row is stored
-  once, inside the series or step, and is reserved with that piece.
-  `None` is the direct compiler path and adds no limit. The API runner passes
-  the 1 MiB job cap (`ResultBudget::job`).
+  counts scaled after the read, and drops the piece that does not fit. A
+  trends series and a retention cohort are reserved as their compact JSON
+  before the series, cohort or next bucket or value is stored, and that
+  reservation is replaced by the finished element's charge. The read stops,
+  so the tree never holds the oversized piece. A dimension repeated on every
+  input row is stored once, inside the series or step, and is reserved with
+  that piece. `None` is the direct compiler path and adds no limit. The API
+  runner passes the 1 MiB job cap (`ResultBudget::job`).
   A local refusal is `is_result_too_large` and the runner records
   `result_too_large` (HTTP 422). It is not matched from ClickHouse's error
   text. The completion call still refuses a stored success over 1 MiB or
@@ -2918,8 +2918,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   insight query's `read_rows` from its `X-ClickHouse-Summary`, counted for
   succeeded attempts only, because the client cannot read an error response's
   headers; resolution's mirror reads are not counted, and a guarded run does
-  not count the guard's own row; `system.query_log` is not read, since it can
-  be disabled and flushes asynchronously) and `turmeric.query.job.cancelled`
+  not count the guard's own row; `system.query_log` is not
+  read, since it can be disabled and flushes asynchronously) and
+  `turmeric.query.job.cancelled`
   (counter). The cancellation counter is incremented once, when an orphan is
   acknowledged, not when the holder observes the lost lease, so two runners
   draining the same orphan count it once. A shutdown that abandons a lease
@@ -2929,8 +2930,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   while that future runs and it closes when the future finishes, including
   when the task resumes on another worker. A span entered for the duration of
   the attempt would stay entered across its awaits. No label or span field
-  carries the project, the principal, the insight or the query id. This item
-  does not add the result cache.
+  carries the project, the principal, the insight or the query id. The result
+  cache is specified under "Query result cache" below.
+
 - **Query-job HTTP API** (M5-13c). Three routes under `/api/v1/projects/{project}`,
   where `{project}` is the database UUID resolved like the other project routes:
   `POST /queries`, `GET /queries/{id}` and `DELETE /queries/{id}`. Scopes are
@@ -2968,6 +2970,77 @@ no native surface yet; a native descriptor never weakens or widens it.
     the per-project cap with another project served, a crashed lease recovered
     after expiry, cross-project 404s, a scan-limit failed problem, and scope
     gating.
+
+- **Query result cache** (M5-14). A repeated insight is answered from the
+  API process's in-process cache when the canonical key matches, and that
+  answer does not compile and does not contact ClickHouse. A miss still runs
+  through the query job. The canonical key is `turmeric_query::cache_key`:
+  SHA-256 of the compact JSON of compiler version (`COMPILER_VERSION`,
+  currently 1), the control-plane project id, the project timezone, the
+  access context, the committed data marks, the validated insight, the
+  versions of the definitions the insight names, and, for a relative date
+  range only, the exact UTC instant the attempt compiled with.
+  The ClickHouse query cache is required here for cross-process reuse and is
+  not available on the shipped deployment as it stands. With
+  `turmeric_ro` at `readonly = 1`, declaring only `use_query_cache` and
+  `query_cache_tag` `CHANGEABLE_IN_READONLY` in the profile, every insight
+  statement that carried `use_query_cache = 1` and a tag failed at execution
+  on the CI ClickHouse 26.6, including a plain `SELECT`, so no result was
+  produced; without the settings the same statements succeed. The
+  requirement is not narrowed: the cache stays in-process until the pinned
+  server combination is shown to support the tagged statement, and the
+  finding is filed for that decision.
+  The insight is the validated document, so `sampling.factor` is the
+  requested factor: two factors that round to the same `kept_slots` do not
+  share an entry, because their `SamplingEstimate.requested_factor` differs.
+  Object keys are sorted by `serde_json`. The access field is the
+  server-resolved `Authority` of the actor who asked: its `id` and
+  `revision`, from `Control::resolve_effective_access`. The id changes when
+  that actor's bindings, an active policy version or an active document
+  changes, and the revision is monotonic across empty, bound and empty
+  again, so an entry admitted under a broader authority does not match
+  after a restriction. A lookup resolves the caller again before it can
+  hit, and a client cannot supply the value. Two actors in one project do
+  not share an entry, including when neither has an assignment.
+  Definition versions come from Postgres (`definitions.version`), including
+  a tombstone, and only for names the insight references. An unused
+  definition does not change the key. Virtual events and actions share the
+  `virtual-events` version; a derived name carries both its property-rule
+  and lookup-table version when both exist.
+  The data mark is `project_data_marks`: monotonic generations `events`,
+  `identity` and `settings`, absent meaning zero. All four, `definitions`
+  included, are fields of the canonical key, so an advanced generation
+  changes both caches' keys. `definitions` is otherwise reserved and stays
+  zero: a definition's own version is already in the key. `identity`
+  advances after a person-mapping row is written and before that ingest
+  message is acked. `events` advances for every stored events batch,
+  including one older than every event already stored and one that writes
+  no mapping. Both commits happen before the ack: the ack is the
+  linearization boundary. A crash or a failed commit before it leaves the
+  NATS message unacked, redelivery retries the advance, and the ClickHouse
+  insert is deduped. This is a control-plane write in the writer, not on the
+  ingest HTTP response the runtime budget measures.
+  `settings` advances when project settings are replaced, timezone included.
+  Each advance notifies `turmeric_data_marks` with the project id; the
+  process drops that project's entries. A lost notification is still safe:
+  the next lookup builds its key from the generations it reads, so an entry
+  admitted under an older one cannot match. Erasure of events or identity
+  (item 132) advances the same mark through `Control::advance_data_mark`;
+  there is no second invalidation path.
+  The in-process map retains at most 1 MiB of compact result JSON, the same
+  cap as one stored result (`MAX_RESULT_BYTES`), and evicts the least
+  recently used entry, at most eight per admission. An entry is served for
+  60 seconds: event retention and identity expiry have no write of their
+  own, and a definition mirror can lag its Postgres version by a poll, so
+  this is how long a result of either can be served. A result is admitted
+  only when the project's data mark is still the one captured before the
+  scan, so a write during the scan is not labelled onto the result. A
+  larger result is not admitted. Entries do not cross projects. A hit is
+  HTTP 200
+  `{"state":"succeeded","cache":"hit","result":...}` with no job id. A
+  completed job's envelope carries `"cache":"miss"`. Telemetry is
+  `turmeric.query.cache` with label `result` of `hit` or `miss`.
+
 - **Retention**: cohorts are recurring, not first-time. Each start occurrence
   inside the selected window opens the cohort of the project-timezone unit it
   falls in (`day`, `week` or `month`; weeks start Monday), so one person can

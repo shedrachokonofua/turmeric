@@ -70,6 +70,7 @@
 //! (`kept_slots / 1_000_000`), `kept_slots` and method `actor`; an exact result
 //! omits it.
 
+mod cache_key;
 mod compile;
 mod compile_common;
 mod definition;
@@ -87,6 +88,10 @@ mod sampling;
 mod source;
 mod validate;
 
+pub use cache_key::{
+    COMPILER_VERSION, CacheKey, DataMarks, DefinitionVersions, cache_key, canonical_insight,
+    test_authority,
+};
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledPaths,
     CompiledRetention, CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming,

@@ -1038,10 +1038,22 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
 
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let consumer_name = format!("e2e-{project}");
+    let projects = project_retention(&project).await;
+    let control = projects.control().clone();
+    let project_id = control
+        .ingest_project_id(&project)
+        .await
+        .expect("control lookup")
+        .expect("the project exists");
+    assert_eq!(
+        control.data_marks(project_id).await.expect("marks").events,
+        0,
+        "no batch is stored yet"
+    );
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
         project: Some(project.clone()),
-        projects: project_retention(&project).await,
+        projects,
         metrics: metrics.clone(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -1067,6 +1079,13 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         .expect("writer exits cleanly on shutdown");
     assert_eq!(event_rows(&client, &project).await, 4);
     assert_eq!(session_events(&client, &project).await, 4);
+    // The writer commits the events mark before it acks the batch, so a
+    // cached query result cannot survive the write.
+    assert_eq!(
+        control.data_marks(project_id).await.expect("marks").events,
+        1,
+        "the stored events batch advanced the mark"
+    );
     let snapshot = metrics.snapshot();
     assert_eq!(
         snapshot.counter("turmeric.clickhouse.insert_errors", &[]),

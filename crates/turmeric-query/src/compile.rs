@@ -126,6 +126,7 @@ impl Compiled {
         if let Some(seconds) = max_execution_time {
             reader = reader.with_setting("max_execution_time", seconds.to_string());
         }
+
         let (result, read_rows) = match self {
             Self::Trends(compiled) => {
                 let (result, read_rows) =

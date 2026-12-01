@@ -725,6 +725,7 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     });
     let mut h = Harness {
         control,

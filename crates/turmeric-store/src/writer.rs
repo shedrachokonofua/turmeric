@@ -591,7 +591,7 @@ pub async fn store(
             let (batch, retention) = decode!(IngestedBatch);
             match insert_batch(client, &batch, &token, retention.retention_days).await {
                 Ok(()) => {
-                    crate::identity::process(
+                    let wrote_identity = crate::identity::process(
                         client,
                         settings.projects.pool(),
                         &batch,
@@ -599,7 +599,29 @@ pub async fn store(
                         retention.retention_days,
                         &settings.metrics,
                     )
-                    .await
+                    .await?;
+                    // Both marks commit before the ack. The ack is the
+                    // linearization boundary: a crash or failure before the
+                    // commit leaves the message unacked, JetStream redelivers
+                    // it, and the insert is deduped while the mark is
+                    // retried. This is a control-plane write in the writer,
+                    // not on the ingest HTTP response the runtime budget
+                    // measures.
+                    if wrote_identity {
+                        advance_mark(
+                            settings,
+                            &batch.project_id,
+                            turmeric_control::DataMark::Identity,
+                        )
+                        .await?;
+                    }
+                    advance_mark(
+                        settings,
+                        &batch.project_id,
+                        turmeric_control::DataMark::Events,
+                    )
+                    .await?;
+                    Ok(())
                 }
                 Err(err) => Err(err),
             }
@@ -653,6 +675,24 @@ pub async fn store(
         &token,
         &settings.metrics,
     ))
+}
+
+/// Moves `mark` for the project the batch named, in one transaction keyed by
+/// the ClickHouse project id. The caller stored the rows already; a failure
+/// here keeps the message unacked, so redelivery advances the mark and the
+/// insert is deduped.
+async fn advance_mark(
+    settings: &WriterSettings,
+    ch_project_id: &str,
+    mark: turmeric_control::DataMark,
+) -> Result<()> {
+    settings
+        .projects
+        .control()
+        .advance_data_mark_by_ch_project(ch_project_id, mark)
+        .await
+        .context("advancing the project data mark")?;
+    Ok(())
 }
 
 /// Backoff for the nth delivery: 1 s, then doubling, capped at 60 s.

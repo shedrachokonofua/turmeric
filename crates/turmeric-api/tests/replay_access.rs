@@ -625,6 +625,7 @@ async fn restricted_replay_admits_only_a_fully_permitted_session() {
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     };
     let app = router(state.clone());
 
@@ -823,6 +824,7 @@ async fn a_hidden_session_id_fails_closed() {
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     });
     let path = format!("/api/v1/projects/{project}/sessions/any/replay");
     assert_eq!(
@@ -918,6 +920,7 @@ async fn a_deleted_actor_stops_the_stream_before_the_next_chunk() {
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     };
     let app = router(state.clone());
     let path = format!("/api/v1/projects/{project}/sessions/{session}/replay");
@@ -1069,6 +1072,7 @@ async fn a_policy_change_stops_the_stream_at_the_next_page() {
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     };
     let app = router(state.clone());
     let path = format!("/api/v1/projects/{project}/sessions/{session}/replay");

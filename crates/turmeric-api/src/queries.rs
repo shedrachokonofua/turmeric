@@ -53,10 +53,39 @@ async fn submit(
     };
     let reader = state.read_capability(&project, &principal).await?;
     let details = control.read_project(project.id).await?;
+    let now = Utc::now();
+    // A hit returns the stored result and does not compile or queue, so
+    // ClickHouse is not contacted. The caller's authority is resolved first:
+    // an entry admitted under another actor, or under this actor before a
+    // binding or policy change, does not match. A mark or authority that
+    // cannot be read fails the request rather than serve a result that may
+    // be stale or broader.
+    let authority = control
+        .resolve_effective_access(&principal, project.id)
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "query cache: access unresolved");
+            Problem::internal()
+        })?
+        .authority;
+    if let Some(hit) = cached(
+        &state,
+        project.id,
+        &details.settings.timezone,
+        &insight,
+        &authority,
+        now,
+    )
+    .await?
+    {
+        state.metrics.record_query_cache(true);
+        return Ok(hit_response(hit));
+    }
+    state.metrics.record_query_cache(false);
     let context = CompileContext {
         project_id: &project.ch_project_id,
         timezone: &details.settings.timezone,
-        now: Utc::now(),
+        now,
         test_account_filters: &details.settings.test_account_filters,
         leaf: reader
             .events_view()
@@ -166,8 +195,109 @@ fn job_json(job: QueryJob) -> Value {
         "started_at": job.started_at,
         "finished_at": job.finished_at,
     });
+    if job.state == QueryJobState::Succeeded {
+        body["cache"] = json!("miss");
+    }
     if let Some(result) = job.result {
         body["result"] = result;
     }
     body
+}
+
+/// The stored result for this insight, when the project's data mark still
+/// matches the entry and `authority` is the one it was admitted under.
+/// `Ok(None)` is a miss, including versions that cannot be read: the caller
+/// then compiles and queues. A data mark that cannot be read fails the
+/// request rather than serve a result that may be stale.
+async fn cached(
+    state: &crate::AppState,
+    project: Uuid,
+    timezone: &str,
+    insight: &turmeric_query::Insight,
+    authority: &turmeric_query::Authority,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<Value>, Problem> {
+    let marks = state.control.data_marks(project).await.map_err(|error| {
+        tracing::error!(error = %error, "query cache: data mark unread");
+        Problem::internal()
+    })?;
+    let key = cache_key_for(state, project, timezone, insight, authority, marks, now).await;
+    let key = match key {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::warn!(error = %error, "query cache: definition versions unread");
+            return Ok(None);
+        }
+    };
+    Ok(match state.query_cache.get(&key, marks) {
+        crate::query_cache::Lookup::Hit(result) => Some(result),
+        crate::query_cache::Lookup::Miss => None,
+    })
+}
+
+async fn cache_key_for(
+    state: &crate::AppState,
+    project: Uuid,
+    timezone: &str,
+    insight: &turmeric_query::Insight,
+    authority: &turmeric_query::Authority,
+    marks: turmeric_control::DataMarks,
+    now: chrono::DateTime<Utc>,
+) -> Result<turmeric_query::CacheKey, turmeric_control::Error> {
+    let references = turmeric_query::References::of_insight(insight, &[]).unwrap_or_default();
+    let virtual_events = references
+        .virtual_events
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let derived = references.derived.iter().cloned().collect::<Vec<_>>();
+    let definitions = turmeric_query::DefinitionVersions {
+        virtual_events: state
+            .control
+            .definition_versions(
+                project,
+                turmeric_control::DefinitionKind::VirtualEvents,
+                &virtual_events,
+            )
+            .await?,
+        property_rules: state
+            .control
+            .definition_versions(
+                project,
+                turmeric_control::DefinitionKind::PropertyRules,
+                &derived,
+            )
+            .await?,
+        lookup_tables: state
+            .control
+            .definition_versions(
+                project,
+                turmeric_control::DefinitionKind::LookupTables,
+                &derived,
+            )
+            .await?,
+    };
+    Ok(crate::query_cache::key_for(
+        insight,
+        project,
+        timezone,
+        &definitions,
+        authority,
+        marks,
+        now,
+    ))
+}
+
+/// A completed result served from the cache. There is no job id: nothing was
+/// queued, and ClickHouse was not contacted.
+fn hit_response(result: Value) -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "state": "succeeded",
+            "cache": "hit",
+            "result": result,
+        })),
+    )
+        .into_response()
 }

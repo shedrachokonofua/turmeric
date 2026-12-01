@@ -62,6 +62,7 @@ fn test_app(
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     })
 }
 

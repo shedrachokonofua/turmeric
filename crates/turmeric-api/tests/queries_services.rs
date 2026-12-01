@@ -142,14 +142,28 @@ async fn tenant(world: &World, settings: ProjectSettings) -> Tenant {
     }
 }
 
-/// Issues a token of `org` pinned to `project` with exactly `scopes`.
+/// Issues a member token of `org` pinned to `project` with exactly `scopes`.
+/// A platform token has no access subject, so a result it queued would not be
+/// cached; the cache tests need a member.
 async fn issue(world: &World, org: Uuid, project: Option<Uuid>, scopes: Vec<Scope>) -> String {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let member = world
+        .control
+        .add_member(
+            org,
+            &format!("user-{suffix}"),
+            &format!("user-{suffix}@queries.test"),
+            Role::Owner,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
     world
         .control
         .create_api_token(
             NewApiToken {
                 org,
-                actor: Actor::Platform,
+                actor: Actor::Member(member.id),
                 scopes,
                 project,
                 min_role: Role::Owner,
@@ -1025,6 +1039,456 @@ async fn query_scopes_gate_submission_and_cancellation() {
     .await;
     assert_eq!(done.status, 200, "{}", done.text());
     server.finish().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_insight_hits_without_a_new_clickhouse_query() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &tenant.ch, 3).await;
+    // The seed is a direct insert, not the writer, so it does not move the
+    // mark. Move it once so the test observes the generation the writer uses.
+    world
+        .control
+        .advance_data_mark(tenant.id, turmeric_control::DataMark::Events)
+        .await
+        .expect("mark");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+
+    let insight = trends("view");
+    let first = submit(&server, &tenant, &insight).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.json()["cache"], "miss", "{}", done.text());
+    let result = done.json()["result"].clone();
+    let before = reader_queries(&world.admin, &reader_user(&tenant.ch)).await;
+
+    let again = send(
+        server.addr,
+        "POST",
+        &queries(&tenant),
+        Some(&tenant.token),
+        &insight.to_string(),
+    )
+    .await;
+    assert_eq!(again.status, 200, "{}", again.text());
+    assert_eq!(again.json()["cache"], "hit");
+    assert_eq!(again.json()["result"], result);
+    assert!(again.json().get("id").is_none(), "a hit queues no job");
+    let after = reader_queries(&world.admin, &reader_user(&tenant.ch)).await;
+    assert_eq!(after, before, "a hit runs no new reader query");
+    server.finish().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_member_of_the_same_project_does_not_hit() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &tenant.ch, 3).await;
+    world
+        .control
+        .advance_data_mark(tenant.id, turmeric_control::DataMark::Events)
+        .await
+        .expect("mark");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let insight = trends("view");
+    let first = submit(&server, &tenant, &insight).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.json()["cache"], "miss", "{}", done.text());
+
+    let other = issue(&world, tenant.org, Some(tenant.id), Scope::ALL.to_vec()).await;
+    let again = send(
+        server.addr,
+        "POST",
+        &queries(&tenant),
+        Some(&other),
+        &insight.to_string(),
+    )
+    .await;
+    assert_eq!(again.status, 202, "{}", again.text());
+    let id = again.json()["id"]
+        .as_str()
+        .expect("a miss queues a job")
+        .to_owned();
+    let second = await_job(&server, &job_path(&tenant, &id), &other, |reply| {
+        reply.status != 200 || state(reply) == "succeeded"
+    })
+    .await;
+    assert_eq!(second.json()["cache"], "miss");
+    assert_eq!(second.json()["result"], done.json()["result"]);
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_event_and_a_definition_change_miss() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &tenant.ch, 1).await;
+    world
+        .control
+        .advance_data_mark(tenant.id, turmeric_control::DataMark::Events)
+        .await
+        .expect("mark");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let insight = trends("view");
+    let first = submit(&server, &tenant, &insight).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| state(reply) == "succeeded",
+    )
+    .await;
+    let cached = done.json()["result"].clone();
+
+    // Earlier than the seeded row, still inside the absolute window, so a
+    // watermark of the maximum timestamp would not move and the total does.
+    seed_one(&world.admin, &tenant.ch, "2026-03-29 00:00:00").await;
+    world
+        .control
+        .advance_data_mark(tenant.id, turmeric_control::DataMark::Events)
+        .await
+        .expect("late mark");
+    let late = submit(&server, &tenant, &insight).await;
+    let late = await_job(&server, &job_path(&tenant, &late), &tenant.token, |reply| {
+        state(reply) == "succeeded"
+    })
+    .await;
+    assert_eq!(late.json()["cache"], "miss");
+    assert_ne!(
+        late.json()["result"],
+        cached,
+        "the late event changes the total"
+    );
+
+    // A definition the insight does not name leaves the key, and the hit, alone.
+    world
+        .control
+        .put_definition(
+            tenant.id,
+            turmeric_control::DefinitionKind::VirtualEvents,
+            &turmeric_control::Reference::parse("unused"),
+            turmeric_control::DefinitionPut {
+                definition: json!({"matchers": [{"event": "other"}]}),
+                rows: Default::default(),
+                managed_by: None,
+            },
+            &turmeric_control::Precondition::default(),
+            &turmeric_control::Actor::Platform,
+        )
+        .await
+        .expect("unused definition");
+    let untouched = send(
+        server.addr,
+        "POST",
+        &queries(&tenant),
+        Some(&tenant.token),
+        &insight.to_string(),
+    )
+    .await;
+    assert_eq!(untouched.json()["cache"], "hit");
+
+    let settings = ProjectSettings {
+        timezone: "Europe/Berlin".into(),
+        ..ProjectSettings::default()
+    };
+    world
+        .control
+        .patch_project(
+            tenant.id,
+            turmeric_control::ProjectPatch {
+                settings: Some(settings),
+                ..turmeric_control::ProjectPatch::default()
+            },
+            &turmeric_control::Precondition::default(),
+            &turmeric_control::Actor::Platform,
+        )
+        .await
+        .expect("timezone");
+    let moved = submit(&server, &tenant, &insight).await;
+    let moved = await_job(
+        &server,
+        &job_path(&tenant, &moved),
+        &tenant.token,
+        |reply| state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(
+        moved.json()["cache"],
+        "miss",
+        "a timezone change is a new key"
+    );
+
+    server.finish().await;
+}
+
+/// The composed path: a live hit, then an ordinary event older than the stored
+/// row is stored by the real writer with no person mapping, and the next
+/// submission misses with the changed result. Nothing calls
+/// `advance_data_mark`, and the wait is the writer's, not the entry TTL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
+    use futures_util::StreamExt as _;
+
+    let Some(world) = world().await else { return };
+    // The real writer sets `expire_at` from the project's retention (30 days
+    // by default), and the events table applies its TTL when the part is
+    // written, so an event at 2026-03-29 would be stored already expired. A
+    // long retention keeps this late row readable; the seeded rows carry
+    // their own 2099 `expire_at`.
+    let project_settings = ProjectSettings {
+        retention_days: 10_000,
+        ..ProjectSettings::default()
+    };
+    let tenant = tenant(&world, project_settings).await;
+    let readers = readers(&world, &[&tenant]).await;
+    seed_views(&world.admin, &tenant.ch, 1).await;
+    let server = start(&world, readers).await;
+    let insight = trends("view");
+
+    let first = submit(&server, &tenant, &insight).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.json()["cache"], "miss", "{}", done.text());
+    let cached = done.json()["result"].clone();
+    let again = send(
+        server.addr,
+        "POST",
+        &queries(&tenant),
+        Some(&tenant.token),
+        &insight.to_string(),
+    )
+    .await;
+    assert_eq!(again.json()["cache"], "hit", "the live entry");
+
+    // An ordinary batch: one event at 00:00, earlier than the seeded 12:00,
+    // with an anonymous distinct_id, so no person mapping is written.
+    let ts: chrono::DateTime<Utc> = "2026-03-29T00:00:00Z".parse().expect("timestamp");
+    let batch = turmeric_protocol::ingested::IngestedBatch {
+        batch_id: format!("late-{}", Uuid::new_v4().simple()),
+        project_id: tenant.ch.clone(),
+        received_at: ts,
+        sent_at: ts,
+        skew_ms: 0,
+        attempt: 1,
+        token_session_id: "s".into(),
+        token_user: None,
+        events: vec![turmeric_protocol::ingested::IngestedEvent {
+            uuid: Uuid::new_v4(),
+            event: "view".into(),
+            distinct_id: "late-real".into(),
+            session_id: "s".into(),
+            client_ts: ts,
+            ts,
+            properties: serde_json::Map::new(),
+            groups: Default::default(),
+            release: String::new(),
+            trace_id: String::new(),
+            span_id: String::new(),
+        }],
+    };
+    let js = async_nats::jetstream::new(async_nats::connect(&world.nats_url).await.expect("nats"));
+    // The pipeline's ingest role creates the stream in production; this test
+    // publishes and stores directly, so it creates the same name and subject
+    // space itself.
+    js.get_or_create_stream(async_nats::jetstream::stream::Config {
+        name: turmeric_protocol::STREAM_NAME.to_owned(),
+        subjects: vec!["turmeric.ingest.>".to_owned()],
+        ..Default::default()
+    })
+    .await
+    .expect("the ingest stream exists");
+    let subject =
+        turmeric_protocol::ingest_subject(&tenant.ch, turmeric_protocol::SubjectKind::Events);
+    let payload = serde_json::to_vec(&batch).expect("encodes");
+    js.publish(subject.clone(), payload.into())
+        .await
+        .expect("publishes")
+        .await
+        .expect("the stream stores it");
+    let stream = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream");
+    let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(format!("late-{}", Uuid::new_v4().simple())),
+            filter_subject: subject,
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .expect("consumer");
+    let mut messages = consumer.messages().await.expect("messages");
+    let message = messages.next().await.expect("a delivery").expect("ok");
+    let settings = turmeric_store::writer::WriterSettings {
+        consumer_name: format!("late-{}", Uuid::new_v4().simple()),
+        project: Some(tenant.ch.clone()),
+        projects: std::sync::Arc::new(turmeric_control::RetentionCache::new(world.control.clone())),
+        metrics: turmeric_telemetry::Metrics::in_memory(),
+        object_storage: None,
+        symbolicator: std::sync::Arc::new(tokio::sync::Mutex::new(
+            turmeric_symbolicate::Symbolicator::new(
+                turmeric_symbolicate::DEFAULT_CACHE_BYTES,
+                turmeric_telemetry::Metrics::in_memory(),
+            ),
+        )),
+    };
+    // `store`, not `deliver`: a failed insert is a Nak, which `deliver`
+    // settles and reports as success. The disposition makes the insert
+    // result the test's assertion.
+    let settled = turmeric_store::writer::store(&world.admin, &settings, created_nanos, &message)
+        .await
+        .expect("the real writer stores the batch");
+    assert_eq!(
+        settled,
+        turmeric_store::writer::Disposition::Ack,
+        "the batch is stored, not queued for redelivery"
+    );
+
+    let late = submit(&server, &tenant, &insight).await;
+    let late = await_job(&server, &job_path(&tenant, &late), &tenant.token, |reply| {
+        reply.status != 200 || state(reply) == "succeeded"
+    })
+    .await;
+    assert_eq!(
+        late.json()["cache"],
+        "miss",
+        "the writer's mark moved the key"
+    );
+    assert_ne!(
+        late.json()["result"],
+        cached,
+        "the older event changes the total"
+    );
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_never_hits_another_projects_entry() {
+    let Some(world) = world().await else { return };
+    let first = tenant(&world, ProjectSettings::default()).await;
+    let second = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &first.ch, 2).await;
+    seed_views(&world.admin, &second.ch, 5).await;
+    for tenant in [&first, &second] {
+        world
+            .control
+            .advance_data_mark(tenant.id, turmeric_control::DataMark::Events)
+            .await
+            .expect("mark");
+    }
+    let readers = readers(&world, &[&first, &second]).await;
+    let server = start(&world, readers).await;
+    let insight = trends("view");
+    let a = submit(&server, &first, &insight).await;
+    let a = await_job(&server, &job_path(&first, &a), &first.token, |reply| {
+        state(reply) == "succeeded"
+    })
+    .await;
+    let b = submit(&server, &second, &insight).await;
+    let b = await_job(&server, &job_path(&second, &b), &second.token, |reply| {
+        state(reply) == "succeeded"
+    })
+    .await;
+    assert_eq!(b.json()["cache"], "miss");
+    assert_ne!(a.json()["result"], b.json()["result"]);
+    server.finish().await;
+}
+
+fn reader_user(ch: &str) -> String {
+    format!("turmeric_ro_{ch}")
+}
+
+/// Insight queries `user` currently has running. A hit returns before the
+/// runner claims a job, so the count around the second submission is zero
+/// and ClickHouse received nothing for it. `system.query_log` is not read:
+/// the server can be built without it.
+async fn reader_queries(admin: &clickhouse::Client, user: &str) -> u64 {
+    admin
+        .query(
+            "SELECT count() AS n FROM system.processes \
+             WHERE user = {user:String} AND startsWith(query_id, 'turmeric-')",
+        )
+        .with_setting("param_user", user)
+        .fetch_one::<Count>()
+        .await
+        .expect("system.processes")
+        .n
+}
+
+async fn seed_one(admin: &clickhouse::Client, ch: &str, ts: &str) {
+    admin
+        .query(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             VALUES ({project:String}, generateUUIDv4(), 'view', 'late', 's', \
+                     toDateTime64({ts:String}, 3, 'UTC'), '{}', '{}', toDateTime('2099-01-01 00:00:00'))",
+        )
+        .with_setting("param_project", ch)
+        .with_setting("param_ts", ts)
+        .execute()
+        .await
+        .expect("seed one event");
+}
+
+#[test]
+fn the_byte_cap_evicts_the_least_recently_used_entry() {
+    let cache = turmeric_api::query_cache::Cache::new();
+    let project = Uuid::new_v4();
+    let marks = turmeric_control::DataMarks::default();
+    let filler = json!({"value": "a".repeat(turmeric_api::query_cache::CAPACITY_BYTES / 2)});
+    let small = json!({"value": "kept"});
+    let oldest = cache_key("oldest");
+    let recent = cache_key("recent");
+    let incoming = cache_key("incoming");
+    assert!(cache.insert(&oldest, project, marks, &filler));
+    assert!(cache.insert(&recent, project, marks, &small));
+    assert!(matches!(
+        cache.get(&recent, marks),
+        turmeric_api::query_cache::Lookup::Hit(_)
+    ));
+    assert!(cache.insert(&incoming, project, marks, &filler));
+    assert!(matches!(
+        cache.get(&oldest, marks),
+        turmeric_api::query_cache::Lookup::Miss
+    ));
+    assert!(matches!(
+        cache.get(&recent, marks),
+        turmeric_api::query_cache::Lookup::Hit(_)
+    ));
+    assert!(cache.retained_bytes() <= turmeric_api::query_cache::CAPACITY_BYTES);
+}
+
+fn cache_key(name: &str) -> turmeric_query::CacheKey {
+    let insight: Insight = serde_json::from_value(trends(name)).expect("insight");
+    turmeric_query::cache_key(
+        &insight,
+        Uuid::nil(),
+        "UTC",
+        &turmeric_query::DefinitionVersions::default(),
+        &turmeric_query::test_authority(),
+        turmeric_query::DataMarks::default(),
+        Utc::now(),
+    )
 }
 
 async fn submit_with(server: &Server, tenant: &Tenant, token: &str, insight: &Value) -> String {

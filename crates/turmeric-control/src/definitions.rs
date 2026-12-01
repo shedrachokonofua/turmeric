@@ -82,6 +82,35 @@ impl Control {
             .bind(project).bind(kind.as_str()).bind(name).fetch_optional(&self.pool).await?.ok_or(Error::NotFound("definition"))?;
         definition_row(row, kind)
     }
+    /// Versions of the named definitions, including tombstones. A name with
+    /// no row is absent. The query cache keys on these versions and no others.
+    pub async fn definition_versions(
+        &self,
+        project: Uuid,
+        kind: DefinitionKind,
+        names: &[String],
+    ) -> Result<std::collections::BTreeMap<String, u64>> {
+        if names.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT name, version FROM definitions WHERE project_id = $1 AND kind = $2 AND name = ANY($3)",
+        )
+        .bind(project)
+        .bind(kind.as_str())
+        .bind(names)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut versions = std::collections::BTreeMap::new();
+        for row in rows {
+            let name: String = row.try_get("name")?;
+            let version: i64 = row.try_get("version")?;
+            let version = u64::try_from(version)
+                .map_err(|_| crate::invalid("definition version is negative"))?;
+            versions.insert(name, version);
+        }
+        Ok(versions)
+    }
 
     /// The definition a reference names within one kind: the UUID when one
     /// matches, else the name. Tombstones are absent, as for `read_definition`.
@@ -237,6 +266,7 @@ impl Control {
             },
         )
         .await?;
+
         tx.commit().await?;
         Ok(Written::Updated(written))
     }
@@ -285,6 +315,7 @@ impl Control {
             },
         )
         .await?;
+
         tx.commit().await?;
         Ok(())
     }

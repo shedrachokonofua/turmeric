@@ -53,12 +53,14 @@ pub struct Runner {
     writer: clickhouse::Client,
     readers: ReaderFactory,
     metrics: Metrics,
+    /// In-process results. `None` in a test that does not exercise the cache;
+    /// production sets it to the process cache.
+    cache: Option<crate::query_cache::Cache>,
     /// Name stored as `lease_owner`. Not a secret and not a metric label.
     owner: String,
     lease_ttl: Duration,
 }
 
-/// One running attempt, addressed by the id ClickHouse was given.
 struct Inflight {
     query_id: String,
     /// Set when this process is shutting down. The attempt then kills its
@@ -82,9 +84,17 @@ impl Runner {
             writer,
             readers,
             metrics,
+            cache: None,
             owner: owner.into(),
             lease_ttl,
         }
+    }
+
+    /// Results this process serves without ClickHouse, shared with the HTTP
+    /// routes. A hit there never reaches this runner.
+    pub fn with_cache(mut self, cache: crate::query_cache::Cache) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     /// Claim and run until `shutdown` resolves, then kill every query this
@@ -273,12 +283,18 @@ impl Runner {
             AttemptEnd::Finished(finished) => {
                 let rows = finished.rows_read;
                 let label = finished.label();
+                let cached = finished.cached.clone();
                 match self
                     .control
                     .complete_query_job(lease, finished.outcome)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(job) => {
+                        if job.state == turmeric_control::QueryJobState::Succeeded
+                            && let Some(cached) = cached
+                        {
+                            self.admit(job.project_id, cached).await;
+                        }
                         record_outcome(label);
                         self.metrics.record_query_job(label, queued, ran, rows);
                         if label == "cancelled" {
@@ -415,6 +431,22 @@ impl Runner {
                 ));
             }
         }
+        let marks_before = self.control.data_marks(lease.project_id).await.ok();
+        let authority = self.authority_for(&lease.principal, lease.project_id).await;
+        let cache_key = match (authority, marks_before) {
+            (Some(authority), Some(marks)) => {
+                self.cache_key(
+                    lease.project_id,
+                    &insight,
+                    &details.settings.timezone,
+                    &authority,
+                    marks,
+                    now,
+                )
+                .await
+            }
+            _ => None,
+        };
         let executed = compiled.execute_measured(
             &reader,
             Some(query_id.as_str()),
@@ -436,6 +468,18 @@ impl Runner {
                 }
             }
         };
+        self.finish_measured(executed, cache_key, marks_before, &capability)
+    }
+    fn finish_measured(
+        &self,
+        executed: Result<turmeric_query::Measured, clickhouse::error::Error>,
+        cache_key: Option<turmeric_query::CacheKey>,
+        marks: Option<turmeric_control::DataMarks>,
+        capability: &Option<(
+            turmeric_chaccess::ReadCapability,
+            Option<turmeric_query::EffectiveAccess>,
+        )>,
+    ) -> AttemptEnd {
         match executed {
             Ok(measured) => {
                 if let Some((capability, access)) = &capability {
@@ -461,15 +505,25 @@ impl Runner {
                         "the result could not be encoded as JSON",
                     )),
                 };
+                let cached = match &outcome {
+                    QueryOutcome::Succeeded(value) => match (cache_key, marks) {
+                        (Some(key), Some(marks)) => Some(CachedResult {
+                            key,
+                            value: value.clone(),
+                            marks,
+                        }),
+                        _ => None,
+                    },
+                    QueryOutcome::Failed(_) => None,
+                };
                 AttemptEnd::Finished(Finished {
                     outcome,
                     rows_read: measured.read_rows.unwrap_or(0),
                     cancelled: false,
+                    cached,
                 })
             }
             Err(error) => {
-                // The guard refused a start after the lease deadline. The lease
-                // is gone, so the attempt ends as lost and records nothing more.
                 if is_lease_expired(&error) {
                     return AttemptEnd::Lost;
                 }
@@ -491,9 +545,26 @@ impl Runner {
                     outcome: QueryOutcome::Failed(problem),
                     rows_read: 0,
                     cancelled,
+                    cached: None,
                 })
             }
         }
+    }
+
+    /// Stores a result the job accepted, and only when the project's data
+    /// mark is still the one captured before the scan. A write during the
+    /// scan is not in the result, so the result is not labelled with it.
+    async fn admit(&self, project: Uuid, cached: CachedResult) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let Ok(marks) = self.control.data_marks(project).await else {
+            return;
+        };
+        if marks != cached.marks {
+            return;
+        }
+        cache.insert(&cached.key, project, marks, &cached.value);
     }
 
     fn fail(&self, problem: QueryProblem) -> AttemptEnd {
@@ -501,6 +572,7 @@ impl Runner {
             outcome: QueryOutcome::Failed(problem),
             rows_read: 0,
             cancelled: false,
+            cached: None,
         })
     }
 
@@ -583,6 +655,87 @@ impl Runner {
                     "the read capability does not match the current access context",
                 )
             })
+    }
+    /// The canonical key, when the cache is on and the insight's definition
+    /// versions can be read. A failure leaves the execution uncached: the
+    /// result is still stored on the job, just not reused. `authority` is the
+    /// one resolved for the actor who queued the job.
+    async fn cache_key(
+        &self,
+        project_id: Uuid,
+        insight: &Insight,
+        timezone: &str,
+        authority: &turmeric_query::Authority,
+        marks: turmeric_control::DataMarks,
+        now: DateTime<Utc>,
+    ) -> Option<turmeric_query::CacheKey> {
+        self.cache.as_ref()?;
+        let references = turmeric_query::References::of_insight(insight, &[]).ok()?;
+        let virtual_events = references
+            .virtual_events
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let derived = references.derived.iter().cloned().collect::<Vec<_>>();
+        let definitions = turmeric_query::DefinitionVersions {
+            virtual_events: self
+                .control
+                .definition_versions(
+                    project_id,
+                    turmeric_control::DefinitionKind::VirtualEvents,
+                    &virtual_events,
+                )
+                .await
+                .ok()?,
+            property_rules: self
+                .control
+                .definition_versions(
+                    project_id,
+                    turmeric_control::DefinitionKind::PropertyRules,
+                    &derived,
+                )
+                .await
+                .ok()?,
+            lookup_tables: self
+                .control
+                .definition_versions(
+                    project_id,
+                    turmeric_control::DefinitionKind::LookupTables,
+                    &derived,
+                )
+                .await
+                .ok()?,
+        };
+        Some(crate::query_cache::key_for(
+            insight,
+            project_id,
+            timezone,
+            &definitions,
+            authority,
+            marks,
+            now,
+        ))
+    }
+
+    /// The authority the job's actor has now. `None` when the label does not
+    /// name a member or service account, or when the control plane cannot
+    /// resolve it: the result is then not cached, so a failed read cannot
+    /// label a result with an authority it did not see.
+    async fn authority_for(
+        &self,
+        label: &str,
+        project_id: Uuid,
+    ) -> Option<turmeric_query::Authority> {
+        let principal = self
+            .control
+            .principal_for_label(label, project_id)
+            .await
+            .ok()?;
+        self.control
+            .resolve_effective_access(&principal, project_id)
+            .await
+            .ok()
+            .map(|access| access.authority)
     }
 
     async fn created_at(&self, project_id: Uuid, job_id: Uuid) -> DateTime<Utc> {
@@ -676,6 +829,15 @@ struct Finished {
     outcome: QueryOutcome,
     rows_read: u64,
     cancelled: bool,
+    /// Present only for a success the job may store. Admitted after it does.
+    cached: Option<CachedResult>,
+}
+
+#[derive(Clone)]
+struct CachedResult {
+    key: turmeric_query::CacheKey,
+    value: serde_json::Value,
+    marks: turmeric_control::DataMarks,
 }
 
 impl Finished {

@@ -35,6 +35,11 @@ impl RetentionCache {
     pub fn pool(&self) -> &sqlx::PgPool {
         self.control.pool()
     }
+    /// The control connection, so a writer can advance a project's data mark
+    /// on the same pool it uses for the identity lock.
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
 
     pub async fn resolve(&self, project: &str) -> Result<Option<Retention>> {
         // One lock covers the hit check, the expiry sweep and the insert.

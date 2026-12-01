@@ -37,6 +37,8 @@ mod query_jobs;
 pub use query_jobs::*;
 mod erasures;
 pub use erasures::*;
+mod data_marks;
+pub use data_marks::*;
 pub use sqlx::postgres::PgListener;
 mod resources;
 mod retention_cache;

@@ -290,8 +290,9 @@ async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
 }
 
 /// Ensures the shared read-only settings profile: readonly, bounded execution,
-/// memory and row caps, overflow throws. Idempotent: `IF NOT EXISTS` creates,
-/// then `ALTER` re-applies the exact definition so drift is corrected.
+/// memory and row caps, overflow throws.
+/// Idempotent: `IF NOT EXISTS` creates, then `ALTER` re-applies the exact
+/// definition so drift is corrected.
 pub(crate) async fn ensure_profile(admin: &Client) -> Result<()> {
     let profile_ddl = format!(
         "readonly = 1, \

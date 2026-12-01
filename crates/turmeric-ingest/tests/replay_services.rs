@@ -1285,6 +1285,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         nats: Some(api_nats),
         erasure_start: 0,
         erasure_end: 24 * 60,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     });
     let racing = Uuid::new_v4();
     let racing_chunk = accept(&session, racing);
