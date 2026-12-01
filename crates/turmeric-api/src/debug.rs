@@ -1703,11 +1703,11 @@ pub(crate) async fn query_web_analytics(
         .client()
         .query(&format!(
             "SELECT \
-                countIf(event = '$pageview') AS pageviews, \
-                uniqExact(distinct_id) AS visitors, \
-                uniqExactIf(session_id, session_id != '') AS sessions, \
-                0 AS bounces, \
-                countIf(JSONExtractBool(properties, '$bot') = true OR JSONExtractString(properties, '$device_type') = 'bot') AS bot_events \
+                toUInt64(countIf(event = '$pageview')) AS pageviews, \
+                toUInt64(uniqExact(distinct_id)) AS visitors, \
+                toUInt64(uniqExactIf(session_id, session_id != '')) AS sessions, \
+                toUInt64(0) AS bounces, \
+                toUInt64(countIf(JSONExtractBool(properties, '$bot') = true OR JSONExtractString(properties, '$device_type') = 'bot')) AS bot_events \
              FROM turmeric.events \
              WHERE project_id = ? \
                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?){bot_clause}"
@@ -1743,7 +1743,7 @@ pub(crate) async fn query_web_analytics(
         .client()
         .query(&format!(
             "SELECT \
-                if(prop_referring_domain != '', prop_referring_domain, 'Direct') AS key, \
+                if(JSONExtractString(properties, '$referring_domain') != '', JSONExtractString(properties, '$referring_domain'), if(domain(JSONExtractString(properties, '$referrer')) != '', domain(JSONExtractString(properties, '$referrer')), 'Direct')) AS key, \
                 count() AS count, \
                 uniqExact(distinct_id) AS visitors \
              FROM turmeric.events \
@@ -1763,7 +1763,7 @@ pub(crate) async fn query_web_analytics(
         .client()
         .query(&format!(
             "SELECT \
-                if(prop_browser != '', prop_browser, 'Unknown') AS key, \
+                if(JSONExtractString(properties, '$browser') != '', JSONExtractString(properties, '$browser'), 'Unknown') AS key, \
                 count() AS count, \
                 uniqExact(distinct_id) AS visitors \
              FROM turmeric.events \
@@ -1783,7 +1783,7 @@ pub(crate) async fn query_web_analytics(
         .client()
         .query(&format!(
             "SELECT \
-                if(prop_device_type != '', prop_device_type, 'Unknown') AS key, \
+                if(JSONExtractString(properties, '$device_type') != '', JSONExtractString(properties, '$device_type'), 'Unknown') AS key, \
                 count() AS count, \
                 uniqExact(distinct_id) AS visitors \
              FROM turmeric.events \

@@ -8,22 +8,33 @@
   }: {
     api: TurmericApi;
     projectId: string;
-    onOpenSession: (sessionId: string) => void;
+    onOpenSession: (sid: string) => void;
   } = $props();
 
-  let search = $state('');
   let people = $state<PersonSummary[]>([]);
-  let selected = $state<{ person: PersonSummary; sessions: SessionSummary[] } | null>(null);
+  let search = $state('');
+  let selectedId = $state('');
+  let profile = $state<{
+    person: PersonSummary;
+    sessions: SessionSummary[];
+  } | null>(null);
   let loading = $state(false);
   let errMsg = $state('');
 
-  async function load() {
+  async function loadPeople() {
     if (!projectId) return;
     loading = true;
     errMsg = '';
     try {
       const res = await api.people(projectId, search.trim());
       people = res.people;
+      if (res.people.length > 0) {
+        const keep = res.people.find((p) => p.distinct_id === selectedId);
+        await selectPerson(keep ? keep.distinct_id : res.people[0].distinct_id);
+      } else {
+        selectedId = '';
+        profile = null;
+      }
     } catch (e) {
       errMsg = e instanceof Error ? e.message : String(e);
     } finally {
@@ -31,9 +42,10 @@
     }
   }
 
-  async function openPerson(did: string) {
+  async function selectPerson(did: string) {
+    selectedId = did;
     try {
-      selected = await api.personDetail(projectId, did);
+      profile = await api.personDetail(projectId, did);
     } catch (e) {
       errMsg = e instanceof Error ? e.message : String(e);
     }
@@ -41,93 +53,90 @@
 
   $effect(() => {
     void projectId;
-    selected = null;
-    void load();
+    void loadPeople();
   });
 </script>
 
-<div class="space-y-4">
-  <div class="panel p-4 flex items-center gap-3">
-    <input
-      type="text"
-      bind:value={search}
-      placeholder="Search distinct_id or person properties…"
-      class="w-72 text-sm"
-      onkeydown={(e) => e.key === 'Enter' && load()}
-    />
-    <button onclick={load} disabled={loading}>{loading ? 'Loading…' : 'Search'}</button>
-    <span class="font-mono text-xs text-[var(--muted)] ml-auto">{people.length} people</span>
-  </div>
-
-  {#if errMsg}
-    <div class="panel error">{errMsg}</div>
-  {/if}
-
-  <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-    <div class="lg:col-span-5 panel overflow-hidden">
-      <div class="p-3 border-b border-[var(--line)] font-bold text-sm">People & Profiles</div>
-      {#if people.length === 0}
-        <div class="empty">No identified or active users recorded yet.</div>
-      {:else}
-        <div class="divide-y divide-[var(--line)] max-h-[620px] overflow-y-auto">
-          {#each people as p}
-            <button
-              type="button"
-              onclick={() => openPerson(p.distinct_id)}
-              class="w-full text-left p-3 border-0 rounded-none {selected?.person.distinct_id === p.distinct_id
-                ? 'bg-[#e9eddf] text-[var(--ink)]'
-                : 'bg-transparent text-[var(--ink)] hover:bg-[#f7f7ee]'}"
-            >
-              <div class="font-mono text-xs font-bold truncate">{p.distinct_id}</div>
-              <div class="text-[11px] font-mono text-[var(--muted)] mt-1">
-                {p.session_count} sessions · {p.event_count} events · last {new Date(p.last_seen).toLocaleDateString()}
-              </div>
-            </button>
-          {/each}
-        </div>
-      {/if}
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+  <div class="lg:col-span-5 space-y-3">
+    <div class="card p-3 flex gap-2">
+      <input
+        class="input flex-1 text-xs"
+        placeholder="Search distinct_id or email…"
+        bind:value={search}
+        onkeydown={(e) => e.key === 'Enter' && loadPeople()}
+      />
+      <button class="btn text-xs" onclick={loadPeople} disabled={loading}>Search</button>
     </div>
 
-    <div class="lg:col-span-7 panel p-4 space-y-4">
-      {#if !selected}
-        <div class="empty">Select a person to inspect their properties and session history.</div>
+    {#if errMsg}
+      <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
+    {/if}
+
+    <div class="card divide-y divide-[#27272e] max-h-[75vh] overflow-y-auto">
+      {#if people.length === 0}
+        <div class="p-8 text-center text-xs text-zinc-500">No visitors recorded yet.</div>
       {:else}
+        {#each people as p (p.distinct_id)}
+          <button
+            type="button"
+            onclick={() => selectPerson(p.distinct_id)}
+            class="w-full text-left p-3.5 border-0 cursor-pointer block transition-colors {selectedId === p.distinct_id
+              ? 'bg-amber-500/10 border-l-2 border-l-amber-400'
+              : 'bg-transparent hover:bg-zinc-900/70'}"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-xs text-zinc-100 truncate">{p.distinct_id}</span>
+              <span class="badge font-mono shrink-0">{p.session_count} sess · {p.event_count} ev</span>
+            </div>
+            <div class="text-[11px] font-mono text-zinc-500 mt-1">
+              Last seen {new Date(p.last_seen).toLocaleString()}
+            </div>
+          </button>
+        {/each}
+      {/if}
+    </div>
+  </div>
+
+  <div class="lg:col-span-7">
+    {#if profile}
+      <div class="card p-5 space-y-4">
         <div>
-          <div class="eyebrow">PERSON PROFILE</div>
-          <h2 class="text-xl font-mono">{selected.person.distinct_id}</h2>
-          <div class="text-xs font-mono text-[var(--muted)] mt-1">
-            {selected.person.session_count} sessions · {selected.person.event_count} events
+          <div class="eyebrow">Person Profile</div>
+          <div class="font-mono text-sm font-semibold text-zinc-100 mt-1 break-all">{profile.person.distinct_id}</div>
+        </div>
+
+        {#if Object.keys(profile.person.properties ?? {}).length > 0}
+          <div class="space-y-1.5">
+            <div class="eyebrow">Traits</div>
+            <pre class="code-block max-h-48">{JSON.stringify(profile.person.properties, null, 2)}</pre>
+          </div>
+        {/if}
+
+        <div class="space-y-2">
+          <div class="eyebrow">Sessions ({profile.sessions.length})</div>
+          <div class="divide-y divide-[#27272e] border border-[#27272e] rounded-lg overflow-hidden">
+            {#each profile.sessions as s}
+              <div class="p-3 flex items-center justify-between gap-3 bg-[#0c0c0f]">
+                <div class="min-w-0">
+                  <div class="font-mono text-xs text-zinc-100 truncate">{s.entry_url || s.session_id}</div>
+                  <div class="font-mono text-[11px] text-zinc-500 mt-0.5">
+                    {new Date(s.start).toLocaleString()} · {s.event_count} events · {s.error_count} errors
+                  </div>
+                </div>
+                <button class="btn text-xs shrink-0" onclick={() => onOpenSession(s.session_id)}>
+                  Inspect
+                </button>
+              </div>
+            {/each}
           </div>
         </div>
-
-        <div>
-          <div class="eyebrow">PROPERTIES</div>
-          <pre class="max-w-full max-h-48 text-xs font-mono">{JSON.stringify(selected.person.properties, null, 2)}</pre>
-        </div>
-
-        <div>
-          <div class="eyebrow">RECENT SESSIONS ({selected.sessions.length})</div>
-          {#if selected.sessions.length === 0}
-            <div class="empty py-4">No recent sessions.</div>
-          {:else}
-            <div class="space-y-2">
-              {#each selected.sessions as s}
-                <div class="p-2.5 rounded border border-[var(--line)] flex items-center justify-between gap-2">
-                  <div>
-                    <div class="font-mono text-xs font-bold">{s.session_id.slice(0, 14)}… · score {s.notability}</div>
-                    <div class="text-xs text-[var(--muted)]">
-                      {s.event_count} events · {s.error_count} errors · {s.exit_url}
-                    </div>
-                  </div>
-                  <button type="button" onclick={() => onOpenSession(s.session_id)} class="py-1 px-2 text-xs">
-                    Inspect
-                  </button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/if}
-    </div>
+      </div>
+    {:else}
+      <div class="card p-12 text-center text-sm text-zinc-400">
+        Select a person on the left to view their traits and sessions.
+      </div>
+    {/if}
   </div>
 </div>
+EOF'

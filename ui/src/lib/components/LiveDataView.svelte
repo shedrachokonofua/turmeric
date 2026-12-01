@@ -17,15 +17,25 @@
   let loading = $state(false);
   let errMsg = $state('');
 
+  function describeEvent(ev: EventRecord): string {
+    const p = ev.properties as Record<string, unknown>;
+    const path = typeof p.$pathname === 'string' ? p.$pathname : '';
+    const elName = typeof p.$el_name === 'string' ? p.$el_name : typeof p.$el_text === 'string' ? p.$el_text : '';
+    if (ev.event === '$pageview') return `Viewed ${path || String(p.$current_url ?? '/')}`;
+    if (ev.event === '$pageleave') return `Left ${path || '/'}`;
+    if (ev.event === '$autocapture') return elName ? `Clicked "${elName}" on ${path}` : `Clicked on ${path}`;
+    return `${ev.event} ${path}`;
+  }
+
   async function loadAll() {
     if (!projectId) return;
     loading = true;
     errMsg = '';
     try {
       const [ev, warn, cmp] = await Promise.all([
-        api.events({ limit: 50 }).catch(() => ({ events: [], next_cursor: null })),
-        api.warnings(projectId).catch(() => ({ warnings: [] })),
-        api.releaseCompare(projectId).catch(() => null),
+        api.events({ project: projectSlug, limit: 50 }),
+        api.warnings(projectId),
+        api.releaseCompare(projectId),
       ]);
       events = ev.events;
       warnings = warn.warnings;
@@ -44,79 +54,89 @@
   });
 </script>
 
-<div class="space-y-4">
-  <div class="panel p-4 flex items-center justify-between">
-    <div>
-      <div class="eyebrow">LIVE EVENTS, RELEASE GUARD & DATA QUALITY</div>
-      <div class="text-sm font-bold">Project: {projectSlug} ({projectId})</div>
+<div class="space-y-5">
+  <div class="flex items-center justify-between gap-3">
+    <div class="text-xs text-zinc-400 font-mono">
+      {projectSlug} · {projectId}
     </div>
-    <button onclick={loadAll} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button>
+    <button class="btn text-xs" onclick={loadAll} disabled={loading}>
+      {loading ? 'Refreshing…' : 'Refresh'}
+    </button>
   </div>
 
   {#if errMsg}
-    <div class="panel error">{errMsg}</div>
+    <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
   {/if}
 
   {#if releaseCmp}
-    <div class="panel p-4 space-y-2">
-      <div class="eyebrow">RELEASE GUARD (LAST 24H VS PRIOR 24H)</div>
-      <div class="flex flex-wrap gap-6 text-sm font-mono">
-        <span>Regressed: <strong class={releaseCmp.regressed ? 'text-[#a23723]' : 'text-[#57935a]'}>{String(releaseCmp.regressed)}</strong></span>
-        <span>Crash-free: {((Number(releaseCmp.crash_free_before ?? 1)) * 100).toFixed(1)}% → {((Number(releaseCmp.crash_free_after ?? 1)) * 100).toFixed(1)}%</span>
+    <div class="card p-5 flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <div class="eyebrow">Release Guard (Last 24h vs Prior 24h)</div>
+        <div class="text-sm text-zinc-200 mt-1">
+          Crash-free rate:
+          <span class="font-mono font-semibold">
+            {((Number(releaseCmp.crash_free_before ?? 1)) * 100).toFixed(1)}% → {((Number(releaseCmp.crash_free_after ?? 1)) * 100).toFixed(1)}%
+          </span>
+        </div>
       </div>
+      <span class="badge {releaseCmp.regressed ? 'badge-danger' : 'badge-success'}">
+        {releaseCmp.regressed ? 'Regression detected' : 'Healthy'}
+      </span>
     </div>
   {/if}
 
-  <div class="panel p-4 space-y-2">
-    <div class="eyebrow">INGESTION WARNINGS ({warnings.length})</div>
-    {#if warnings.length === 0}
-      <div class="text-xs text-[var(--muted)]">Zero ingestion warnings — all payloads accepted cleanly.</div>
-    {:else}
-      <table>
-        <thead><tr><th>Channel</th><th>Reason</th><th>Count</th><th>Last Seen</th></tr></thead>
-        <tbody>
-          {#each warnings as w}
-            <tr>
-              <td class="font-mono text-xs">{w.channel}</td>
-              <td class="font-mono text-xs">{w.reason}</td>
-              <td class="font-mono">{w.count}</td>
-              <td class="time">{new Date(w.last_seen).toLocaleString()}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    {/if}
-  </div>
-
-  <div class="panel overflow-hidden">
-    <div class="p-3 border-b border-[var(--line)] font-bold text-sm">Live Event Stream ({events.length})</div>
+  <div class="card overflow-hidden">
+    <div class="px-5 py-3 border-b border-[#27272e] flex justify-between items-center">
+      <span class="eyebrow">Recent Events ({events.length})</span>
+    </div>
     {#if events.length === 0}
-      <div class="empty">No events in stream yet.</div>
+      <div class="p-8 text-center text-xs text-zinc-500">No recent events found.</div>
     {:else}
-      <div class="table-scroll max-h-[480px]">
-        <table>
+      <div class="overflow-x-auto">
+        <table class="data-table">
           <thead>
             <tr>
               <th>Time</th>
               <th>Event</th>
+              <th>What happened</th>
               <th>Session</th>
-              <th>Release</th>
-              <th>Properties</th>
             </tr>
           </thead>
           <tbody>
-            {#each events as ev}
+            {#each events as ev (ev.uuid)}
               <tr>
-                <td class="time">{new Date(ev.ts).toLocaleTimeString()}</td>
-                <td class="event-name font-mono text-xs">{ev.event}</td>
-                <td class="font-mono text-xs">{ev.session_id ? ev.session_id.slice(0, 12) : '—'}</td>
-                <td class="font-mono text-xs">{ev.release || '—'}</td>
-                <td class="font-mono text-[11px]">{JSON.stringify(ev.properties).slice(0, 140)}</td>
+                <td class="font-mono text-xs text-zinc-400 whitespace-nowrap">
+                  {new Date(ev.ts).toLocaleTimeString()}
+                </td>
+                <td><span class="badge font-mono">{ev.event}</span></td>
+                <td class="text-xs text-zinc-200">{describeEvent(ev)}</td>
+                <td class="font-mono text-xs text-zinc-500">{ev.session_id.slice(0, 12)}</td>
               </tr>
             {/each}
           </tbody>
         </table>
       </div>
+    {/if}
+  </div>
+
+  <div class="card p-5 space-y-3">
+    <div class="eyebrow">Ingestion Warnings ({warnings.length})</div>
+    {#if warnings.length === 0}
+      <div class="text-xs text-zinc-500">No ingestion warnings — all batches validated cleanly.</div>
+    {:else}
+      <table class="data-table">
+        <thead><tr><th>Channel</th><th>Reason</th><th>Count</th><th>Last Seen</th></tr></thead>
+        <tbody>
+          {#each warnings as w}
+            <tr>
+              <td class="font-mono text-xs">{w.channel}</td>
+              <td class="text-xs text-amber-300">{w.reason}</td>
+              <td class="font-mono text-xs">{w.count}</td>
+              <td class="font-mono text-xs text-zinc-400">{new Date(w.last_seen).toLocaleString()}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
     {/if}
   </div>
 </div>

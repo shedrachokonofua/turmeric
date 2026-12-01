@@ -10,36 +10,46 @@
   let {
     api,
     projectId,
+    projectSlug,
     onOpenSession,
   }: {
     api: TurmericApi;
     projectId: string;
-    onOpenSession: (sessionId: string) => void;
+    projectSlug: string;
+    onOpenSession: (sid: string) => void;
   } = $props();
 
   let notableSessions = $state<SessionSummary[]>([]);
   let topErrors = $state<ErrorGroup[]>([]);
   let scanners = $state<AiScanner[]>([]);
   let findings = $state<AiScannerResult[]>([]);
-  let loading = $state(false);
-  let errMsg = $state('');
-
-  // Investigator chat
-  let question = $state('What are the most urgent frontend bugs or failed API calls in the last 7 days?');
+  let question = $state('What broke or frustrated users recently?');
   let answer = $state('');
   let answerMode = $state('');
   let asking = $state(false);
-
-  // Create scanner form
-  let scannerName = $state('Breakage & Rageclick Scout');
-  let scannerKind = $state('breakage');
-  let scannerExecutor = $state('direct');
-  let scannerPrompt = $state('Flag UI regressions, failed mutations, and unhandled exceptions.');
   let runningScannerId = $state('');
+  let newName = $state('');
+  let newPrompt = $state('Flag any session with errors, 5xx API failures, or repeated clicks.');
+  let copiedMcp = $state(false);
+  let errMsg = $state('');
+
+  const mcpSnippet = $derived(
+    JSON.stringify(
+      {
+        mcpServers: {
+          turmeric: {
+            url: `${typeof window !== 'undefined' ? window.location.origin : 'https://turmeric.home.shdr.ch'}/mcp`,
+            headers: { Authorization: 'Bearer ${TURMERIC_API_TOKEN}' },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
 
   async function loadAll() {
     if (!projectId) return;
-    loading = true;
     errMsg = '';
     try {
       const [watch, sc] = await Promise.all([
@@ -52,13 +62,12 @@
       scanners = sc.scanners;
     } catch (e) {
       errMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      loading = false;
     }
   }
 
-  async function askInvestigator() {
-    if (!question.trim() || !projectId) return;
+  async function askInvestigator(e: Event) {
+    e.preventDefault();
+    if (!question.trim()) return;
     asking = true;
     errMsg = '';
     try {
@@ -72,25 +81,23 @@
     }
   }
 
-  async function addScanner() {
-    if (!scannerName.trim() || !projectId) return;
-    try {
-      await api.createScanner(projectId, {
-        name: scannerName.trim(),
-        kind: scannerKind,
-        prompt: scannerPrompt.trim(),
-        executor: scannerExecutor,
-        model: '',
-        sample_rate: 1.0,
-        max_budget_cents: 500,
-      });
-      await loadAll();
-    } catch (e) {
-      errMsg = e instanceof Error ? e.message : String(e);
-    }
+  async function addScanner(e: Event) {
+    e.preventDefault();
+    if (!newName.trim() || !newPrompt.trim()) return;
+    await api.createScanner(projectId, {
+      name: newName.trim(),
+      kind: 'scout',
+      prompt: newPrompt.trim(),
+      executor: 'direct',
+      model: 'gpt-4o-mini',
+      sample_rate: 1,
+      max_budget_cents: 500,
+    });
+    newName = '';
+    await loadAll();
   }
 
-  async function runNow(id: string) {
+  async function runScanner(id: string) {
     runningScannerId = id;
     try {
       await api.runScanner(projectId, id);
@@ -102,14 +109,14 @@
     }
   }
 
-  async function rate(id: string, rating: 'good' | 'bad') {
-    await api.rateScannerResult(projectId, id, rating);
-    await loadAll();
-  }
-
-  async function removeScanner(id: string) {
-    await api.deleteScanner(projectId, id);
-    await loadAll();
+  async function copyMcp() {
+    try {
+      await navigator.clipboard.writeText(mcpSnippet);
+      copiedMcp = true;
+      setTimeout(() => (copiedMcp = false), 2000);
+    } catch {
+      // ignore
+    }
   }
 
   $effect(() => {
@@ -120,79 +127,66 @@
 
 <div class="space-y-5">
   {#if errMsg}
-    <div class="panel error">{errMsg}</div>
+    <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
   {/if}
 
-  <!-- Investigator Chat + MCP Config -->
-  <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-    <div class="lg:col-span-8 panel p-4 space-y-3">
+  <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+    <!-- AI Investigator -->
+    <div class="lg:col-span-7 card p-5 space-y-4">
       <div class="flex items-center justify-between">
         <div>
-          <div class="eyebrow">AI INVESTIGATOR</div>
-          <h2 class="text-xl">Ask Turmeric about frontend bugs</h2>
+          <div class="eyebrow">AI Frontend Investigator</div>
+          <div class="text-xs text-zinc-400 mt-0.5">Ask about errors, friction, or user behavior in {projectSlug}</div>
         </div>
         {#if answerMode}
-          <span class="font-mono text-xs px-2 py-0.5 rounded bg-[#e9eddf]">mode: {answerMode}</span>
+          <span class="badge font-mono">{answerMode}</span>
         {/if}
       </div>
-      <div class="flex gap-2">
-        <input
-          type="text"
-          bind:value={question}
-          placeholder="Why are users failing to save settings?"
-          class="flex-1 text-sm"
-          onkeydown={(e) => e.key === 'Enter' && askInvestigator()}
-        />
-        <button onclick={askInvestigator} disabled={asking}>{asking ? 'Investigating…' : 'Investigate'}</button>
-      </div>
+
+      <form onsubmit={askInvestigator} class="flex gap-2">
+        <input class="input flex-1 text-xs" bind:value={question} />
+        <button type="submit" class="btn btn-primary text-xs" disabled={asking}>
+          {asking ? 'Analyzing…' : 'Investigate'}
+        </button>
+      </form>
+
       {#if answer}
-        <pre class="max-w-full whitespace-pre-wrap text-xs font-mono p-3 rounded border border-[var(--line)]">{answer}</pre>
+        <pre class="code-block max-h-96">{answer}</pre>
       {/if}
     </div>
 
-    <div class="lg:col-span-4 panel p-4 space-y-2">
-      <div class="eyebrow">MCP SERVER (13 TOOLS)</div>
-      <p class="text-xs text-[var(--muted)] m-0">
-        Connect Claude Code, Cursor, or Antigravity directly to live frontend debugging sessions:
-      </p>
-      <pre class="max-w-full text-[11px] font-mono p-2.5 rounded border border-[var(--line)]">{JSON.stringify(
-        {
-          mcpServers: {
-            turmeric: {
-              url: `${typeof window !== 'undefined' ? window.location.origin : 'https://turmeric.home.shdr.ch'}/mcp`,
-              headers: { Authorization: 'Bearer <YOUR_API_TOKEN>' },
-            },
-          },
-        },
-        null,
-        2,
-      )}</pre>
+    <!-- MCP Config -->
+    <div class="lg:col-span-5 card p-5 space-y-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <div class="eyebrow">MCP Server (14 Tools)</div>
+          <div class="text-xs text-zinc-400 mt-0.5">Connect Claude Code, Cursor, or Antigravity</div>
+        </div>
+        <button class="btn text-xs" onclick={copyMcp}>
+          {copiedMcp ? 'Copied' : 'Copy JSON'}
+        </button>
+      </div>
+      <pre class="code-block text-[11px]">{mcpSnippet}</pre>
     </div>
   </div>
 
   <!-- What to Watch -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <div class="panel p-4 space-y-3">
-      <div class="flex items-center justify-between">
-        <div>
-          <div class="eyebrow">WHAT TO WATCH</div>
-          <h2 class="text-lg">Notable Sessions ({notableSessions.length})</h2>
-        </div>
-        <button onclick={loadAll} disabled={loading} class="quiet">{loading ? '…' : 'Refresh'}</button>
-      </div>
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+    <div class="card p-5 space-y-3">
+      <div class="eyebrow">Notable Sessions ({notableSessions.length})</div>
       {#if notableSessions.length === 0}
-        <div class="empty py-6">No high-notability sessions flagged yet.</div>
+        <div class="py-6 text-xs text-zinc-500">No high-notability sessions flagged right now.</div>
       {:else}
-        <div class="space-y-2">
-          {#each notableSessions.slice(0, 6) as s}
-            <div class="p-2.5 rounded border border-[var(--line)] flex items-center justify-between gap-2">
+        <div class="divide-y divide-[#27272e]">
+          {#each notableSessions as s}
+            <div class="py-2.5 flex items-center justify-between gap-3">
               <div class="min-w-0">
-                <div class="font-mono text-xs font-bold">{s.session_id.slice(0, 14)}… · score {s.notability}/100</div>
-                <div class="text-xs text-[var(--muted)] truncate">
-                  {s.error_count} JS errs · {s.network_error_count} net errs · frust {s.frustration_score} · {s.exit_url}
+                <div class="font-mono text-xs text-zinc-100 truncate">{s.entry_url || s.session_id}</div>
+                <div class="text-[11px] text-zinc-400 mt-0.5">
+                  notability {s.notability} · {s.error_count} err · {s.network_error_count} net err
                 </div>
               </div>
-              <button type="button" onclick={() => onOpenSession(s.session_id)} class="py-1 px-2.5 text-xs shrink-0">
+              <button class="btn text-xs shrink-0" onclick={() => onOpenSession(s.session_id)}>
                 Inspect
               </button>
             </div>
@@ -201,28 +195,19 @@
       {/if}
     </div>
 
-    <div class="panel p-4 space-y-3">
-      <div>
-        <div class="eyebrow">SPIKING ISSUES</div>
-        <h2 class="text-lg">Top Errors ({topErrors.length})</h2>
-      </div>
+    <div class="card p-5 space-y-3">
+      <div class="eyebrow">Top Errors ({topErrors.length})</div>
       {#if topErrors.length === 0}
-        <div class="empty py-6">No errors recorded in the last 7 days.</div>
+        <div class="py-6 text-xs text-zinc-500">No errors in recent sessions.</div>
       {:else}
-        <div class="space-y-2">
-          {#each topErrors.slice(0, 6) as e}
-            <div class="p-2.5 rounded border border-[var(--line)] flex items-center justify-between gap-2">
+        <div class="divide-y divide-[#27272e]">
+          {#each topErrors as e}
+            <div class="py-2.5 flex items-center justify-between gap-3">
               <div class="min-w-0">
-                <div class="text-xs font-bold text-[#a23723] truncate">{e.error_type}: {e.message}</div>
-                <div class="text-[11px] font-mono text-[var(--muted)]">
-                  {e.count}× · {e.sessions_affected} sessions · {e.sample_url}
-                </div>
+                <div class="text-xs text-red-300 truncate">{e.message}</div>
+                <div class="font-mono text-[11px] text-zinc-500">{e.sample_url}</div>
               </div>
-              {#if e.sample_session_id}
-                <button type="button" onclick={() => onOpenSession(e.sample_session_id)} class="py-1 px-2.5 text-xs shrink-0">
-                  Session
-                </button>
-              {/if}
+              <span class="badge badge-danger font-mono shrink-0">{e.count}×</span>
             </div>
           {/each}
         </div>
@@ -230,45 +215,36 @@
     </div>
   </div>
 
-  <!-- AI Scanners / Scouts + Calibration -->
-  <div class="panel p-4 space-y-4">
-    <div>
-      <div class="eyebrow">AI SCANNERS & SCOUTS (PII-GATED)</div>
-      <h2 class="text-lg">Automated Session Evaluation & Calibration</h2>
-    </div>
-
-    <div class="grid grid-cols-1 md:grid-cols-5 gap-2">
-      <input type="text" bind:value={scannerName} placeholder="Scanner name" class="text-sm" />
-      <select bind:value={scannerKind} class="m-0 text-sm">
-        <option value="breakage">Breakage</option>
-        <option value="frustration">Frustration</option>
-        <option value="summary">Summary</option>
-        <option value="funnel_usability">Funnel Usability</option>
-        <option value="custom">Custom</option>
-      </select>
-      <select bind:value={scannerExecutor} class="m-0 text-sm">
-        <option value="direct">Direct (LLM / Heuristic)</option>
-        <option value="daimyo">Daimyo Agent</option>
-      </select>
-      <input type="text" bind:value={scannerPrompt} placeholder="Custom instructions…" class="text-sm" />
-      <button onclick={addScanner}>Add Scanner</button>
-    </div>
+  <!-- AI Scanners -->
+  <div class="card p-5 space-y-4">
+    <div class="eyebrow">AI Scanners & Scouts ({scanners.length})</div>
+    <form onsubmit={addScanner} class="grid grid-cols-1 md:grid-cols-12 gap-2">
+      <input class="input md:col-span-3 text-xs" placeholder="Scanner name" bind:value={newName} />
+      <input class="input md:col-span-7 text-xs" placeholder="What should it scan sessions for?" bind:value={newPrompt} />
+      <button type="submit" class="btn btn-primary md:col-span-2 text-xs">Create</button>
+    </form>
 
     {#if scanners.length > 0}
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {#each scanners as sc}
-          <div class="p-3 rounded border border-[var(--line)] bg-[#f8f8f0] flex items-center justify-between gap-2">
-            <div>
-              <div class="font-bold text-sm">{sc.name}</div>
-              <div class="font-mono text-[11px] text-[var(--muted)]">
-                kind={sc.kind} · executor={sc.executor} · budget=${(sc.max_budget_cents / 100).toFixed(2)}
-              </div>
+      <div class="divide-y divide-[#27272e] border border-[#27272e] rounded-lg overflow-hidden">
+        {#each scanners as sc (sc.id)}
+          <div class="p-3.5 bg-[#0c0c0f] flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-sm font-medium text-zinc-100">{sc.name}</div>
+              <div class="text-xs text-zinc-400 truncate">{sc.prompt}</div>
             </div>
-            <div class="flex gap-2">
-              <button onclick={() => runNow(sc.id)} disabled={runningScannerId === sc.id} class="py-1 px-2.5 text-xs">
-                {runningScannerId === sc.id ? 'Running…' : 'Run Now'}
+            <div class="flex gap-2 shrink-0">
+              <button class="btn text-xs" onclick={() => runScanner(sc.id)} disabled={runningScannerId === sc.id}>
+                {runningScannerId === sc.id ? 'Running…' : 'Run now'}
               </button>
-              <button onclick={() => removeScanner(sc.id)} class="quiet">Delete</button>
+              <button
+                class="btn-ghost text-xs text-red-400 px-2 py-1 rounded"
+                onclick={async () => {
+                  await api.deleteScanner(projectId, sc.id);
+                  await loadAll();
+                }}
+              >
+                Delete
+              </button>
             </div>
           </div>
         {/each}
@@ -276,34 +252,33 @@
     {/if}
 
     {#if findings.length > 0}
-      <div class="space-y-2">
-        <div class="eyebrow">RECENT SCANNER FINDINGS ({findings.length})</div>
-        {#each findings.slice(0, 15) as f}
-          <div class="p-3 rounded border border-[var(--line)] flex flex-wrap items-start justify-between gap-3">
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2">
-                <span class="px-1.5 py-0.5 text-[10px] font-mono rounded uppercase {f.severity === 'high' ? 'bg-[#a23723] text-white' : 'bg-[#e9eddf]'}">
-                  {f.severity}
-                </span>
-                <strong class="text-sm">{f.title}</strong>
+      <div class="space-y-2 pt-2">
+        <div class="eyebrow">Scanner Findings ({findings.length})</div>
+        {#each findings as f (f.id)}
+          <div class="card-subtle p-3.5 flex items-start justify-between gap-3">
+            <div class="space-y-1 min-w-0">
+              <div class="text-xs font-medium text-zinc-100">{f.summary}</div>
+              <div class="font-mono text-[11px] text-zinc-500">
+                Session {f.session_id.slice(0, 12)} · score {f.score}
               </div>
-              <p class="text-xs text-[var(--muted)] my-1">{f.summary}</p>
-              <button type="button" onclick={() => onOpenSession(f.session_id)} class="quiet p-0 underline">
-                Inspect session {f.session_id.slice(0, 12)}…
-              </button>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
+            <div class="flex gap-1.5 shrink-0">
+              <button class="btn text-xs" onclick={() => onOpenSession(f.session_id)}>Open</button>
               <button
-                type="button"
-                onclick={() => rate(f.id, 'good')}
-                class="py-1 px-2 text-xs {f.calibration_rating === 'good' ? 'bg-[#57935a]' : 'quiet border border-[var(--line)]'}"
+                class="btn text-xs"
+                onclick={async () => {
+                  await api.rateScannerResult(projectId, f.id, 'good');
+                  await loadAll();
+                }}
               >
                 Good
               </button>
               <button
-                type="button"
-                onclick={() => rate(f.id, 'bad')}
-                class="py-1 px-2 text-xs {f.calibration_rating === 'bad' ? 'bg-[#a23723]' : 'quiet border border-[var(--line)]'}"
+                class="btn text-xs"
+                onclick={async () => {
+                  await api.rateScannerResult(projectId, f.id, 'bad');
+                  await loadAll();
+                }}
               >
                 Bad
               </button>

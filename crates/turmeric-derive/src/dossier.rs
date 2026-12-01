@@ -393,20 +393,153 @@ fn is_frustration_event(event: &str) -> bool {
 }
 
 fn format_event_headline(event: &str, props: &Value) -> String {
-    let el = props
-        .get("$el_name")
-        .or_else(|| props.get("$el_text"))
+    let pathname = props
+        .get("$pathname")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
     let url = props
         .get("$current_url")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    match (event, el, url) {
-        ("$pageview", _, Some(u)) => format!("Pageview {u}"),
-        (ev, Some(name), _) => format!("{ev} on \"{}\"", truncate(name, 80)),
-        (ev, None, Some(u)) => format!("{ev} ({})", truncate(u, 100)),
-        (ev, None, None) => ev.to_string(),
+    let title = props
+        .get("$title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    if event == "$pageview" {
+        return match (title, pathname, url) {
+            (Some(t), Some(p), _) => {
+                format!("Viewed \"{}\" ({})", truncate(t, 60), truncate(p, 80))
+            }
+            (None, Some(p), _) => format!("Viewed {}", truncate(p, 100)),
+            (_, None, Some(u)) => format!("Viewed {}", truncate(u, 100)),
+            _ => "Pageview".to_string(),
+        };
+    }
+
+    if event == "$pageleave" {
+        let scroll = props.get("$scroll_depth").and_then(Value::as_f64);
+        let loc = pathname.or(url).unwrap_or("page");
+        return match scroll {
+            Some(pct) if pct > 0.0 => format!("Left {} ({:.0}% scrolled)", truncate(loc, 80), pct),
+            _ => format!("Left {}", truncate(loc, 80)),
+        };
+    }
+
+    let first_el = props
+        .get("$elements")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    let tag = first_el
+        .and_then(|e| e.get("tag"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let role = first_el
+        .and_then(|e| e.get("attributes"))
+        .and_then(|a| a.get("role"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let href = first_el
+        .and_then(|e| e.get("attributes"))
+        .and_then(|a| a.get("href"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let aria = first_el
+        .and_then(|e| e.get("attributes"))
+        .and_then(|a| a.get("aria-label"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let el_id = first_el
+        .and_then(|e| e.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let el_label = props
+        .get("$el_name")
+        .or_else(|| props.get("$el_text"))
+        .or_else(|| props.get("$element_text"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            first_el
+                .and_then(|e| e.get("text"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or(aria);
+    let selector = props
+        .get("$element_selector")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    let noun = if !role.is_empty() {
+        role
+    } else if tag == "a" {
+        "link"
+    } else if tag == "button" {
+        "button"
+    } else if tag == "input" || tag == "textarea" || tag == "select" {
+        "field"
+    } else {
+        "element"
+    };
+
+    if event == "$autocapture" {
+        let ev_type = props
+            .get("$event_type")
+            .and_then(Value::as_str)
+            .unwrap_or("click");
+        let verb = match ev_type {
+            "submit" => "Submitted",
+            "change" => "Changed",
+            _ => "Clicked",
+        };
+        if let (Some(label), Some(h)) = (el_label, href) {
+            return format!(
+                "{verb} {noun} \"{}\" → {}",
+                truncate(label, 60),
+                truncate(h, 80)
+            );
+        }
+        if let Some(label) = el_label {
+            return format!("{verb} {noun} \"{}\"", truncate(label, 80));
+        }
+        if let Some(h) = href {
+            return format!("{verb} link → {}", truncate(h, 90));
+        }
+        if let Some(id) = el_id {
+            return format!("{verb} {tag}#{id}");
+        }
+        if let Some(sel) = selector {
+            return format!("{verb} {}", truncate(sel, 80));
+        }
+        if let Some(p) = pathname {
+            return format!("{verb} {noun} on {}", truncate(p, 80));
+        }
+        return format!("{verb} {noun}");
+    }
+
+    let friendly = match event {
+        "$rageclick" => "Rage clicked",
+        "$dead_click" | "$deadclick" => "Dead clicked",
+        "$slow_click" => "Slow clicked",
+        "$error_click" | "$errorclick" => "Error clicked",
+        "$api_error_click" => "API error after click",
+        "$mouse_thrash" => "Mouse thrash",
+        "$excessive_scroll" => "Excessive scroll",
+        "$back_and_forth" => "Back-and-forth navigation",
+        other => other,
+    };
+
+    match (el_label, selector, pathname.or(url)) {
+        (Some(name), Some(sel), _) => format!(
+            "{friendly} \"{}\" ({})",
+            truncate(name, 60),
+            truncate(sel, 50)
+        ),
+        (Some(name), None, _) => format!("{friendly} \"{}\"", truncate(name, 80)),
+        (None, Some(sel), _) => format!("{friendly} {}", truncate(sel, 80)),
+        (None, None, Some(loc)) => format!("{friendly} on {}", truncate(loc, 90)),
+        (None, None, None) => friendly.to_string(),
     }
 }
 

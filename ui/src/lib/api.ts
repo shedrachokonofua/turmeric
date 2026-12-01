@@ -150,8 +150,17 @@ export type SessionDossier = {
   project_slug: string;
   session_id: string;
   summary: SessionSummary;
-  key_moments: Array<{ offset_ms: number; kind: string; severity: string; summary: string }>;
-  entries: Array<{ offset_ms: number; ts: string; kind: string; summary: string; detail?: string }>;
+  key_moments: Array<{ cite: string; offset_ms: number; category: string; summary: string }>;
+  entries: Array<{
+    cite: string;
+    offset_ms: number;
+    ts: string;
+    channel: string;
+    severity: string;
+    headline: string;
+    detail?: string;
+    trace_id?: string;
+  }>;
   truncated: boolean;
   total_entries: number;
   markdown: string;
@@ -337,6 +346,7 @@ export type AiScannerResult = {
 };
 
 type EventFilters = {
+  project?: string;
   limit?: number;
   cursor?: string;
   event?: string;
@@ -609,6 +619,17 @@ export function createApi(
     },
     rateScannerResult(projectId: string, id: string, rating: 'good' | 'bad'): Promise<AiScannerResult> {
       return request(`projects/${projectId}/scanners/results/${id}/rate`, new URLSearchParams(), undefined, 'POST', { rating });
+    },
+    uxDiagnostics(projectId: string, since?: string, until?: string): Promise<{
+      forms: Array<{ form_selector: string; path: string; sessions_started: number; sessions_submitted: number; completion_rate: number; field_interactions: number; abandonment_count: number; error_count: number }>;
+      third_party_tax: Array<{ host: string; request_count: number; error_count: number; error_rate: number; avg_duration_ms: number; p95_duration_ms: number; total_duration_ms: number }>;
+      dead_or_frustrating_elements: Array<{ selector: string; path: string; total_clicks: number; frustrated_clicks: number; frustration_rate: number; affected_sessions: number }>;
+      hydration_mismatches: Array<{ route: string; occurrence_count: number; sample_message: string; sample_fingerprint: string }>;
+    }> {
+      return request(`projects/${projectId}/ux-diagnostics`, toParams({ since, until }));
+    },
+    getQueryJob(projectId: string, jobId: string): Promise<Record<string, unknown>> {
+      return request(`projects/${projectId}/queries/${encodeURIComponent(jobId)}`);
     },
     aiWatch(projectId: string): Promise<{
       notable_sessions: SessionSummary[];

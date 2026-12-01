@@ -129,6 +129,27 @@ pub fn api_routes() -> Router<AppState> {
             "/api/v1/projects/{project}/scanners/results/{id}/rate",
             post(rate_scanner_result),
         )
+        // AI Scanners / Scouts (/ai/scanners OpenAPI aliases)
+        .route(
+            "/api/v1/projects/{project}/ai/scanners",
+            get(list_scanners).post(create_scanner),
+        )
+        .route(
+            "/api/v1/projects/{project}/ai/scanners/{id}",
+            delete(delete_scanner),
+        )
+        .route(
+            "/api/v1/projects/{project}/ai/scanners/{id}/run",
+            post(run_scanner),
+        )
+        .route(
+            "/api/v1/projects/{project}/ai/scanners/results",
+            get(list_scanner_results),
+        )
+        .route(
+            "/api/v1/projects/{project}/ai/scanners/results/{id}/rate",
+            post(rate_scanner_result),
+        )
         // AI Watch & Investigator
         .route("/api/v1/projects/{project}/ai/watch", get(ai_watch_feed))
         .route(

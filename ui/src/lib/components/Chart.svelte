@@ -1,36 +1,49 @@
 <script lang="ts">
-  import * as echarts from 'echarts';
   import { onMount } from 'svelte';
+  import * as echarts from 'echarts';
 
   let {
     option,
-    height = '280px',
+    height = '300px',
   }: {
     option: Record<string, unknown>;
     height?: string;
   } = $props();
 
-  let el: HTMLDivElement | undefined = $state();
-  let instance: echarts.ECharts | undefined;
+  let el: HTMLDivElement | null = null;
+  let instance: echarts.ECharts | null = null;
 
   onMount(() => {
     if (!el) return;
-    instance = echarts.init(el);
-    instance.setOption(option, true);
-    const observer = new ResizeObserver(() => instance?.resize());
-    observer.observe(el);
+    instance = echarts.init(el, 'dark');
+    const themed = {
+      backgroundColor: 'transparent',
+      textStyle: { color: '#a1a1aa', fontFamily: 'Inter, sans-serif' },
+      ...option,
+    };
+    instance.setOption(themed, true);
+    const ro = new ResizeObserver(() => instance?.resize());
+    ro.observe(el);
     return () => {
-      observer.disconnect();
+      ro.disconnect();
       instance?.dispose();
-      instance = undefined;
+      instance = null;
     };
   });
 
   $effect(() => {
     if (instance && option) {
-      instance.setOption(option, true);
+      instance.setOption(
+        {
+          backgroundColor: 'transparent',
+          textStyle: { color: '#a1a1aa', fontFamily: 'Inter, sans-serif' },
+          ...option,
+        },
+        true,
+      );
     }
   });
 </script>
 
-<div bind:this={el} class="w-full" style="height: {height};"></div>
+<div bind:this={el} class="w-full" style={`height:${height}`}></div>
+EOF'

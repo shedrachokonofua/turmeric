@@ -8,6 +8,8 @@
     "test": "bun test src"
   },
   "dependencies": {
+    "@lucide/svelte": "^1.85.0",
+    "bits-ui": "^2.22.0",
     "echarts": "6.0.0"
   },
   "devDependencies": {
