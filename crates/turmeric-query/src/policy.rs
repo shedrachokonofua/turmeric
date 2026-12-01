@@ -214,9 +214,11 @@ fn check_key(key: &str) -> Result<(), PolicyError> {
             detail: format!("selector key exceeds {MAX_SELECTOR_LENGTH} bytes"),
         });
     }
-    if key.contains('\0') {
+    // The restriction digest delimits selectors with tab and newline, so a
+    // key carrying either would collide with a different selector set.
+    if key.chars().any(|ch| ch.is_control()) {
         return Err(PolicyError::Invalid {
-            detail: "selector keys must not contain NUL".to_owned(),
+            detail: "selector keys must not contain control characters".to_owned(),
         });
     }
     Ok(())

@@ -3,7 +3,9 @@ mod support;
 
 use chrono::Utc;
 use serde_json::json;
-use turmeric_query::{CompileContext, DateRange, Insight, InsightError, Parameter, compile};
+use turmeric_query::{
+    CompileContext, DateRange, Insight, InsightError, Parameter, ProjectReadCapability, compile,
+};
 
 fn insight(event: &str) -> Insight {
     serde_json::from_value(json!({
@@ -19,7 +21,6 @@ fn context(project_id: &str) -> CompileContext<'_> {
         timezone: "Europe/Berlin",
         now: "2026-03-30T10:00:00Z".parse().unwrap(),
         test_account_filters: &[],
-        leaf: Default::default(),
     }
 }
 
@@ -104,7 +105,10 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
     // Event text must survive HTTP named-parameter transport unchanged.
     let event = "visit' ? ?? ?fields\n\t\\";
     let hostile = "key'\\{p0:String} OR 1=1 --";
@@ -273,16 +277,15 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         name: event.into(),
         math: turmeric_query::Math::Total,
     }];
-    let isolated = compile(&input, context(&b))
+    let error = compile(&input, context(&b))
         .unwrap()
         .execute(&reader)
         .await
-        .map(|result| match result {
-            turmeric_query::QueryResult::Trends(result) => result,
-            _ => panic!("expected Trends"),
-        })
-        .unwrap();
-    assert!(isolated.series.iter().all(|s| s.buckets.is_empty()));
+        .expect_err("a project-A reader cannot execute project-B SQL");
+    assert!(
+        error.to_string().contains("different read capability"),
+        "{error}"
+    );
     for (kind, expected) in [
         ("sum", 10.0),
         ("avg", 5.0),
@@ -480,7 +483,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         assert_eq!(total, expected, "person {key} {operator}");
         // The nested profile source is guarded even without tenant row policies.
         let result = compiled
-            .execute(&admin)
+            .execute(&ProjectReadCapability::new(admin.clone(), a.clone()))
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -501,7 +504,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let compiled = compile(&input, context(&a)).unwrap();
         assert!(!compiled.sql().contains(hostile));
         let result = compiled
-            .execute(&admin)
+            .execute(&ProjectReadCapability::new(admin.clone(), a.clone()))
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,

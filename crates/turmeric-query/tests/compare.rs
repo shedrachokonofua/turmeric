@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde_json::{Number, json};
 use turmeric_query::{
-    BreakdownDimension, Bucket, CompileContext, DateRange, Insight, Parameter, RangeUnit, compile,
+    BreakdownDimension, Bucket, CompileContext, DateRange, Insight, Parameter,
+    ProjectReadCapability, RangeUnit, compile,
 };
 
 #[path = "support.rs"]
@@ -27,7 +28,6 @@ fn context<'a>(project: &'a str, timezone: &'a str) -> CompileContext<'a> {
         timezone,
         now: "2026-03-31T12:34:56Z".parse().unwrap(),
         test_account_filters: &[],
-        leaf: Default::default(),
     }
 }
 
@@ -168,7 +168,10 @@ async fn real_previous_and_cumulative_alignment() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
     // Absolute window is [Mar 29, Mar 31). Previous is therefore [Mar 27, Mar 29).
     // Berlin spring-forward is Mar 29 and fall-back is Oct 25. Counts below are
     // chosen so sparse buckets, breakdowns and both DST transitions disagree
@@ -541,7 +544,6 @@ async fn real_previous_and_cumulative_alignment() {
             timezone: "Europe/Berlin",
             now: "2026-03-31T00:00:00Z".parse().unwrap(),
             test_account_filters: &[],
-            leaf: Default::default(),
         },
     )
     .unwrap()
@@ -572,7 +574,6 @@ async fn real_previous_and_cumulative_alignment() {
             timezone: "Europe/Berlin",
             now: "2026-10-27T00:00:00Z".parse().unwrap(),
             test_account_filters: &[],
-            leaf: Default::default(),
         },
     )
     .unwrap()
@@ -611,7 +612,6 @@ async fn real_previous_and_cumulative_alignment() {
             timezone: "UTC",
             now: "2026-04-02T12:00:00Z".parse().unwrap(),
             test_account_filters: &[],
-            leaf: Default::default(),
         },
     )
     .unwrap()
@@ -631,24 +631,17 @@ async fn real_previous_and_cumulative_alignment() {
         Some(vec![bucket("2026-04-02T06:00:00Z", 1.0)])
     );
 
-    let isolated = compile(
+    let error = compile(
         &document(json!({"compare_previous": true, "cumulative": true})),
         context(&b, "Europe/Berlin"),
     )
     .unwrap()
     .execute(&reader)
     .await
-    .map(|r| match r {
-        turmeric_query::QueryResult::Trends(r) => r,
-        _ => panic!("expected Trends"),
-    })
-    .unwrap();
+    .expect_err("a project-A reader cannot execute project-B SQL");
     assert!(
-        isolated
-            .series
-            .iter()
-            .all(|series| series.buckets.is_empty()
-                && series.previous.as_ref().is_some_and(Vec::is_empty))
+        error.to_string().contains("different read capability"),
+        "{error}"
     );
     turmeric_chaccess::deprovision(&admin, &project)
         .await

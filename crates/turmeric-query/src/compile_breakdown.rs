@@ -12,11 +12,14 @@ struct BreakdownQuery<'a> {
     until: &'a str,
     filters: &'a str,
     bucket: &'a str,
-    leaf: &'a crate::ReadLeaf,
 }
 
 impl BreakdownQuery<'_> {
-    fn render(&self, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+    fn render(
+        &self,
+        read: &ReadPlan<'_>,
+        parameters: &mut Vec<(String, Parameter)>,
+    ) -> Result<String, InsightError> {
         let Self {
             breakdown,
             event_predicate,
@@ -27,7 +30,6 @@ impl BreakdownQuery<'_> {
             source,
             identity,
             sampling: _,
-            leaf: _,
             since,
             until,
             filters,
@@ -41,7 +43,7 @@ impl BreakdownQuery<'_> {
             crate::Breakdown::Person { key } => {
                 // A `derived:` key is an error here: derived properties are event properties.
                 let (_, key) = property_ref(FilterSource::Person, key)?;
-                let snapshots = Source::sampled_events(self.leaf, self.sampling, self.identity).render();
+                let snapshots = Source::sampled_events(self.sampling, self.identity).render(read);
                 ("breakdown_properties", key, format!(" AS breakdown_events LEFT JOIN (SELECT {identity} AS breakdown_person, argMax(person_properties, tuple(ts, uuid)) AS breakdown_properties FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY breakdown_person) AS snapshots ON {identity} = snapshots.breakdown_person"), FilterSource::Person)
             }
             _ => unreachable!(),
@@ -57,7 +59,7 @@ impl BreakdownQuery<'_> {
             logical,
             &bound,
             source_kind,
-            self.leaf.stored(),
+            read.property_access(),
         );
         let raw = format!("SELECT *, if(JSONHas({json}, {bound}), concat('v', {raw_value}), 'm') AS raw_dimension FROM {source}{join} WHERE {event_predicate} AND ts >= {since} AND ts < {until}{filters}");
         let dimension = if let Some(limit) = limit {

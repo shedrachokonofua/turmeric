@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use turmeric_query::{
     CompileContext, Compiled, Definitions, Insight, InsightError, Parameter, PathEdge, PathNode,
-    PathStep, PathsResult, QueryResult, References, ResultBudget, compile, compile_resolved,
-    compile_with, is_result_too_large, mirror_reads, validate,
+    PathStep, PathsResult, ProjectReadCapability, QueryResult, References, ResultBudget, compile,
+    compile_resolved, compile_with, is_result_too_large, mirror_reads, validate,
 };
 
 #[path = "support.rs"]
@@ -31,7 +31,6 @@ fn context(project_id: &str) -> CompileContext<'_> {
         timezone: "Europe/Berlin",
         now: "2026-05-01T12:00:00Z".parse().unwrap(),
         test_account_filters: &[],
-        leaf: Default::default(),
     }
 }
 
@@ -878,7 +877,7 @@ async fn provision(
     admin: &clickhouse::Client,
     url: &str,
     prefix: &str,
-) -> (String, clickhouse::Client) {
+) -> (String, ProjectReadCapability) {
     let id = format!("{prefix}-{}", uuid::Uuid::new_v4().simple());
     provision_salt(admin, url, id).await
 }
@@ -889,7 +888,7 @@ async fn provision_salt(
     admin: &clickhouse::Client,
     url: &str,
     id: String,
-) -> (String, clickhouse::Client) {
+) -> (String, ProjectReadCapability) {
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
         org_id: uuid::Uuid::new_v4(),
@@ -904,7 +903,8 @@ async fn provision_salt(
         .await
         .unwrap();
     let reader = turmeric_store::client(url, &credentials.user, &credentials.password);
-    (id, reader)
+    let cap = ProjectReadCapability::new(reader, id.clone());
+    (id, cap)
 }
 
 /// A `ch_project_id` whose sample hash keeps `alpha`, drops `beta`, and (when
@@ -935,14 +935,14 @@ async fn sampled_salt(admin: &clickhouse::Client, kept_slots: u64, want_empty: b
         .candidate
 }
 
-async fn run(input: &Insight, project: &str, reader: &clickhouse::Client) -> PathsResult {
+async fn run(input: &Insight, project: &str, reader: &ProjectReadCapability) -> PathsResult {
     let compiled = compile_resolved(reader, input, context(project))
         .await
         .unwrap();
     paths_of(&compiled, reader).await
 }
 
-async fn paths_of(compiled: &Compiled, reader: &clickhouse::Client) -> PathsResult {
+async fn paths_of(compiled: &Compiled, reader: &ProjectReadCapability) -> PathsResult {
     match compiled.execute(reader).await.unwrap() {
         QueryResult::Paths(result) => result,
         other => panic!("expected paths, got {other:?}"),

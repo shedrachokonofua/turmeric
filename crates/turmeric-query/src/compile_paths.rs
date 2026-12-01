@@ -94,6 +94,7 @@ pub struct CompiledPaths {
     parameters: Vec<(String, Parameter)>,
     max_steps: u32,
     sampling: Option<crate::SamplingEstimate>,
+    binding: ReadBinding,
 }
 
 #[derive(Clone, clickhouse::Row, Deserialize)]
@@ -473,6 +474,7 @@ fn compile_paths(
     identity: String,
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
+    read: &ReadPlan<'_>,
 ) -> Result<CompiledPaths, InsightError> {
     if insight.limit.is_some() {
         return Err(unsupported("top-N paths"));
@@ -504,10 +506,17 @@ fn compile_paths(
     // The audience (bots, test accounts) joins the same filter expression:
     // in a sampled path both ride the post-completeness match column, never
     // the scan's WHERE, so a dropped actor's steps still reach the window.
-    let filters = predicates(&insight.filters, &identity, None, &context.leaf, &mut parameters)?;
-    let audience = audience(insight, context.test_account_filters, &identity, None, &context.leaf, &mut parameters)?;
+    let filters = predicates(&insight.filters, &identity, None, read, &mut parameters)?;
+    let audience = audience(
+        insight,
+        context.test_account_filters,
+        &identity,
+        None,
+        read,
+        &mut parameters,
+    )?;
     let filters = format!("{filters}{audience}");
-    let source = plan.source(&identity, &mut parameters, None, &context.leaf)?;
+    let source = plan.source(&identity, &mut parameters, None, read)?;
     let endpoints = applied_endpoints(paths, definitions)?;
     let label_cap = bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES));
     let base = page_base(&endpoints, &label_cap, &mut parameters);
@@ -670,5 +679,6 @@ fn compile_paths(
         parameters,
         max_steps: paths.max_steps,
         sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
+        binding: read.binding(),
     })
 }

@@ -20,8 +20,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use turmeric_query::{
-    CompileContext, DefinitionDocument, Definitions, Insight, QueryResult, TrendsResult,
-    compile_with,
+    CompileContext, DefinitionDocument, Definitions, Insight, ProjectReadCapability, QueryResult,
+    TrendsResult, compile_with,
 };
 use uuid::Uuid;
 
@@ -170,7 +170,6 @@ fn context(project: &str) -> CompileContext<'_> {
         timezone: "UTC",
         now: Utc::now(),
         test_account_filters: &[],
-        leaf: Default::default(),
     }
 }
 
@@ -393,7 +392,7 @@ async fn insert_escaped(
 }
 
 async fn run(
-    reader: &clickhouse::Client,
+    reader: &ProjectReadCapability,
     project: &str,
     insight: &Insight,
     definitions: &Definitions,
@@ -661,7 +660,14 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
+    let foreign_reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        b.clone(),
+    );
 
     let total = json!({"type": "total"});
     let none = Value::Null;
@@ -1008,7 +1014,7 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
     );
 
     // Project B's rows are invisible to A's reader, substituted or not.
-    let foreign = run(&reader, &b, &event, &shared).await;
+    let foreign = run(&foreign_reader, &b, &event, &shared).await;
     assert_eq!(
         derived_total(&foreign),
         0.0,

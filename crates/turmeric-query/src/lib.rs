@@ -71,6 +71,7 @@
 //! omits it.
 
 mod cache_key;
+mod capability;
 mod compile;
 mod compile_common;
 mod definition;
@@ -92,19 +93,20 @@ pub use cache_key::{
     COMPILER_VERSION, CacheKey, DataMarks, DefinitionVersions, cache_key, canonical_insight,
     test_authority,
 };
+pub use capability::{ProjectReadCapability, ReadCapability};
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledPaths,
     CompiledRetention, CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming,
     FunnelsResult, LifecycleInterval, LifecycleResult, Measured, PathEdge, PathNode, PathStep,
     PathsResult, QueryResult, RetentionCohort, RetentionResult, RetentionValue, SeriesResult,
     StickinessBucket, StickinessResult, TrendsResult, compile, compile_with,
+    compile_with_capability,
 };
-pub use compile_common::{
-    CompileContext, Parameter, ReadLeaf, is_lease_expired, is_result_too_large,
-};
+pub use compile_common::{CompileContext, Parameter, is_lease_expired, is_result_too_large};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
+pub use materialized::PropertyAccess;
 pub use policy::{
     AccessSubject, Authority, ColumnSelector, EffectiveAccess, EffectivePolicy, EffectiveScope,
     KeySelector, MAX_POLICY_PREDICATES, MAX_POLICY_SELECTORS, MAX_SELECTOR_LENGTH, POLICY_VERSION,

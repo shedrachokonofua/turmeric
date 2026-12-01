@@ -31,6 +31,13 @@ use turmeric_query::{
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
+/// One attempt's trusted compiler/execution capability plus the restricted
+/// credential and effective access the runner re-checks before delivering.
+type AttemptRead = (
+    Box<dyn turmeric_query::ReadCapability + Send + Sync>,
+    Option<(turmeric_chaccess::ReadCapability, Option<EffectiveAccess>)>,
+);
+
 /// Lease length for an attempt. Renewal happens at half of this, so one
 /// missed heartbeat still leaves the lease valid.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -357,21 +364,23 @@ impl Runner {
             ));
         };
         let project = details.project;
-        let capability = match reader_override {
-            Some(_) => None,
+        let (read, capability): AttemptRead = match reader_override {
+            Some(client) => (
+                Box::new(turmeric_query::ProjectReadCapability::new(
+                    client,
+                    project.ch_project_id.clone(),
+                )),
+                None,
+            ),
             None => match self.attempt_reader(lease, &project).await {
-                Ok(capability) => Some(capability),
+                Ok((capability, access)) => {
+                    let read: Box<dyn turmeric_query::ReadCapability + Send + Sync> =
+                        Box::new(capability.clone());
+                    (read, Some((capability, access)))
+                }
                 Err(problem) => return self.fail(problem),
             },
         };
-        let reader = reader_override.unwrap_or_else(|| {
-            capability
-                .as_ref()
-                .expect("a production attempt has a capability")
-                .0
-                .client()
-                .clone()
-        });
         let insight: Insight = match serde_json::from_value(lease.insight.clone()) {
             Ok(insight) => insight,
             Err(_) => {
@@ -389,13 +398,8 @@ impl Runner {
             timezone: &details.settings.timezone,
             now,
             test_account_filters: &details.settings.test_account_filters,
-            leaf: capability
-                .as_ref()
-                .and_then(|(capability, _)| capability.events_view())
-                .map(turmeric_query::ReadLeaf::surface)
-                .unwrap_or_default(),
         };
-        let compiled = match compile_resolved(&reader, &insight, context).await {
+        let compiled = match compile_resolved(read.as_ref(), &insight, context).await {
             Ok(compiled) => compiled,
             Err(error) => return self.fail(resolve_problem(error)),
         };
@@ -448,7 +452,7 @@ impl Runner {
             _ => None,
         };
         let executed = compiled.execute_measured(
-            &reader,
+            read.as_ref(),
             Some(query_id.as_str()),
             None,
             Some(lease.expires_at),

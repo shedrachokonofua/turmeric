@@ -1066,12 +1066,12 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
         timezone: "UTC",
         now: chrono::Utc::now(),
         test_account_filters: &stored_rules,
-        leaf: Default::default(),
     };
-    let compiled = turmeric_query::compile_resolved(&reader, &insight, context)
+    let cap = turmeric_query::ProjectReadCapability::new(reader, project.ch.clone());
+    let compiled = turmeric_query::compile_resolved(&cap, &insight, context)
         .await
         .expect("compile");
-    let result = compiled.execute(&reader).await.expect("execute");
+    let result = compiled.execute(&cap).await.expect("execute");
     let turmeric_query::QueryResult::Trends(trends) = result else {
         panic!("trends");
     };

@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use turmeric_query::{
     BreakdownDimension, CompileContext, DefinitionDocument, Definitions, FunnelStepResult,
-    FunnelTiming, FunnelsResult, Insight, InsightError, Parameter, QueryResult, compile,
-    compile_with,
+    FunnelTiming, FunnelsResult, Insight, InsightError, Parameter, ProjectReadCapability,
+    QueryResult, compile, compile_with,
 };
 
 #[path = "support.rs"]
@@ -32,7 +32,6 @@ fn context(project_id: &str) -> CompileContext<'_> {
         timezone: "Europe/Berlin",
         now: "2026-05-01T12:00:00Z".parse().unwrap(),
         test_account_filters: &[],
-        leaf: Default::default(),
     }
 }
 
@@ -327,7 +326,6 @@ fn mixed_person_test_account_rules_read_one_snapshot() {
         timezone: "Europe/Berlin",
         now: "2026-05-01T12:00:00Z".parse().unwrap(),
         test_account_filters: &filters,
-        leaf: Default::default(),
     };
     let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
     document["filter_test_accounts"] = json!(true);
@@ -523,7 +521,7 @@ async fn provision(
     admin: &clickhouse::Client,
     url: &str,
     prefix: &str,
-) -> (String, clickhouse::Client) {
+) -> (String, ProjectReadCapability) {
     let id = format!("{prefix}-{}", uuid::Uuid::new_v4().simple());
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
@@ -538,11 +536,14 @@ async fn provision(
     let credentials = turmeric_chaccess::ensure_project(admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(url, &credentials.user, &credentials.password),
+        id.clone(),
+    );
     (id, reader)
 }
 
-async fn run(input: &Insight, project: &str, reader: &clickhouse::Client) -> FunnelsResult {
+async fn run(input: &Insight, project: &str, reader: &ProjectReadCapability) -> FunnelsResult {
     let compiled = compile(input, context(project)).unwrap();
     match compiled.execute(reader).await.unwrap() {
         QueryResult::Funnels(result) => result,
@@ -910,7 +911,7 @@ fn definitions(documents: &[(&str, serde_json::Value)]) -> Definitions {
 async fn run_with(
     input: &Insight,
     project: &str,
-    reader: &clickhouse::Client,
+    reader: &ProjectReadCapability,
     definitions: &Definitions,
 ) -> FunnelsResult {
     let compiled = compile_with(input, context(project), definitions).unwrap();

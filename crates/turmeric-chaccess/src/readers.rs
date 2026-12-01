@@ -23,7 +23,7 @@
 //!         "user": "turmeric_r_<surface>",
 //!         "authority_revision": 7,
 //!         "restriction_digest": "<64 lowercase hex>",
-//!         "schema_revision": 7,
+//!         "schema_revision": 8,
 //!         "sources": {
 //!           "events": "turmeric_r_<surface>.events",
 //!           "identity": "person_identity_acme-web",
@@ -48,7 +48,9 @@
 //!   that selected the credential plus that credential's password. The
 //!   factory accepts an entry only when every field equals a freshly verified
 //!   [`RestrictedDescriptor`]; the user, sources, project and revisions cannot
-//!   be chosen by request data.
+//!   be chosen by request data. An entry written under an older enforcement
+//!   revision loads and keeps its password, but never matches: the surface is
+//!   unavailable until sync has re-asserted it and republished the descriptor.
 //! - A password is a nonempty string of at most [`MAX_PASSWORD_BYTES`] bytes.
 //!   The document holds at most [`MAX_PROJECTS`] project entries,
 //!   [`MAX_RESTRICTED_ENTRIES`] restricted entries and [`MAX_MANIFEST_BYTES`]
@@ -103,7 +105,7 @@ use std::time::SystemTime;
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_control::Project;
-use turmeric_query::{ColumnSelector, EffectiveAccess, EffectiveScope};
+use turmeric_query::{ColumnSelector, EffectiveAccess, EffectiveScope, Restrictions};
 use uuid::Uuid;
 
 use crate::restricted::{RestrictedDescriptor, RestrictedSources};
@@ -1205,6 +1207,7 @@ impl ReaderFactory {
                 sources: project_sources(ch_project_id),
                 hidden_columns: Vec::new(),
                 credential: digest_bytes(entry.password.as_bytes()),
+                restrictions: None,
                 store: Arc::clone(&self.store),
             })
         })
@@ -1246,9 +1249,7 @@ impl ReaderFactory {
                         "restricted descriptor is stale for the effective access context".into(),
                     ));
                 }
-                let mut capability = self.restricted_for(project, descriptor)?;
-                capability.hidden_columns = access.hidden_columns().to_vec();
-                Ok(capability)
+                self.restricted_for(project, access, descriptor)
             }
         }
     }
@@ -1272,6 +1273,7 @@ impl ReaderFactory {
                 sources: project_sources(ch_project_id),
                 hidden_columns: Vec::new(),
                 credential: digest_bytes(entry.password.as_bytes()),
+                restrictions: None,
                 store: Arc::clone(&self.store),
             })
         })
@@ -1280,6 +1282,7 @@ impl ReaderFactory {
     fn restricted_for(
         &self,
         project: &Project,
+        access: &EffectiveAccess,
         descriptor: &RestrictedDescriptor,
     ) -> Result<ReadCapability> {
         if descriptor.project != project.ch_project_id || descriptor.project_id != project.id {
@@ -1302,8 +1305,12 @@ impl ReaderFactory {
                 project_id: Some(descriptor.project_id),
                 descriptor: Some(descriptor.clone()),
                 sources: entry.sources.clone(),
-                hidden_columns: Vec::new(),
+                hidden_columns: access.hidden_columns().to_vec(),
                 credential: digest_bytes(entry.password.as_bytes()),
+                restrictions: match &access.scope {
+                    EffectiveScope::Restricted(restrictions) => Some(restrictions.clone()),
+                    EffectiveScope::Unrestricted => None,
+                },
                 store: Arc::clone(&self.store),
             })
         })
@@ -1333,6 +1340,11 @@ pub struct ReadCapability {
     project_id: Option<Uuid>,
     descriptor: Option<RestrictedDescriptor>,
     sources: RestrictedSources,
+    /// The effective restriction this capability enforces, or `None` for the
+    /// deliberate no-policy project reader. The compiler uses it only to
+    /// refuse analyses that require a hidden structural column; native
+    /// enforcement remains the surface's.
+    restrictions: Option<Restrictions>,
     store: Arc<ReaderStore>,
     /// Hidden physical columns of the effective restriction. The compiler
     /// masks them in the surface view and the replay route fails closed when
@@ -1482,6 +1494,36 @@ impl ReadCapability {
             }
             Ok(())
         })
+    }
+}
+
+/// The query compiler's trusted capability seam. The project reader uses the
+/// canonical project mapping and stored property columns; a restricted reader
+/// uses its surface view, has no stored columns, and carries the normalized
+/// restriction so compilation can refuse a hidden structural input.
+impl turmeric_query::ReadCapability for ReadCapability {
+    fn client(&self) -> &Client {
+        &self.client
+    }
+
+    fn ch_project_id(&self) -> &str {
+        &self.project
+    }
+
+    fn event_source(&self) -> &str {
+        &self.sources.events
+    }
+
+    fn identity_source(&self) -> &str {
+        &self.sources.identity
+    }
+
+    fn has_materialized_properties(&self) -> bool {
+        self.descriptor.is_none()
+    }
+
+    fn restrictions(&self) -> Option<&Restrictions> {
+        self.restrictions.as_ref()
     }
 }
 
@@ -1820,6 +1862,41 @@ mod tests {
         project_reader
             .check(&unrestricted)
             .expect("current project capability");
+    }
+
+    #[test]
+    fn a_previous_enforcement_revision_is_refused_until_the_document_is_republished() {
+        let project_id = Uuid::new_v4();
+        let project = project(project_id);
+        let access = access(project_id, 3);
+        let descriptor = descriptor(project_id, &access);
+        // A mount written under the previous enforcement revision still loads
+        // and keeps every other credential usable, but publishes no ready
+        // descriptor: the stored values predate the current expression, so the
+        // surface fails closed until sync backfills and republishes it.
+        let legacy = document(
+            r#""acme-web":{"password":"project-secret"}"#,
+            &format!(
+                r#""acme-web":{{"{}":{{"project_id":"{}","user":"{}","authority_revision":{},"restriction_digest":"{}","schema_revision":{},"sources":{{"events":"{}.events","identity":"person_identity_acme-web"}},"password":"restricted-secret"}}}}"#,
+                descriptor.authority_id,
+                project_id,
+                descriptor.user,
+                descriptor.authority_revision,
+                descriptor.restriction_digest,
+                descriptor.schema_revision - 1,
+                descriptor.user
+            ),
+        );
+        let manifest = ReaderManifest::parse(legacy.as_bytes()).expect("legacy document");
+        assert_eq!(manifest.restricted_len(), 1);
+        let factory = ReaderFactory::new("http://127.0.0.1:8123", manifest);
+        assert!(factory.published_descriptor("acme-web", &access).is_none());
+        let error = factory
+            .capability(&project, &access, Some(&descriptor))
+            .expect_err("a previous-revision entry never matches the current contract")
+            .to_string();
+        assert!(!error.contains("restricted-secret"), "{error}");
+        assert!(factory.project_capability("acme-web").is_ok());
     }
 
     #[test]

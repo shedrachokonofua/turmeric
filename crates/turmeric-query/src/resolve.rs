@@ -20,12 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use crate::capability::{ReadCapability, ReadPlan};
+use crate::compile::compile_with_read;
 use crate::compile_common::{CompileContext, Parameter};
 use crate::source::{MirrorTable, Source};
 use crate::{
     Breakdown, Compiled, DefinitionDocument, FilterSource, Insight, InsightError, InsightKind,
     LookupTable, Math, PathPoint, Paths, PropertyFilter, PropertyRule, Series, VirtualEvent,
-    compile_with,
 };
 
 /// The prefix that selects a derived property in event-source keys.
@@ -351,8 +352,20 @@ pub struct MirrorRead {
 }
 
 /// The mirror reads resolving `references` needs, for an authenticated
-/// `project_id` (the ch_project_id from the compile context).
+/// `project_id` under the project-reader mapping.
 pub fn mirror_reads(references: &References, project_id: &str) -> Vec<MirrorRead> {
+    let read = match ReadPlan::project(project_id) {
+        Ok(read) => read,
+        Err(_) => return Vec::new(),
+    };
+    mirror_reads_with(references, read.project_id(), &read)
+}
+
+fn mirror_reads_with(
+    references: &References,
+    project_id: &str,
+    read: &ReadPlan<'_>,
+) -> Vec<MirrorRead> {
     let mut reads = Vec::new();
     for (table, names) in [
         (MirrorTable::VirtualEvents, &references.virtual_events),
@@ -360,7 +373,7 @@ pub fn mirror_reads(references: &References, project_id: &str) -> Vec<MirrorRead
         (MirrorTable::LookupTables, &references.derived),
     ] {
         if !names.is_empty() {
-            reads.push(mirror_read(table, names, project_id));
+            reads.push(mirror_read(table, names, project_id, read));
         }
     }
     // A Paths insight applies every live pattern the project saved, and each
@@ -370,13 +383,19 @@ pub fn mirror_reads(references: &References, project_id: &str) -> Vec<MirrorRead
             MirrorTable::EndpointPatterns,
             &references.endpoint_patterns,
             project_id,
+            read,
         ));
     }
     reads
 }
 
 /// One mirror read. Its names are bound parameters, never text.
-fn mirror_read(table: MirrorTable, names: &BTreeSet<String>, project_id: &str) -> MirrorRead {
+fn mirror_read(
+    table: MirrorTable,
+    names: &BTreeSet<String>,
+    project_id: &str,
+    read: &ReadPlan<'_>,
+) -> MirrorRead {
     let mut parameters = vec![(
         "project".to_owned(),
         Parameter::String(project_id.to_owned()),
@@ -388,7 +407,7 @@ fn mirror_read(table: MirrorTable, names: &BTreeSet<String>, project_id: &str) -
     }
     MirrorRead {
         table: table.table(),
-        sql: Source::mirror(table, placeholders).render(),
+        sql: Source::mirror(table, placeholders).render(read),
         parameters,
     }
 }
@@ -510,20 +529,19 @@ async fn fetch(
     query.fetch_all::<MirrorRow>().await
 }
 
-/// Read the definitions `insight` names for the authenticated project, using
-/// that project's reader client (tenant row policy stays defense in depth).
-pub async fn resolve(
-    reader: &clickhouse::Client,
+async fn resolve_with(
+    capability: &(dyn ReadCapability + Send + Sync),
+    read: &ReadPlan<'_>,
     context: &CompileContext<'_>,
     insight: &Insight,
 ) -> Result<Definitions, ResolveError> {
     crate::validate(insight)?;
-    context.validate()?;
+    context.validate(read)?;
     let references = References::of_insight(insight, context.test_account_filters)?;
     let mut rows = MirrorRows::default();
-    for read in mirror_reads(&references, context.project_id) {
-        let fetched = fetch(reader, &read).await?;
-        match read.table {
+    for mirror in mirror_reads_with(&references, context.project_id, read) {
+        let fetched = fetch(capability.client(), &mirror).await?;
+        match mirror.table {
             "virtual_events" => rows.virtual_events = fetched,
             "property_rules" => rows.rules = fetched,
             "lookup_tables" => rows.lookups = fetched,
@@ -533,13 +551,28 @@ pub async fn resolve(
     Ok(definitions_from_rows(&references, &rows)?)
 }
 
-/// [`resolve`] then [`compile_with`]: the entry point for callers holding a
-/// reader client.
+/// Read the definitions `insight` names through `capability`'s authenticated
+/// client and closed source mapping. Tenant row policies remain defense in
+/// depth; a restricted capability reads the same mirrors under its project
+/// policy.
+pub async fn resolve(
+    capability: &(dyn ReadCapability + Send + Sync),
+    context: &CompileContext<'_>,
+    insight: &Insight,
+) -> Result<Definitions, ResolveError> {
+    let read = ReadPlan::from_capability(capability, context.project_id)?;
+    resolve_with(capability, &read, context, insight).await
+}
+
+/// [`resolve`] then compile, both through the same trusted capability. This is
+/// the entry point for API submission, the runner and every read path that
+/// holds an authenticated project or restricted reader.
 pub async fn compile_resolved(
-    reader: &clickhouse::Client,
+    capability: &(dyn ReadCapability + Send + Sync),
     insight: &Insight,
     context: CompileContext<'_>,
 ) -> Result<Compiled, ResolveError> {
-    let definitions = resolve(reader, &context, insight).await?;
-    Ok(compile_with(insight, context, &definitions)?)
+    let read = ReadPlan::from_capability(capability, context.project_id)?;
+    let definitions = resolve_with(capability, &read, &context, insight).await?;
+    Ok(compile_with_read(insight, context, &definitions, &read)?)
 }

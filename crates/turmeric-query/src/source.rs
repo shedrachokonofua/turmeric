@@ -57,13 +57,6 @@ impl MirrorTable {
 
 pub(crate) enum Table {
     Events,
-    /// The surface view of a restricted reader: the canonical projection with
-    /// the sanitized `properties`, project-guarded inside the view. It carries
-    /// no stored property column, so a statement over it must not name one.
-    Surface {
-        /// Qualified, quoted view name from [`crate::compile_common::ReadLeaf`].
-        view: String,
-    },
     /// Latest version of each named parent, tombstones included so the caller
     /// can tell a deleted definition from an unknown one. `names` are bound
     /// placeholders, never name text.
@@ -100,32 +93,15 @@ impl Source {
         }))
     }
 
-    fn surface(view: &str) -> Self {
-        Self::Subquery(Box::new(Self::Table {
-            table: Table::Surface {
-                view: view.to_owned(),
-            },
-            project_guard: true,
-        }))
-    }
-
     /// The events leaf every insight reads. `sampling` is the validated
     /// request: an exact request (absent or `1`) renders the unfiltered leaf,
     /// and an explicit `(0, 1)` factor filters actors by the bound
     /// `sample_kept`. `actor` is the resolved-person expression the kind
     /// already uses. The caller must bind `sample_kept` whenever this returns a
     /// sampled leaf; [`crate::compile_common::bind_sampling`] does so for the
-    /// same request. A restricted leaf reads the surface view, so the same
-    /// statement runs under the reader's column grants.
-    pub(crate) fn sampled_events(
-        leaf: &crate::ReadLeaf,
-        sampling: Option<&crate::Sampling>,
-        actor: &str,
-    ) -> Self {
-        let base = match &leaf.surface {
-            Some(view) => Self::surface(view),
-            None => Self::events(),
-        };
+    /// same request.
+    pub(crate) fn sampled_events(sampling: Option<&crate::Sampling>, actor: &str) -> Self {
+        let base = Self::events();
         if crate::SamplingEstimate::from_request(sampling).is_none() {
             return base;
         }
@@ -168,22 +144,17 @@ impl Source {
         }
     }
 
-    pub(crate) fn render(&self) -> String {
+    pub(crate) fn render(&self, read: &crate::capability::ReadPlan<'_>) -> String {
         assert!(self.guarded(), "unguarded table source");
         match self {
             Self::Table {
                 table: Table::Events,
                 ..
             } => format!(
-                "SELECT *, {columns} FROM turmeric.events WHERE project_id = {{project:String}}",
-                columns = crate::materialized::PROJECTION
+                "SELECT *{columns} FROM {events} WHERE project_id = {{project:String}}",
+                columns = read.property_access().clause(),
+                events = read.events()
             ),
-            // The view guards itself; the predicate repeats the leaf guard so
-            // every events leaf carries it structurally, not by trust.
-            Self::Table {
-                table: Table::Surface { view },
-                ..
-            } => format!("SELECT * FROM {view} WHERE project_id = {{project:String}}"),
             // An endpoint pattern's name is its `pattern` column and it carries
             // no document: `{}` is the only accepted definition. The latest
             // version of every live saved pattern comes back, and tombstones
@@ -211,30 +182,32 @@ impl Source {
                 // rows than the limit exactly when the project is over it.
                 let limit = turmeric_protocol::MAX_ENDPOINT_PATTERNS + names.len() + 1;
                 format!(
-                    "SELECT name, definition, deleted FROM (SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}} AND (deleted = 0{listed})) LIMIT {limit}"
+                    "SELECT name, definition, deleted FROM (SELECT pattern AS name, '{{}}' AS definition, deleted FROM {} FINAL WHERE project_id = {{project:String}} AND (deleted = 0{listed})) LIMIT {limit}",
+                    read.mirror(MirrorTable::EndpointPatterns.table())
                 )
             }
             Self::Table {
                 table: Table::Mirror { table, names },
                 ..
             } => format!(
-                "SELECT name, definition, deleted FROM turmeric.{} FINAL WHERE project_id = {{project:String}} AND name IN ({})",
-                table.table(),
+                "SELECT name, definition, deleted FROM {} FINAL WHERE project_id = {{project:String}} AND name IN ({})",
+                read.mirror(table.table()),
                 names.join(", ")
             ),
             Self::Table {
                 table: Table::LookupRows { name },
                 ..
             } => format!(
-                "SELECT key, value FROM turmeric.lookup_rows FINAL WHERE project_id = {{project:String}} AND name = {name} AND deleted = 0"
+                "SELECT key, value FROM {} FINAL WHERE project_id = {{project:String}} AND name = {name} AND deleted = 0",
+                read.lookup_rows()
             ),
             Self::SampledEvents { inner, actor } => format!(
                 "(SELECT * FROM {inner} WHERE cityHash64(project_id, {actor}) % {slots} < {kept})",
-                inner = inner.render(),
+                inner = inner.render(read),
                 slots = crate::sampling::SAMPLE_SLOTS,
                 kept = crate::sampling::kept_placeholder(),
             ),
-            Self::Subquery(source) => format!("({})", source.render()),
+            Self::Subquery(source) => format!("({})", source.render(read)),
         }
     }
 }
@@ -242,6 +215,11 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan() -> crate::capability::ReadPlan<'static> {
+        crate::capability::ReadPlan::project("project-a").expect("project plan")
+    }
+
     #[test]
     #[should_panic(expected = "unguarded table source")]
     fn rejects_nested_unguarded_source() {
@@ -249,7 +227,7 @@ mod tests {
             table: Table::Events,
             project_guard: false,
         }))
-        .render();
+        .render(&plan());
     }
 
     #[test]
@@ -261,6 +239,6 @@ mod tests {
             },
             project_guard: false,
         }))
-        .render();
+        .render(&plan());
     }
 }
