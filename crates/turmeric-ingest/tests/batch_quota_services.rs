@@ -1,4 +1,4 @@
-#[path = "batch_quota.rs"]
+#[path = "batch_quota_support/mod.rs"]
 mod batch;
 use chrono::{Duration, Utc};
 use futures_util::TryStreamExt;

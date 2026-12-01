@@ -327,9 +327,13 @@ fn run_api(config: &Config) -> Result<()> {
 }
 
 async fn connect_control(config: &Config) -> Result<Control> {
-    Control::connect(&config.control.database_url)
-        .await
-        .context("connecting to the required Postgres control-plane database")
+    let control = match config.control.acquire_timeout {
+        Some(timeout) => {
+            Control::connect_with_acquire_timeout(&config.control.database_url, timeout).await
+        }
+        None => Control::connect(&config.control.database_url).await,
+    };
+    control.context("connecting to the required Postgres control-plane database")
 }
 
 /// Postgres control-plane migrations run before the ClickHouse schema, so the

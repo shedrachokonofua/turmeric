@@ -9,7 +9,7 @@
 //! Tests skip without service environment variables and panic when
 //! `TURMERIC_REQUIRE_SERVICES=1`.
 
-#[path = "batch_quota.rs"]
+#[path = "batch_quota_support/mod.rs"]
 mod batch;
 
 use std::{sync::Arc, time::Duration};

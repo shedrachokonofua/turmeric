@@ -613,31 +613,35 @@ async fn per_project_users_see_only_their_own_rows() {
     ] {
         expect_fetch_err(&a_client, sql, what).await;
     }
+    let ports = support::probe_ports();
+    let native_port = ports.clickhouse_native;
+    let remote_sql =
+        format!("SELECT count() AS rows FROM remote('127.0.0.1:{native_port}', turmeric.events)");
+    let remote_secure_sql = format!(
+        "SELECT count() AS rows FROM remoteSecure('127.0.0.1:{native_port}', turmeric.events)"
+    );
+    let url_sql = format!(
+        "SELECT count() AS rows FROM url('http://127.0.0.1:{}/', CSV, 'x UInt8')",
+        ports.clickhouse_http
+    );
+    let s3_sql = format!(
+        "SELECT count() AS rows FROM s3('http://127.0.0.1:{}/b/k', 'CSV', 'x UInt8')",
+        ports.s3
+    );
+    let postgresql_sql = format!(
+        "SELECT count() AS rows FROM postgresql('127.0.0.1:{}', 'turmeric', 't', 'u', 'p')",
+        ports.postgres
+    );
     for (sql, what) in [
-        (
-            "SELECT count() AS rows FROM remote('127.0.0.1', turmeric.events)",
-            "remote() table function",
-        ),
-        (
-            "SELECT count() AS rows FROM remoteSecure('127.0.0.1', turmeric.events)",
-            "remoteSecure() table function",
-        ),
-        (
-            "SELECT count() AS rows FROM url('http://127.0.0.1:8123/', CSV, 'x UInt8')",
-            "url() table function",
-        ),
+        (remote_sql.as_str(), "remote() table function"),
+        (remote_secure_sql.as_str(), "remoteSecure() table function"),
+        (url_sql.as_str(), "url() table function"),
         (
             "SELECT count() AS rows FROM file('/tmp/x', CSV, 'x UInt8')",
             "file() table function",
         ),
-        (
-            "SELECT count() AS rows FROM s3('http://127.0.0.1:9002/b/k', 'CSV', 'x UInt8')",
-            "s3() table function",
-        ),
-        (
-            "SELECT count() AS rows FROM postgresql('127.0.0.1:5432', 'turmeric', 't', 'u', 'p')",
-            "postgresql() table function",
-        ),
+        (s3_sql.as_str(), "s3() table function"),
+        (postgresql_sql.as_str(), "postgresql() table function"),
         ("SELECT count() AS rows FROM system.parts", "system.parts"),
         (
             "SELECT count() AS rows FROM system.query_log",
@@ -668,7 +672,7 @@ async fn per_project_users_see_only_their_own_rows() {
     admin
         .query(&format!(
             "CREATE DICTIONARY {dictionary_db}.secrets (id UInt64, value String) \
-             PRIMARY KEY id SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER 'default' \
+             PRIMARY KEY id SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT {native_port} USER 'default' \
              QUERY 'SELECT toUInt64(1) AS id, toString(42) AS value')) \
              LAYOUT(FLAT()) LIFETIME(0)"
         ))

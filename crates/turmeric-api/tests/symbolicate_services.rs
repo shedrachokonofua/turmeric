@@ -27,6 +27,11 @@ use uuid::Uuid;
 const MAP: &[u8] = include_bytes!("../../turmeric-symbolicate/tests/fixtures/a/app.js.map");
 const JS: &str = include_str!("../../turmeric-symbolicate/tests/fixtures/a/app.js");
 
+/// Parsed-map cache age for this test; production keeps `CACHE_MAX_AGE`
+/// (30 s). It must outlast the first insert so the redelivered store still
+/// hits the cache (asserted via the `hit` counter), then the test sleeps past it.
+const SHORT_CACHE_AGE: Duration = Duration::from_secs(5);
+
 fn require(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),
@@ -205,7 +210,8 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
             turmeric_symbolicate::Symbolicator::new(
                 turmeric_symbolicate::DEFAULT_CACHE_BYTES,
                 metrics.clone(),
-            ),
+            )
+            .with_cache_max_age(SHORT_CACHE_AGE),
         )),
     };
     let mut messages = consumer.messages().await.unwrap();
@@ -306,7 +312,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        tokio::time::sleep(turmeric_symbolicate::CACHE_MAX_AGE + Duration::from_millis(50)).await;
+        tokio::time::sleep(SHORT_CACHE_AGE + Duration::from_millis(50)).await;
         let mut next = batch.clone();
         next.records = vec![record(
             Uuid::new_v4(),

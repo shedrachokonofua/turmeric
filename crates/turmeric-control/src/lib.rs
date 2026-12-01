@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Row as _, Transaction};
@@ -81,6 +82,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Clone)]
 pub struct Control {
     pool: PgPool,
+    /// How long after an attempt's lease ended its orphan stays
+    /// unacknowledgeable. `ORPHAN_FENCE` unless `with_orphan_fence` changed it.
+    orphan_fence: Duration,
 }
 
 impl fmt::Debug for Control {
@@ -110,16 +114,46 @@ impl Control {
     /// `TURMERIC_DATABASE_URL`). Fails when the database is unreachable, so
     /// `serve` refuses to start on a broken control plane.
     pub async fn connect(database_url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect(database_url)
-            .await?;
-        Ok(Self { pool })
+        Self::connect_with(PgPoolOptions::new().max_connections(8), database_url).await
+    }
+
+    /// Like [`Control::connect`] but waits at most `acquire_timeout` for a
+    /// connection instead of sqlx's default. Lets a caller that expects an
+    /// unreachable database fail fast.
+    pub async fn connect_with_acquire_timeout(
+        database_url: &str,
+        acquire_timeout: Duration,
+    ) -> Result<Self> {
+        Self::connect_with(
+            PgPoolOptions::new()
+                .max_connections(8)
+                .acquire_timeout(acquire_timeout),
+            database_url,
+        )
+        .await
+    }
+
+    async fn connect_with(options: PgPoolOptions, database_url: &str) -> Result<Self> {
+        let pool = options.connect(database_url).await?;
+        Ok(Self {
+            pool,
+            orphan_fence: ORPHAN_FENCE,
+        })
     }
 
     /// The pool, for callers that need to verify storage invariants.
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Replaces the orphan fence that expiry recovery and cancellation stamp on
+    /// orphans (default `ORPHAN_FENCE`, the value every constructor uses).
+    /// Production keeps the default: the fence covers clock skew between
+    /// Postgres and ClickHouse. Tests that wait out the fence shorten it.
+    #[must_use]
+    pub fn with_orphan_fence(mut self, orphan_fence: Duration) -> Self {
+        self.orphan_fence = orphan_fence;
+        self
     }
 
     /// Applies every embedded migration not yet recorded. Safe to run again
