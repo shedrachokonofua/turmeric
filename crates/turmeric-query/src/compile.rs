@@ -1299,7 +1299,7 @@ pub fn compile_with(
 ) -> Result<Compiled, InsightError> {
     crate::validate(insight)?;
     let identity = context.validate()?;
-    let references = References::of_insight(insight)?;
+    let references = References::of_insight(insight, context.test_account_filters)?;
     let plan = derived::DerivedPlan::build(&references, definitions)?;
     match &insight.insight {
         InsightKind::Trends(trends) => {
@@ -1337,14 +1337,6 @@ fn compile_trends(
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
 ) -> Result<CompiledTrends, InsightError> {
-    for (present, name) in [
-        (insight.filter_test_accounts, "test account filtering"),
-        (!insight.bots.is_include(), "bot filtering"),
-    ] {
-        if present {
-            return Err(unsupported(name));
-        }
-    }
     let formula = trends
         .formula
         .as_deref()
@@ -1410,6 +1402,15 @@ fn compile_trends(
         &context.leaf,
         &mut parameters,
     )?;
+    let audience = audience(
+        insight,
+        context.test_account_filters,
+        &identity,
+        insight.sampling.as_ref(),
+        &context.leaf,
+        &mut parameters,
+    )?;
+    let filters = format!("{filters}{audience}");
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());

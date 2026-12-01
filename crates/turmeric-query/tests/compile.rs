@@ -18,6 +18,7 @@ fn context(project_id: &str) -> CompileContext<'_> {
         project_id,
         timezone: "Europe/Berlin",
         now: "2026-03-30T10:00:00Z".parse().unwrap(),
+        test_account_filters: &[],
         leaf: Default::default(),
     }
 }

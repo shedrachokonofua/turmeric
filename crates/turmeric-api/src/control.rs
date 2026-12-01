@@ -928,6 +928,52 @@ struct ProjectInput {
     #[serde(default)]
     settings: ProjectSettings,
 }
+
+/// Validates a test-account rule list before it is stored.
+///
+/// Structure and the rule/value caps run first, so a list that is already
+/// refused never reaches the engine. Then each regex is probed with the
+/// engine that will run it: Rust's engine is not ClickHouse's, so only the
+/// shipped `match` can say a pattern compiles. A pattern it rejects is a 400
+/// and is never stored. Any other engine failure refuses the write too: an
+/// unverified pattern must not become a project-wide rule that fails every
+/// later opted-in query.
+async fn validate_test_accounts(
+    clickhouse: &clickhouse::Client,
+    filters: &[turmeric_query::PropertyFilter],
+) -> Result<(), Problem> {
+    turmeric_query::validate_test_account_filters(filters)
+        .map_err(|error| Problem::bad_request(format!("test_account_filters {error}")))?;
+    for filter in filters {
+        if !matches!(
+            filter.operator,
+            turmeric_query::FilterOperator::Regex | turmeric_query::FilterOperator::NotRegex
+        ) {
+            continue;
+        }
+        for value in &filter.values {
+            let turmeric_query::FilterValue::String(pattern) = value else {
+                continue;
+            };
+            let probed = clickhouse
+                .query("SELECT toUInt64(match('', ?))")
+                .bind(pattern.as_str())
+                .fetch_one::<u64>()
+                .await;
+            if let Err(error) = probed {
+                let text = error.to_string();
+                if text.contains("CANNOT_COMPILE_REGEXP") || text.contains("Code: 427") {
+                    return Err(Problem::bad_request(format!(
+                        "test_account_filters regex `{pattern}` is not supported by the query engine"
+                    )));
+                }
+                tracing::error!(error = %text, "api: test-account regex probe failed");
+                return Err(Problem::validation_unavailable());
+            }
+        }
+    }
+    Ok(())
+}
 async fn create_project(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -939,6 +985,7 @@ async fn create_project(
         return Err(Problem::forbidden());
     }
     let n = body(input)?;
+    validate_test_accounts(&s.clickhouse, &n.settings.test_account_filters).await?;
     let created = db(&s)
         .create_project(
             NewProject {
@@ -1017,6 +1064,8 @@ async fn put_project(
         return Err(Problem::forbidden());
     }
     let n = body(input)?;
+    let settings = n.settings.unwrap_or_default();
+    validate_test_accounts(&s.clickhouse, &settings.test_account_filters).await?;
     let pre = precondition(&headers)?;
     let outcome = db(&s)
         .put_project(
@@ -1027,7 +1076,7 @@ async fn put_project(
                 name: n.name,
                 ch_project_id: n.ch_project_id,
                 origins: n.origins,
-                settings: n.settings.unwrap_or_default(),
+                settings,
                 managed_by: n.managed_by,
             },
             &pre,
@@ -1084,6 +1133,9 @@ async fn update_project(
         .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
         .await?;
     let n = body(input)?;
+    if let Some(settings) = &n.settings {
+        validate_test_accounts(&s.clickhouse, &settings.test_account_filters).await?;
+    }
     let pre = precondition(&headers)?;
     let details = db(&s)
         .patch_project(

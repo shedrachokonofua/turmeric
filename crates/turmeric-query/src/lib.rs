@@ -156,6 +156,97 @@ pub fn validate(insight: &Insight) -> Result<(), InsightError> {
     validate::validate(insight)
 }
 
+/// Whether one property filter is a legal comparison: operator against value
+/// type, a nonempty key, and `group_type` present only for a group source.
+/// Insight filters and a project's test-account filters share this check.
+pub fn validate_property_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
+    if filter.key.trim().is_empty() {
+        return Err(InsightError::FilterOperator {
+            operator: filter.operator.as_str().to_owned(),
+            type_name: "empty key".to_owned(),
+        });
+    }
+    let group = filter.source == FilterSource::Group;
+    if group != filter.group_type.is_some()
+        || filter
+            .group_type
+            .as_ref()
+            .is_some_and(|group_type| group_type.trim().is_empty())
+    {
+        return Err(InsightError::FilterOperator {
+            operator: filter.operator.as_str().to_owned(),
+            type_name: "group_type".to_owned(),
+        });
+    }
+    validate::check_filter(filter)
+}
+
+/// A stored test-account list is applied to every opted-in query. The cap keeps
+/// that list from growing a snapshot predicate without bound.
+pub const MAX_TEST_ACCOUNT_FILTERS: usize = 8;
+
+/// Values inside one rule. Each becomes a bound comparison.
+pub const MAX_TEST_ACCOUNT_VALUES: usize = 16;
+
+/// Whether one test-account rule can be applied to every event or person a
+/// query reads. Stricter than [`validate_property_filter`]: group filters are
+/// unsupported, a person-position `derived:` key is refused by the walker
+/// insight filters use, and a `date_time` value must parse as RFC 3339, which
+/// compilation would otherwise reject on every later query. Refusing all three
+/// at write time keeps a stored rule from failing every `filter_test_accounts`
+/// query.
+pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
+    validate_property_filter(filter)?;
+    if filter.values.len() > MAX_TEST_ACCOUNT_VALUES {
+        return Err(InsightError::Unsupported {
+            feature: format!("a test-account rule with more than {MAX_TEST_ACCOUNT_VALUES} values"),
+        });
+    }
+    if filter.source == FilterSource::Group {
+        return Err(InsightError::Unsupported {
+            feature: "group test-account filters".to_owned(),
+        });
+    }
+    resolve::derived_name(filter.source, &filter.key)?;
+    // Structural checks only: a group filter, a derived person key, a value
+    // count, an RFC 3339 instant. A regex pattern is not checked here; the
+    // settings write verifies it against the ClickHouse `match` engine that
+    // will run it, so save-time validation uses the execution engine.
+    for value in &filter.values {
+        if let FilterValue::DateTime(value) = value {
+            chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+                InsightError::InvalidInstant {
+                    value: value.clone(),
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Structure and limits for a whole test-account rule list.
+///
+/// The settings write runs this before it probes any regex, so a list that is
+/// already refused never reaches the query engine. The rule cap bounds the
+/// snapshot predicate; each rule's cap and structure come from
+/// [`validate_test_account_filter`].
+pub fn validate_test_account_filters(filters: &[PropertyFilter]) -> Result<(), InsightError> {
+    if filters.len() > MAX_TEST_ACCOUNT_FILTERS {
+        return Err(InsightError::Unsupported {
+            feature: format!("more than {MAX_TEST_ACCOUNT_FILTERS} test-account rules"),
+        });
+    }
+    for (index, filter) in filters.iter().enumerate() {
+        validate_test_account_filter(filter).map_err(|error| match error {
+            InsightError::Unsupported { feature } => InsightError::Unsupported {
+                feature: format!("rule {index}: {feature}"),
+            },
+            other => other,
+        })?;
+    }
+    Ok(())
+}
+
 /// Deserialize and [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Insight, InsightError> {
     let insight: Insight = serde_json::from_slice(bytes)?;

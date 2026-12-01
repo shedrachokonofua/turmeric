@@ -57,6 +57,7 @@ async fn submit(
         project_id: &project.ch_project_id,
         timezone: &details.settings.timezone,
         now: Utc::now(),
+        test_account_filters: &details.settings.test_account_filters,
         leaf: reader
             .events_view()
             .map(turmeric_query::ReadLeaf::surface)

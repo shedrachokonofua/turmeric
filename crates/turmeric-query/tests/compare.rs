@@ -26,6 +26,7 @@ fn context<'a>(project: &'a str, timezone: &'a str) -> CompileContext<'a> {
         project_id: project,
         timezone,
         now: "2026-03-31T12:34:56Z".parse().unwrap(),
+        test_account_filters: &[],
         leaf: Default::default(),
     }
 }
@@ -539,6 +540,7 @@ async fn real_previous_and_cumulative_alignment() {
             project_id: &a,
             timezone: "Europe/Berlin",
             now: "2026-03-31T00:00:00Z".parse().unwrap(),
+            test_account_filters: &[],
             leaf: Default::default(),
         },
     )
@@ -569,6 +571,7 @@ async fn real_previous_and_cumulative_alignment() {
             project_id: &a,
             timezone: "Europe/Berlin",
             now: "2026-10-27T00:00:00Z".parse().unwrap(),
+            test_account_filters: &[],
             leaf: Default::default(),
         },
     )
@@ -607,6 +610,7 @@ async fn real_previous_and_cumulative_alignment() {
             project_id: &a,
             timezone: "UTC",
             now: "2026-04-02T12:00:00Z".parse().unwrap(),
+            test_account_filters: &[],
             leaf: Default::default(),
         },
     )

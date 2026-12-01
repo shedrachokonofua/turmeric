@@ -5,6 +5,7 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+use turmeric_protocol::bots;
 use turmeric_protocol::ingested::{
     IngestedAttribution, IngestedBatch, IngestedBody, IngestedErrorRecord, IngestedErrors,
     IngestedEvent, IngestedLoafScript, IngestedNetwork, IngestedNetworkRecord, IngestedStackFrame,
@@ -151,6 +152,10 @@ fn normalize(
     let sent_at = parse_time(&batch.sent_at).ok_or(NormalizeError::SentAt)?;
     let skew_ms = batch_skew_ms(received_at, sent_at);
     let request_props = request_properties(facts);
+    let device_type = request_props
+        .get(bots::DEVICE_TYPE_PROPERTY)
+        .and_then(Value::as_str);
+    let automated = bots::classify(facts.user_agent, device_type);
     let ctx = EventContext {
         claims,
         attempt: batch.attempt,
@@ -158,6 +163,7 @@ fn normalize(
         received_at,
         horizon,
         request_props: &request_props,
+        automated,
     };
     let events = batch
         .events
@@ -257,6 +263,8 @@ struct EventContext<'a> {
     /// past the first-delivery horizon.
     horizon: Option<Duration>,
     request_props: &'a Map<String, Value>,
+    /// The batch's bot verdict, computed once from the request User-Agent.
+    automated: bool,
 }
 
 /// Returns `None` for an event that cannot be stored: a bad UUID, an empty
@@ -279,7 +287,16 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     let trace_id = normalize_hex_id(&props.trace_id.take().unwrap_or_default(), 32);
     let span_id = normalize_hex_id(&props.span_id.take().unwrap_or_default(), 16);
     redact_properties(&mut props);
+    // Ingest owns the taxonomy inputs. A client's `$device_type` is dropped, so
+    // only the User-Agent category can set it; the row is then classified from
+    // request facts alone. Request facts also win over a client `$bot`, and a
+    // client `$raw_user_agent` is removed.
+    props.extra.remove(bots::DEVICE_TYPE_PROPERTY);
     props.extra.extend(ctx.request_props.clone());
+    props
+        .extra
+        .insert(bots::BOT_PROPERTY.to_owned(), json!(ctx.automated));
+    props.extra.remove(bots::RAW_USER_AGENT_PROPERTY);
     props
         .extra
         .insert("$delivery_attempt".to_owned(), json!(ctx.attempt));
@@ -799,6 +816,86 @@ mod tests {
         assert_eq!(event.properties["$browser_version"], json!("120.0.0.0"));
         assert_eq!(event.properties["$device_type"], json!("desktop"));
         assert!(event.properties.contains_key("$os"));
+        assert_eq!(event.properties["$bot"], json!(false));
+        assert!(!event.properties.contains_key("$raw_user_agent"));
+    }
+
+    #[test]
+    fn crawler_and_headless_user_agents_are_classified_automated() {
+        let crawler = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+        let event = normalize_one(
+            json!({"$bot": false, "$raw_user_agent": "forged"}),
+            None,
+            RequestFacts {
+                user_agent: Some(crawler),
+                country: None,
+            },
+        );
+        assert_eq!(event.properties["$device_type"], json!("bot"));
+        assert_eq!(event.properties["$bot"], json!(true));
+        assert!(!event.properties.contains_key("$raw_user_agent"));
+
+        let headless = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/120.0.0.0 Safari/537.36";
+        let event = normalize_one(
+            json!({}),
+            None,
+            RequestFacts {
+                user_agent: Some(headless),
+                country: None,
+            },
+        );
+        assert_eq!(event.properties["$bot"], json!(true));
+        assert!(!event.properties.contains_key("$raw_user_agent"));
+
+        // The agent is client text and no query reads it, so it is not stored
+        // even when it carries a secret or a URL credential.
+        for agent in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; alice@example.test)",
+            "Googlebot/2.1 (+https://alice:secret@localhost/bot)",
+            "Googlebot/2.1 (+https://a.test/?x=ok) (+https://alice:secret@localhost/bot)",
+            "WhatsApp secret=hunter2",
+        ] {
+            let event = normalize_one(
+                json!({}),
+                None,
+                RequestFacts {
+                    user_agent: Some(agent),
+                    country: None,
+                },
+            );
+            assert_eq!(event.properties["$bot"], json!(true), "{agent}");
+            assert!(!event.properties.contains_key("$raw_user_agent"), "{agent}");
+        }
+
+        let human = normalize_one(json!({"$bot": true}), None, RequestFacts::default());
+        assert_eq!(human.properties["$bot"], json!(false));
+        assert!(!human.properties.contains_key("$raw_user_agent"));
+    }
+
+    #[test]
+    fn a_client_device_type_cannot_mark_a_row_automated() {
+        // No User-Agent: only the request can set `$device_type`, so a client's
+        // `bot` is dropped and the row stays human.
+        let forged = normalize_one(
+            json!({"$device_type": "bot"}),
+            None,
+            RequestFacts::default(),
+        );
+        assert_eq!(forged.properties["$bot"], json!(false));
+        assert!(!forged.properties.contains_key("$device_type"));
+
+        // A browser User-Agent: the request's category replaces the client's.
+        let desktop = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+        let forged = normalize_one(
+            json!({"$device_type": "bot"}),
+            None,
+            RequestFacts {
+                user_agent: Some(desktop),
+                country: None,
+            },
+        );
+        assert_eq!(forged.properties["$device_type"], json!("desktop"));
+        assert_eq!(forged.properties["$bot"], json!(false));
     }
 
     #[test]

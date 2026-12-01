@@ -305,6 +305,73 @@ async fn request_enrichment_is_not_part_of_the_logical_identity() {
 }
 
 #[tokio::test]
+async fn a_crawler_first_attempt_retries_with_a_browser_agent() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let adapter = Adapter::new(
+        Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone())),
+        clock.clone(),
+        retention(DEFAULT_RETENTION),
+    );
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let crawler = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts {
+                user_agent: Some(crawler),
+                country: None,
+            },
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    // The taxonomy verdict is request enrichment. The agent itself is client
+    // text and is not stored.
+    assert_eq!(
+        first.channels().events.events[0].properties["$bot"],
+        json!(true)
+    );
+    assert!(
+        first.channels().events.events[0]
+            .properties
+            .get("$raw_user_agent")
+            .is_none()
+    );
+    // A browser retry of the same record keeps the retained decision: `$bot`
+    // is not payload.
+    let browser = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0";
+    let retry = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 2),
+            RequestFacts {
+                user_agent: Some(browser),
+                country: None,
+            },
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(
+        retry.channels().events.events[0].properties["$bot"],
+        json!(false)
+    );
+    assert!(
+        retry.channels().events.events[0]
+            .properties
+            .get("$raw_user_agent")
+            .is_none()
+    );
+    assert_eq!(retry.channels().events.events[0].ts, start);
+}
+
+#[tokio::test]
 async fn an_unpublishable_channel_size_refuses_before_reserving() {
     let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
     let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));

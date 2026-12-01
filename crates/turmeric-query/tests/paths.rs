@@ -30,6 +30,7 @@ fn context(project_id: &str) -> CompileContext<'_> {
         project_id,
         timezone: "Europe/Berlin",
         now: "2026-05-01T12:00:00Z".parse().unwrap(),
+        test_account_filters: &[],
         leaf: Default::default(),
     }
 }
@@ -213,7 +214,7 @@ fn endpoint_mirror_read_covers_saved_patterns_and_listed_names() {
     // none. The project and every listed name are bound, never written into
     // the statement text, and the read is guarded by the project.
     let unlisted =
-        References::of_insight(&insight(forward(url("/landing"), 2), json!([]))).unwrap();
+        References::of_insight(&insight(forward(url("/landing"), 2), json!([])), &[]).unwrap();
     let read = mirror_reads(&unlisted, "project-a")
         .into_iter()
         .find(|read| read.table == "endpoint_patterns")
@@ -230,7 +231,7 @@ fn endpoint_mirror_read_covers_saved_patterns_and_listed_names() {
                 && value == &Parameter::String("project-a".into()))
     );
 
-    let references = References::of_insight(&insight(landing_paths(), json!([]))).unwrap();
+    let references = References::of_insight(&insight(landing_paths(), json!([])), &[]).unwrap();
     let read = mirror_reads(&references, "project-a")
         .into_iter()
         .find(|read| read.table == "endpoint_patterns")
@@ -379,12 +380,19 @@ fn unsupported_options_fail_explicitly() {
             "insight": forward(url("/"), 2),
         })
     };
+    let mut limited = base();
+    limited["limit"] = json!({"n": 3, "other": "other"});
+    assert_eq!(feature(limited), "top-N paths");
     let mut bots = base();
     bots["bots"] = json!("exclude");
-    assert_eq!(feature(bots), "bot filtering");
+    compile(&serde_json::from_value(bots).unwrap(), context("project-a")).unwrap();
     let mut accounts = base();
     accounts["filter_test_accounts"] = json!(true);
-    assert_eq!(feature(accounts), "test account filtering");
+    compile(
+        &serde_json::from_value(accounts).unwrap(),
+        context("project-a"),
+    )
+    .unwrap();
     let mut exact = base();
     exact["sampling"] = json!({"factor": 1});
     compile(
@@ -392,9 +400,6 @@ fn unsupported_options_fail_explicitly() {
         context("project-a"),
     )
     .unwrap();
-    let mut limited = base();
-    limited["limit"] = json!({"n": 3, "other": "other"});
-    assert_eq!(feature(limited), "top-N paths");
 }
 
 #[test]

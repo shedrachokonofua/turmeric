@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction, postgres::PgRow};
 use turmeric_protocol::usage::Quota;
@@ -90,8 +91,8 @@ pub struct ProjectDetails {
     pub signing_key: SigningKey,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(default)]
 pub struct ProjectSettings {
     /// IANA timezone used for query buckets; quota and usage days remain UTC.
     pub timezone: String,
@@ -110,6 +111,104 @@ pub struct ProjectSettings {
     pub max_console_records_per_day: Option<i64>,
     /// Leases, running or orphaned, this project may hold at once (`query_jobs`).
     pub max_concurrent_queries: u32,
+    /// Property filters that mark a person or event as a test account. The
+    /// compiler applies their negation when an insight sets
+    /// `filter_test_accounts`; the document never supplies the list.
+    pub test_account_filters: Vec<turmeric_query::PropertyFilter>,
+    /// Whether the decoded document named `test_account_filters`. A patch
+    /// that omits the key keeps the stored rules; one that names the key,
+    /// including an explicit empty list, replaces them. Not part of the
+    /// settings document, so it is never serialized back to a client.
+    #[serde(skip)]
+    pub replace_test_account_filters: bool,
+}
+
+fn project_settings_body<'de, D>(
+    deserializer: D,
+) -> Result<
+    (
+        ProjectSettingsFields,
+        Option<Vec<turmeric_query::PropertyFilter>>,
+    ),
+    D::Error,
+>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut document = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+    let filters = match document.remove("test_account_filters") {
+        None => None,
+        Some(serde_json::Value::Null) => {
+            return Err(serde::de::Error::custom(
+                "test_account_filters must be a list",
+            ));
+        }
+        Some(value) => Some(serde_json::from_value(value).map_err(serde::de::Error::custom)?),
+    };
+    let fields = serde_json::from_value(serde_json::Value::Object(document))
+        .map_err(serde::de::Error::custom)?;
+    Ok((fields, filters))
+}
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProjectSettingsFields {
+    timezone: String,
+    retention_days: u32,
+    network_retention_days: u32,
+    token_ttl_secs: u32,
+    edge_config_max_age_secs: u32,
+    consent_mode: String,
+    remote_config_version: u32,
+    remote_config: Value,
+    max_events_per_day: Option<i64>,
+    max_replay_bytes_per_day: Option<i64>,
+    max_network_body_bytes_per_day: Option<i64>,
+    max_console_records_per_day: Option<i64>,
+    max_concurrent_queries: u32,
+}
+
+impl Default for ProjectSettingsFields {
+    fn default() -> Self {
+        let settings = ProjectSettings::default();
+        Self {
+            timezone: settings.timezone,
+            retention_days: settings.retention_days,
+            network_retention_days: settings.network_retention_days,
+            token_ttl_secs: settings.token_ttl_secs,
+            edge_config_max_age_secs: settings.edge_config_max_age_secs,
+            consent_mode: settings.consent_mode,
+            remote_config_version: settings.remote_config_version,
+            remote_config: settings.remote_config,
+            max_events_per_day: settings.max_events_per_day,
+            max_replay_bytes_per_day: settings.max_replay_bytes_per_day,
+            max_network_body_bytes_per_day: settings.max_network_body_bytes_per_day,
+            max_console_records_per_day: settings.max_console_records_per_day,
+            max_concurrent_queries: settings.max_concurrent_queries,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ProjectSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (fields, filters) = project_settings_body(deserializer)?;
+        Ok(Self {
+            timezone: fields.timezone,
+            retention_days: fields.retention_days,
+            network_retention_days: fields.network_retention_days,
+            token_ttl_secs: fields.token_ttl_secs,
+            edge_config_max_age_secs: fields.edge_config_max_age_secs,
+            consent_mode: fields.consent_mode,
+            remote_config_version: fields.remote_config_version,
+            remote_config: fields.remote_config,
+            max_events_per_day: fields.max_events_per_day,
+            max_replay_bytes_per_day: fields.max_replay_bytes_per_day,
+            max_network_body_bytes_per_day: fields.max_network_body_bytes_per_day,
+            max_console_records_per_day: fields.max_console_records_per_day,
+            max_concurrent_queries: fields.max_concurrent_queries,
+            test_account_filters: filters.clone().unwrap_or_default(),
+            replace_test_account_filters: filters.is_some(),
+        })
+    }
 }
 
 impl Default for ProjectSettings {
@@ -128,6 +227,8 @@ impl Default for ProjectSettings {
             max_network_body_bytes_per_day: None,
             max_console_records_per_day: None,
             max_concurrent_queries: DEFAULT_PROJECT_QUERY_CONCURRENCY,
+            test_account_filters: Vec::new(),
+            replace_test_account_filters: false,
         }
     }
 }
@@ -196,6 +297,8 @@ impl ProjectSettings {
             i32::try_from(value)
                 .map_err(|_| invalid(format!("project settings {name} is too large")))?;
         }
+        turmeric_query::validate_test_account_filters(&self.test_account_filters)
+            .map_err(|error| invalid(format!("project settings test_account_filters {error}")))?;
         Ok(())
     }
 }
@@ -294,6 +397,8 @@ impl Control {
             },
         )
         .await?;
+        insert_test_account_filters(&mut transaction, project_id, &settings.test_account_filters)
+            .await?;
         insert_signing_key(&mut transaction, project_id, &kid, &key_bytes, true).await?;
         emit(
             &mut transaction,
@@ -302,7 +407,10 @@ impl Control {
                 project: Some(project_id),
                 actor: actor.clone(),
                 resource_id: project_id,
-                details: AuditDetails::ProjectCreated,
+                details: AuditDetails::ProjectCreated {
+                    timezone: settings.timezone.clone(),
+                    test_account_filters: settings.test_account_filters.len(),
+                },
             },
         )
         .await?;
@@ -368,6 +476,7 @@ impl Control {
                 },
             )
             .await?;
+            insert_test_account_filters(&mut tx, id, &settings.test_account_filters).await?;
             insert_signing_key(&mut tx, id, &kid, &key_bytes, true).await?;
             emit(
                 &mut tx,
@@ -376,7 +485,10 @@ impl Control {
                     project: Some(id),
                     actor: actor.clone(),
                     resource_id: id,
-                    details: AuditDetails::ProjectCreated,
+                    details: AuditDetails::ProjectCreated {
+                        timezone: settings.timezone.clone(),
+                        test_account_filters: settings.test_account_filters.len(),
+                    },
                 },
             )
             .await?;
@@ -499,6 +611,13 @@ impl Control {
                     if let Some(remote) = remote {
                         settings.remote_config = remote;
                     }
+                    // A document that omitted the key keeps the rules read
+                    // under this lock; one that names it, including an
+                    // explicit empty list, replaces them.
+                    if !settings.replace_test_account_filters {
+                        settings.test_account_filters =
+                            stored.settings.test_account_filters.clone();
+                    }
                     settle_settings(&stored.settings, settings)?
                 }
                 (None, None) => stored.settings.clone(),
@@ -549,6 +668,30 @@ impl Control {
 
     pub async fn settings(&self, project_id: Uuid) -> Result<ProjectSettings> {
         settings_on(&self.pool, project_id).await
+    }
+    /// The project's stored test-account rules; a project without a row has
+    /// none. They live in their own table so replacing `project_settings`
+    /// cannot reset them (see `014_test_account_filters.sql`).
+    pub async fn test_account_filters(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<turmeric_query::PropertyFilter>> {
+        let stored: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT filters FROM project_test_account_filters WHERE project_id = $1",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        stored
+            .map(|value| {
+                serde_json::from_value(value).map_err(|error| {
+                    invalid(format!(
+                        "stored test_account_filters are not the spec: {error}"
+                    ))
+                })
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     /// Starts the audit transaction for a project object mutation whose bytes
@@ -677,22 +820,11 @@ async fn load_state(tx: &mut Transaction<'_, Postgres>, project: Project) -> Res
     .bind(project.id)
     .fetch_all(&mut **tx)
     .await?;
-    let row = sqlx::query(
-        "SELECT retention_days, network_retention_days, token_ttl_secs,
-                edge_config_max_age_secs, consent_mode, remote_config_version,
-                remote_config, max_events_per_day, max_replay_bytes_per_day,
-                max_network_body_bytes_per_day, max_console_records_per_day, timezone,
-                max_concurrent_queries
-         FROM project_settings WHERE project_id = $1",
-    )
-    .bind(project.id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(Error::NotFound("project settings"))?;
+    let settings = settings_on(&mut **tx, project.id).await?;
     Ok(State {
         project,
         origins,
-        settings: settings_from_row(&row)?,
+        settings,
     })
 }
 
@@ -733,15 +865,22 @@ async fn write_state(
                 .await?;
         }
     }
-    let timezone = if next.settings == stored.settings {
-        None
+    let (timezone, test_account_filters) = if next.settings == stored.settings {
+        (None, None)
     } else {
         sqlx::query("DELETE FROM project_settings WHERE project_id = $1")
             .bind(id)
             .execute(&mut **tx)
             .await?;
         insert_settings(tx, id, &next.settings).await?;
-        Some(next.settings.timezone.clone())
+        // The rules live in their own table, so replacing the settings row
+        // alone would strand them. `next` already carries the list this write
+        // stores: a patch that omitted the key was filled from the stored one.
+        insert_test_account_filters(tx, id, &next.settings.test_account_filters).await?;
+        (
+            Some(next.settings.timezone.clone()),
+            Some(next.settings.test_account_filters.len()),
+        )
     };
     emit(
         tx,
@@ -750,7 +889,10 @@ async fn write_state(
             project: Some(id),
             actor: actor.clone(),
             resource_id: id,
-            details: AuditDetails::ProjectUpdated { timezone },
+            details: AuditDetails::ProjectUpdated {
+                timezone,
+                test_account_filters,
+            },
         },
     )
     .await?;
@@ -758,8 +900,11 @@ async fn write_state(
 }
 
 /// Sets the server-owned remote-config version, which moves only when the
-/// remote configuration document changes, then validates the document.
+/// remote configuration document changes, then validates the document. The
+/// `test_account_filters` presence flag is a decoding artifact, not state: it
+/// is cleared here so the no-op compare in `write_state` sees data only.
 fn settle_settings(stored: &ProjectSettings, mut next: ProjectSettings) -> Result<ProjectSettings> {
+    next.replace_test_account_filters = false;
     next.remote_config_version = if stored.remote_config == next.remote_config {
         stored.remote_config_version
     } else {
@@ -897,7 +1042,36 @@ pub(crate) async fn insert_settings(
     Ok(())
 }
 
+/// Stores the project's test-account rules, or removes the row when the list
+/// is empty. Kept out of `project_settings`: a version that predates the rules
+/// replaces that row wholesale and would reset them.
+pub(crate) async fn insert_test_account_filters(
+    transaction: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    filters: &[turmeric_query::PropertyFilter],
+) -> Result<()> {
+    if filters.is_empty() {
+        sqlx::query("DELETE FROM project_test_account_filters WHERE project_id = $1")
+            .bind(project_id)
+            .execute(&mut **transaction)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO project_test_account_filters (project_id, filters) VALUES ($1, $2)
+         ON CONFLICT (project_id) DO UPDATE SET filters = EXCLUDED.filters",
+    )
+    .bind(project_id)
+    .bind(serde_json::to_value(filters).expect("filters serialize"))
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
+    // A missing column is a query bug, not "no rules": treating it as an
+    // empty list would delete the stored rules on the next write.
+    let filters: Option<serde_json::Value> = row.try_get("test_account_filters")?;
     Ok(ProjectSettings {
         timezone: row.get("timezone"),
         retention_days: u32_from(row, "retention_days")?,
@@ -912,6 +1086,17 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_network_body_bytes_per_day: row.get("max_network_body_bytes_per_day"),
         max_console_records_per_day: row.get("max_console_records_per_day"),
         max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
+        test_account_filters: filters
+            .map(|value| {
+                serde_json::from_value(value).map_err(|error| {
+                    invalid(format!(
+                        "stored test_account_filters are not the spec: {error}"
+                    ))
+                })
+            })
+            .transpose()?
+            .unwrap_or_default(),
+        replace_test_account_filters: false,
     })
 }
 
@@ -958,21 +1143,30 @@ async fn origins_on<'e>(
     .await?)
 }
 
+/// Settings columns plus the rules joined from their own table. Every read
+/// that may be written back uses this: `project_settings` has no rules
+/// column, so a bare `SELECT *` decodes as an empty list.
+const SETTINGS_WITH_RULES: &str = "SELECT settings.retention_days, settings.network_retention_days,
+        settings.token_ttl_secs, settings.edge_config_max_age_secs,
+        settings.consent_mode, settings.remote_config_version,
+        settings.remote_config, settings.max_events_per_day,
+        settings.max_replay_bytes_per_day,
+        settings.max_network_body_bytes_per_day, settings.max_console_records_per_day,
+        settings.timezone, settings.max_concurrent_queries,
+        rules.filters AS test_account_filters
+ FROM project_settings settings
+ LEFT JOIN project_test_account_filters rules
+   ON rules.project_id = settings.project_id
+ WHERE settings.project_id = $1";
+
 async fn settings_on<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     project_id: Uuid,
 ) -> Result<ProjectSettings> {
-    let row = sqlx::query(
-        "SELECT retention_days, network_retention_days, token_ttl_secs,
-                edge_config_max_age_secs, consent_mode, remote_config_version,
-                remote_config, max_events_per_day, max_replay_bytes_per_day,
-                max_network_body_bytes_per_day, max_console_records_per_day, timezone,
-                max_concurrent_queries
-         FROM project_settings WHERE project_id = $1",
-    )
-    .bind(project_id)
-    .fetch_optional(executor)
-    .await?;
+    let row = sqlx::query(SETTINGS_WITH_RULES)
+        .bind(project_id)
+        .fetch_optional(executor)
+        .await?;
     let Some(row) = row else {
         return Err(Error::NotFound("project settings"));
     };

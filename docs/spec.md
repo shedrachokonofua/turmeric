@@ -1766,7 +1766,15 @@ metadata. Project creation accepts `slug`, `name`, globally unique
 PATCH accepts `slug`, `name`, `origins`, `settings`, `remote_config` and/or
 `managed_by`;
 origins and settings replace their documents, omitted fields remain unchanged.
-Settings documents default omitted keys; remote-config version is server-owned.
+Settings documents default omitted keys, except `test_account_filters`: a
+document that omits that key keeps the stored rules, and one that names the
+key replaces them, including an explicit `[]`. `null` is not a list and is a
+400. A `PUT` replaces the whole document, so an omitted `settings` takes its
+defaults, an empty list, and a PUT without the key clears the rules. A
+top-level `remote_config`
+with no settings document is applied inside the project lock onto the stored
+settings, so it cannot rewrite rules from a snapshot read before the lock.
+Remote-config version is server-owned.
 Top-level `remote_config` overrides the settings document's remote config.
 `settings.timezone` is an IANA timezone name validated against chrono-tz, default
 `UTC` for new and migrated projects. Creation and audited PATCH accept it in
@@ -1873,6 +1881,22 @@ Control resource library prerequisites:
   fields. Origins must be canonical browser origins. Settings validate all
   fourteen remote-config keys; the library owns the version and increments it
   only when the remote-config document changes, under the project row lock.
+  `test_account_filters` is a list of insight `PropertyFilter`s, validated by
+  the same operator, value, key and `group_type` rules, and defaults to `[]`.
+  Group-sourced rules, person-position `derived:<name>` keys, `date_time`
+  values that do not parse as RFC 3339, and `regex` or `not_regex` patterns
+  that do not compile are refused at save time, because no
+  query can apply them. An event-source `derived:<name>` rule resolves the
+  project's stored definition as an insight filter does, and a name with no
+  definition fails the submit as an unknown definition. An invalid list is
+  `application/problem+json` with status 400. The rules are stored in their own
+  table, not in `project_settings`, because a patch replaces the settings row
+  and a version that predates the rules would reset a column there during a
+  rolling upgrade; a project with no row has none. Creating a project records
+  its timezone and filter count in the `project.create` audit details, and
+  patching settings records them in `project.update`. The compiler reads the
+  stored list from the authenticated project; the insight document never
+  supplies it.
 - `resolve_project` and `resolve_ch_project` conceal cross-tenant and pinned
   project mismatches as not-found, then apply `require` for role/scope checks.
   Platform actors can list all orgs and cross org boundaries, but cannot bypass
@@ -2018,6 +2042,8 @@ Property-rule and lookup-table names are derived event-property names, reference
 
 **Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, `lookup_rows` inside derived-property expansion, and `endpoint_patterns` for Paths) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
 
+Test-account rules (§10) join the same collection. When an insight sets `filter_test_accounts`, `References::of_insight` also walks the project's stored `test_account_filters`, so an event-source `derived:<name>` rule resolves through the same mirrors as an insight filter. Unapplied rules add no references, so a rule that names a deleted definition does not fail an unrelated query.
+
 Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
 
 **Effective access context.** A data-read route applies the §10 access context
@@ -2120,7 +2146,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
   results. Context carries the authenticated `ch_project_id`, stored IANA
-  timezone and one deterministic UTC clock instant; it is not document input.
+  timezone, the project's stored `test_account_filters`, the events leaf (the
+  base table, or the restricted reader's surface view) and one deterministic
+  UTC clock instant; it is not document input.
   Every table leaf is a project-guarded structural source, including nested
   sources. All values use typed named HTTP query parameters. Only compiler
   expressions and the validated identity dictionary name enter SQL text.
@@ -2237,13 +2265,53 @@ no native surface yet; a native descriptor never weakens or widens it.
   Event filters read `properties`; person filters read the latest nonempty
   `person_properties` snapshot by `(ts, uuid)` across guarded events grouped by
   resolved identity, independent of the chart window. There is no separate
-  profile table yet. People without snapshots match `is_not_set` only.
+  profile table yet: the event writer stores an `$identify` event's properties,
+  minus `$anon_distinct_id` and `$edge_anon_distinct_id`, as that row's
+  `person_properties`, and every other row keeps the empty default. People
+  without snapshots match `is_not_set` only.
   Filters combine with AND; values within a filter combine with OR. Negative
   operators negate that combined match, excluding missing/null properties.
   Types do not coerce (numeric strings and booleans are not numbers); date-time
   comparisons parse RFC3339 strings as UTC instants at millisecond precision.
   Presence means an existing non-null JSON value. Group filters remain
-  explicit unsupported errors. Definition series and derived properties are
+  explicit unsupported errors; a group's test-account filter is refused on save.
+  A regex rule's pattern is verified by the engine that will run it: the
+  settings write probes ClickHouse `match` with the stored value, refuses a
+  pattern the engine cannot compile with a 400 and stores nothing, and
+  refuses the write (503) when the engine cannot be reached rather than
+  storing an unverified project-wide rule.
+  `bots` applies the bot taxonomy at the same guarded event read, for every
+  compiled kind. Ingest decides each new row from server-owned inputs: it drops
+  any client `$bot`, `$device_type` or `$raw_user_agent`, writes `$bot` as a
+  boolean (true when the User-Agent matches the closed list in
+  `turmeric_protocol::bots::SIGNATURES`, or woothee reports the crawler
+  category), and writes `$device_type` from the User-Agent category alone
+  (`bot` for a crawler). The User-Agent is classified and then discarded: it is
+  client text, no query reads it, and storing it would copy a credential or an
+  arbitrary secret into every event of the batch. A client `$raw_user_agent` is
+  dropped. At query time an event is automated when `$bot` is a boolean true,
+  or when `$device_type` is `bot`. Ingest writes both from the same
+  server-owned User-Agent facts for every new row, so a signature match that
+  woothee reported as desktop is still automated. Rows stored before `$bot`
+  existed carry no server flag: their `$device_type` still marks woothee
+  crawlers, and a headless browser woothee reported as desktop has no
+  remaining evidence and stays a human row. Ingest did not overwrite a client
+  `$bot` or `$device_type` before this change, so a pre-change row that a
+  client marked cannot be told apart from a server verdict; a client `$bot`
+  counts as one. `include` adds no predicate, `exclude` keeps the rows that
+  are not automated, and `only` keeps the rows that are. A missing property is
+  not a bot.
+  `filter_test_accounts` ANDs the negation of the project's stored
+  `test_account_filters`, which combine with OR. Person filters use the same
+  identity-resolved snapshot as other person filters; event filters read the
+  row. An empty list matches nobody, so the flag excludes nothing until the
+  project sets its own rules. One project's filters never apply to another.
+  Sampling is the opt-in actor sample described above. `bots` and
+  `filter_test_accounts` are applied on that same sampled leaf, including the
+  person snapshot a test-account rule reads, so turning either off never
+  widens the sample and turning either on never reads an unsampled snapshot.
+  Factor `1` and a missing factor stay exact.
+  Definition series and derived properties are
   resolved and expanded as specified under "Query-time definition resolution".
   An outer query orders the entire
   series union. Empty buckets are omitted; display is presentation-only.
@@ -2422,11 +2490,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   persons leave timing null. Persons without any event in the range do not
   enter. Sampling applies to the entrant population, so a kept actor's steps and
   conversion timing stay together and its counts are estimates as described
-  above. Bot filtering, test-account filtering, group filters, group/cohort
-  breakdowns, person/group hold constants, top-N without a breakdown and
-  repeated ordered steps remain explicit Unsupported
-  errors rather than ignored options. Strict repeated and overlapping steps
-  are matched by the chain walk. Funnel SQL reuses the Trends filters,
+  above. Bot handling and test-account exclusion compile through the shared
+  guarded event read described above. Group filters, group/cohort breakdowns,
+  person/group hold constants, top-N without a breakdown and repeated
+  ordered steps remain explicit Unsupported errors rather than ignored
+  options. Strict repeated and overlapping steps are matched by the chain
+  walk. Funnel SQL reuses the Trends filters,
   person snapshots, guarded sources and typed named parameters; no event name,
   property key, dimension or filter value enters SQL text. Real-service
   acceptance lives in `crates/turmeric-query/tests/funnels.rs`, covering all
@@ -2549,10 +2618,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   sampling marks that source rather than replacing it, so the filter's column
   is still there. A person filter's profile is the unsampled leaf: sampling it
   would drop one actor's events before the completeness check saw them. The
-  page scan itself is read once. It carries each row's sampling decision and
-  its insight-filter match as data; the completeness window runs over the
-  scan's unfiltered step rows and flags a session any dropped actor touches,
-  and only after that decision are both matches applied, so a person filter
+  page scan itself is read once. It carries each row's sampling decision, its
+  insight-filter match and its audience match (`bots`, `filter_test_accounts`)
+  as data; the completeness window runs over the scan's unfiltered step rows
+  and flags a session any dropped actor touches, and only after that decision
+  are those matches applied, so a person, derived or audience predicate
   cannot remove a dropped actor's rows before the window has seen them. A
   path is one sequence per session,
   so the sample keeps a session only when every actor in it is kept: dropping
@@ -2561,7 +2631,8 @@ no native surface yet; a native descriptor never weakens or widens it.
   and drop-off counts stay the sample's own counts and are not divided by the
   factor; the result still carries the sampling estimate so the UI can label
   them as a lower bound. Absence and `factor = 1` are exact and omit it.
-  Top-N, bot and test-account filtering are Unsupported.
+  Top-N is Unsupported; `bots` and `filter_test_accounts` compile as the same
+  guarded predicates as every other kind.
   Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
   `{"nodes": [...], "edges": [...]}`. A node is `{index, label, sessions, drop_off}`:
   `sessions` is the sessions whose path includes that position, and `drop_off` is
@@ -2846,9 +2917,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   `Lifecycle.event` expand through the shared definition path; derived event
   properties in the common filters follow the same typed rules. Sampling keeps
   the same actors across retention, stickiness and lifecycle, and their counts
-  are estimates as described above. Bot filtering, test-account filtering, a
-  top-N limit and group aggregation are
-  explicit Unsupported errors. No event name, property key or filter value
+  are estimates as described above. Bot handling and test-account exclusion
+  apply at the shared guarded event read, as for Trends and Funnels. A top-N
+  limit and group aggregation are explicit Unsupported errors. No event name,
+  property key or filter value
   enters SQL text. Real-service acceptance lives in
   `crates/turmeric-query/tests/retention.rs`: Berlin DST week cohorts, custom
   brackets, identity merge after a dictionary reload, the stickiness histogram,

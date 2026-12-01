@@ -988,6 +988,7 @@ async fn restricted_readers() {
                 project_id: &a.ch_project_id,
                 timezone: "UTC",
                 now: Utc::now(),
+                test_account_filters: &[],
                 leaf: turmeric_query::ReadLeaf::surface(format!("`{surface}`.events")),
             },
         )

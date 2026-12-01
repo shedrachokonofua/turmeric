@@ -372,6 +372,7 @@ impl Runner {
             project_id: &project.ch_project_id,
             timezone: &details.settings.timezone,
             now,
+            test_account_filters: &details.settings.test_account_filters,
             leaf: capability
                 .as_ref()
                 .and_then(|(capability, _)| capability.events_view())

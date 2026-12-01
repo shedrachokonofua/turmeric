@@ -434,6 +434,7 @@ async fn a_submitted_trends_job_succeeds_with_the_library_result() {
         project_id: &tenant.ch,
         timezone: "UTC",
         now: Utc::now(),
+        test_account_filters: &[],
         leaf: Default::default(),
     };
     let expected = compile_resolved(reader.client(), &insight, context)

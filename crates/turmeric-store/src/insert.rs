@@ -30,6 +30,7 @@ struct EventRow {
     received_at: DateTime<Utc>,
     properties: String,
     groups: BTreeMap<String, String>,
+    person_properties: String,
     release: String,
     trace_id: String,
     span_id: String,
@@ -93,12 +94,29 @@ fn event_row(
         received_at: batch.received_at,
         properties: serde_json::to_string(&event.properties)?,
         groups: event.groups.clone(),
+        person_properties: person_properties(event)?,
         release: event.release.clone(),
         trace_id: event.trace_id.clone(),
         span_id: event.span_id.clone(),
         batch_id: batch.batch_id.clone(),
         expire_at,
     })
+}
+
+/// The person snapshot for one row.
+///
+/// The SDK sends identify traits on the `$identify` event and ingest keeps no
+/// separate profile, so that event's properties are the person's latest
+/// snapshot; reader identity plumbing stays out of it. Every other row keeps
+/// the schema default, which is what person filters read as "no snapshot".
+fn person_properties(event: &IngestedEvent) -> Result<String> {
+    if event.event != "$identify" {
+        return Ok("{}".to_owned());
+    }
+    let mut traits = event.properties.clone();
+    traits.remove("$anon_distinct_id");
+    traits.remove("$edge_anon_distinct_id");
+    Ok(serde_json::to_string(&traits)?)
 }
 
 #[cfg(test)]
@@ -150,6 +168,29 @@ mod tests {
         let row = event_row(&batch, &batch.events[0], TimeDelta::days(1)).expect("maps");
         let stored: serde_json::Value = serde_json::from_str(&row.properties).expect("json");
         assert_eq!(stored, json!({"$current_url": "https://app.test/home"}));
+    }
+
+    #[test]
+    fn identify_traits_become_person_properties_without_identity_plumbing() {
+        let mut batch = batch();
+        {
+            let event = &mut batch.events[0];
+            event.event = "$identify".into();
+            event.properties = json!({"plan": "internal", "$anon_distinct_id": "anon-0"})
+                .as_object()
+                .expect("object")
+                .clone();
+        }
+        let row = event_row(&batch, &batch.events[0], TimeDelta::days(1)).expect("maps");
+        let stored: serde_json::Value = serde_json::from_str(&row.person_properties).expect("json");
+        assert_eq!(stored, json!({"plan": "internal"}));
+    }
+
+    #[test]
+    fn other_events_keep_the_empty_person_snapshot() {
+        let batch = batch();
+        let row = event_row(&batch, &batch.events[0], TimeDelta::days(1)).expect("maps");
+        assert_eq!(row.person_properties, "{}");
     }
 
     #[test]

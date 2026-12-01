@@ -148,11 +148,21 @@ pub struct References {
 }
 
 impl References {
-    /// Every definition the insight names. Kinds the compiler does not yet
-    /// support add their own series/step walkers here.
-    pub fn of_insight(insight: &Insight) -> Result<Self, InsightError> {
+    /// Every definition the insight names, including the project's test-account
+    /// rules when the insight applies them (`filter_test_accounts`). The rules
+    /// are read from the authenticated project, never the document, and they
+    /// add references only when applied: an unapplied rule naming a deleted
+    /// definition must not fail an unrelated query. Kinds the compiler does not
+    /// yet support add their own series/step walkers here.
+    pub fn of_insight(
+        insight: &Insight,
+        test_accounts: &[PropertyFilter],
+    ) -> Result<Self, InsightError> {
         let mut references = Self::default();
         references.filters(&insight.filters)?;
+        if insight.filter_test_accounts {
+            references.filters(test_accounts)?;
+        }
         if let InsightKind::Trends(trends) = &insight.insight {
             for series in &trends.series {
                 references.series(series)?;
@@ -509,7 +519,7 @@ pub async fn resolve(
 ) -> Result<Definitions, ResolveError> {
     crate::validate(insight)?;
     context.validate()?;
-    let references = References::of_insight(insight)?;
+    let references = References::of_insight(insight, context.test_account_filters)?;
     let mut rows = MirrorRows::default();
     for read in mirror_reads(&references, context.project_id) {
         let fetched = fetch(reader, &read).await?;

@@ -352,9 +352,13 @@ pub enum AuditDetails {
     TokenUpdated,
     OrgCreated,
     OrgUpdated,
-    ProjectCreated,
+    ProjectCreated {
+        timezone: String,
+        test_account_filters: usize,
+    },
     ProjectUpdated {
         timezone: Option<String>,
+        test_account_filters: Option<usize>,
     },
     SigningKeyAdded,
     SigningKeyRotated,
@@ -410,7 +414,7 @@ impl AuditDetails {
             Self::TokenUpdated => "token.update",
             Self::OrgCreated => "org.create",
             Self::OrgUpdated => "org.update",
-            Self::ProjectCreated => "project.create",
+            Self::ProjectCreated { .. } => "project.create",
             Self::ProjectUpdated { .. } => "project.update",
             Self::SigningKeyAdded => "signing_key.add",
             Self::SigningKeyRotated => "signing_key.rotate",
@@ -443,7 +447,7 @@ impl AuditDetails {
             | Self::ServiceAccountUpdated => "service_account",
             Self::TokenCreated | Self::TokenRevoked | Self::TokenUpdated => "api_token",
             Self::OrgCreated | Self::OrgUpdated => "org",
-            Self::ProjectCreated | Self::ProjectUpdated { .. } => "project",
+            Self::ProjectCreated { .. } | Self::ProjectUpdated { .. } => "project",
             Self::SigningKeyAdded
             | Self::SigningKeyRotated
             | Self::SigningKeyRevoked
@@ -469,9 +473,26 @@ impl AuditDetails {
                 json!({ "role": role.as_str() })
             }
             Self::ServiceAccountDisabled { disabled } => json!({ "disabled": disabled }),
+            Self::ProjectCreated {
+                timezone,
+                test_account_filters,
+            } => json!({
+                "timezone": timezone,
+                "test_account_filters": test_account_filters,
+            }),
             Self::ProjectUpdated {
-                timezone: Some(timezone),
-            } => json!({ "timezone": timezone }),
+                timezone,
+                test_account_filters,
+            } => {
+                let mut details = serde_json::Map::new();
+                if let Some(timezone) = timezone {
+                    details.insert("timezone".to_owned(), json!(timezone));
+                }
+                if let Some(count) = test_account_filters {
+                    details.insert("test_account_filters".to_owned(), json!(count));
+                }
+                Value::Object(details)
+            }
             Self::DefinitionStored { kind, version }
             | Self::DefinitionDeleted { kind, version } => {
                 json!({"kind": kind.as_str(), "version": version})

@@ -18,12 +18,13 @@
 // derived properties included, with each row's decision. A window over that one
 // scan flags a session any dropped actor touches, and the steps keep the rest.
 // The flag is computed over the scan's unfiltered step rows: the insight
-// filters ride the same scan as a per-row match column and apply only after
-// the flag, so a person or derived filter cannot drop one actor's events
-// before the window has seen them. A person filter's own profile stays the
-// unsampled leaf, for the same reason. Session
-// counts are not additive over actors (one session can span several), so the
-// counts stay the sample's own counts and are not divided by the factor.
+// filters and the audience (bots, test accounts) ride the same scan as a
+// per-row match column and apply only after the flag, so a person or derived
+// filter cannot drop one actor's events before the window has seen them. A
+// person filter's own profile stays the unsampled leaf, for the same reason.
+// Session counts are not additive over actors (one session can span several),
+// so the counts stay the sample's own counts and are not divided by the
+// factor.
 
 use std::collections::BTreeMap;
 
@@ -473,14 +474,8 @@ fn compile_paths(
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
 ) -> Result<CompiledPaths, InsightError> {
-    for (present, name) in [
-        (insight.filter_test_accounts, "test account filtering"),
-        (!insight.bots.is_include(), "bot filtering"),
-        (insight.limit.is_some(), "top-N paths"),
-    ] {
-        if present {
-            return Err(unsupported(name));
-        }
+    if insight.limit.is_some() {
+        return Err(unsupported("top-N paths"));
     }
     let forward = matches!(paths.direction, PathDirection::Forward);
     let (anchor_point, stop_point) = if forward {
@@ -506,7 +501,12 @@ fn compile_paths(
     // the page scan: filtering the profile lookup by actor would drop a
     // session's middle actor before the completeness check saw it, and the
     // path would close across the gap.
+    // The audience (bots, test accounts) joins the same filter expression:
+    // in a sampled path both ride the post-completeness match column, never
+    // the scan's WHERE, so a dropped actor's steps still reach the window.
     let filters = predicates(&insight.filters, &identity, None, &context.leaf, &mut parameters)?;
+    let audience = audience(insight, context.test_account_filters, &identity, None, &context.leaf, &mut parameters)?;
+    let filters = format!("{filters}{audience}");
     let source = plan.source(&identity, &mut parameters, None, &context.leaf)?;
     let endpoints = applied_endpoints(paths, definitions)?;
     let label_cap = bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES));

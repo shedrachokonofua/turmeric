@@ -31,6 +31,7 @@ fn context(project_id: &str) -> CompileContext<'_> {
         project_id,
         timezone: "Europe/Berlin",
         now: "2026-05-01T12:00:00Z".parse().unwrap(),
+        test_account_filters: &[],
         leaf: Default::default(),
     }
 }
@@ -176,12 +177,6 @@ fn unsupported_funnel_options_fail_explicitly() {
             json!({"n": 3, "other": "other"}),
             "top-N without breakdown",
         ),
-        (
-            "filter_test_accounts",
-            json!(true),
-            "test account filtering",
-        ),
-        ("bots", json!("exclude"), "bot filtering"),
     ] {
         let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
         let mut target = &mut document;
@@ -192,6 +187,58 @@ fn unsupported_funnel_options_fail_explicitly() {
         let input: Insight = serde_json::from_value(document).unwrap();
         assert_eq!(unsupported(&input), feature, "{path}");
     }
+
+    // Bots and test-account exclusion share the guarded event read. An empty
+    // project list excludes nobody; the document never supplies the filters.
+    let mut excluded = serde_json::to_value(main_funnel("ordered")).unwrap();
+    excluded["bots"] = json!("exclude");
+    let excluded: Insight = serde_json::from_value(excluded).unwrap();
+    let compiled = compile(&excluded, context("project-a")).unwrap();
+    assert!(
+        compiled
+            .parameters()
+            .iter()
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")),
+        "exclude must bind the device type"
+    );
+    let mut only = serde_json::to_value(main_funnel("ordered")).unwrap();
+    only["bots"] = json!("only");
+    let only: Insight = serde_json::from_value(only).unwrap();
+    assert!(
+        compile(&only, context("project-a"))
+            .unwrap()
+            .parameters()
+            .iter()
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type"))
+    );
+    let mut filter = serde_json::to_value(main_funnel("ordered")).unwrap();
+    filter["filter_test_accounts"] = json!(true);
+    let filter: Insight = serde_json::from_value(filter).unwrap();
+    let empty = compile(&filter, context("project-a")).unwrap();
+    assert!(
+        !empty
+            .parameters()
+            .iter()
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "email")),
+        "an empty project list excludes nobody"
+    );
+    let rule: turmeric_query::PropertyFilter = serde_json::from_value(json!({
+        "source": "event",
+        "key": "email",
+        "operator": "is",
+        "values": [{"type": "string", "value": "qa@example.test"}]
+    }))
+    .unwrap();
+    let filters = vec![rule];
+    let mut ctx = context("project-a");
+    ctx.test_account_filters = filters.as_slice();
+    let compiled = compile(&filter, ctx).unwrap();
+    assert!(
+        compiled.parameters().iter().any(|(_, value)| {
+            matches!(value, Parameter::String(text) if text == "email" || text == "qa@example.test")
+        }),
+        "the project's test-account filter must reach the funnel read"
+    );
 
     // An exclusion that names a step event would always drop its own gap.
     let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
@@ -236,6 +283,49 @@ fn unsupported_funnel_options_fail_explicitly() {
         )
         .unwrap();
     }
+}
+
+/// Both arms of a mixed person rule set read the same latest snapshot. Emitting
+/// two subqueries would rescan the project's retained history per branch.
+#[test]
+fn mixed_person_test_account_rules_read_one_snapshot() {
+    let filters: Vec<turmeric_query::PropertyFilter> = serde_json::from_value(json!([
+        {
+            "source": "person",
+            "key": "email",
+            "operator": "is",
+            "values": [{"type": "string", "value": "qa@example.test"}]
+        },
+        {
+            "source": "person",
+            "key": "plan",
+            "operator": "is_not_set",
+            "values": []
+        }
+    ]))
+    .unwrap();
+    let context = CompileContext {
+        project_id: "project-a",
+        timezone: "Europe/Berlin",
+        now: "2026-05-01T12:00:00Z".parse().unwrap(),
+        test_account_filters: &filters,
+        leaf: Default::default(),
+    };
+    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+    document["filter_test_accounts"] = json!(true);
+    let insight: Insight = serde_json::from_value(document).unwrap();
+    let compiled = compile(&insight, context).unwrap();
+    assert_eq!(
+        compiled.sql().matches("argMax(person_properties").count(),
+        1,
+        "mixed rules scan the snapshot once: {}",
+        compiled.sql()
+    );
+    assert!(
+        compiled.sql().contains("NOT IN (SELECT person FROM"),
+        "mixed rules exclude the people who are provably not test accounts: {}",
+        compiled.sql()
+    );
 }
 
 #[test]

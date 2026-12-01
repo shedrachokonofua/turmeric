@@ -319,3 +319,178 @@ async fn resolution_and_issuance_preserve_boundaries() {
     );
     assert_eq!(c.list_members(org.id).await.unwrap()[0].id, member.id);
 }
+
+#[tokio::test]
+async fn test_account_rules_survive_an_older_replica_replacing_settings() {
+    let Some(c) = control().await else { return };
+    let actor = Actor::Platform;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = c
+        .create_org(&format!("org-{suffix}"), "Org", &actor)
+        .await
+        .unwrap();
+    let filters: Vec<turmeric_query::PropertyFilter> = serde_json::from_value(json!([{
+        "source": "person",
+        "key": "email",
+        "operator": "is",
+        "values": [{"type": "string", "value": "qa@example.test"}]
+    }]))
+    .unwrap();
+    let created = c
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "app".into(),
+                name: "App".into(),
+                ch_project_id: format!("ch-{suffix}"),
+                origins: vec!["https://example.test".into()],
+                settings: ProjectSettings {
+                    timezone: "Europe/Zurich".into(),
+                    test_account_filters: filters.clone(),
+                    ..ProjectSettings::default()
+                },
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+    let id = created.project.id;
+    assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
+
+    // Creation records the initial settings, not an empty detail.
+    let rows = c
+        .list_audit(&AuditFilter {
+            org: Some(org.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let created_row = rows
+        .iter()
+        .find(|row| row.action == "project.create")
+        .expect("project.create audit row");
+    assert_eq!(created_row.details["timezone"], json!("Europe/Zurich"));
+    assert_eq!(created_row.details["test_account_filters"], json!(1));
+
+    // A version that predates the rules replaces the settings row with an
+    // INSERT that names no rules column. They live in their own table and
+    // survive, so a rolling upgrade cannot reset them. One connection: a
+    // temporary table is connection-local, and the delete must be visible to
+    // the insert (a single statement cannot see its own delete).
+    let mut connection = c.pool().acquire().await.unwrap();
+    sqlx::query(
+        "CREATE TEMP TABLE old_settings AS SELECT * FROM project_settings WHERE project_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM project_settings WHERE project_id = $1")
+        .bind(id)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_settings (
+             project_id, retention_days, network_retention_days, token_ttl_secs,
+             edge_config_max_age_secs, consent_mode, remote_config_version,
+             remote_config, max_events_per_day, max_replay_bytes_per_day,
+             max_network_body_bytes_per_day, max_console_records_per_day, timezone,
+             max_concurrent_queries
+         )
+         SELECT project_id, retention_days, network_retention_days, token_ttl_secs,
+                edge_config_max_age_secs, consent_mode, remote_config_version,
+                remote_config, max_events_per_day, max_replay_bytes_per_day,
+                max_network_body_bytes_per_day, max_console_records_per_day, timezone,
+                max_concurrent_queries
+           FROM old_settings",
+    )
+    .execute(&mut *connection)
+    .await
+    .expect("the old version's settings replacement");
+    assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
+
+    // A settings document that names the list replaces it, including an
+    // explicit empty list. One that omits the key keeps the stored rules,
+    // which is what a client of a replica that predates the field sends.
+    let mut kept = c.settings(id).await.unwrap();
+    kept.timezone = "Europe/Berlin".into();
+    kept.replace_test_account_filters = false;
+    c.patch_project(
+        id,
+        ProjectPatch {
+            settings: Some(kept),
+            ..ProjectPatch::default()
+        },
+        &Precondition::unconditional(),
+        &actor,
+    )
+    .await
+    .unwrap();
+    let after = c.settings(id).await.unwrap();
+    assert_eq!(after.timezone, "Europe/Berlin");
+    assert_eq!(after.test_account_filters, filters);
+
+    let mut cleared = after.clone();
+    cleared.test_account_filters.clear();
+    cleared.replace_test_account_filters = true;
+    c.patch_project(
+        id,
+        ProjectPatch {
+            settings: Some(cleared),
+            ..ProjectPatch::default()
+        },
+        &Precondition::unconditional(),
+        &actor,
+    )
+    .await
+    .unwrap();
+    assert!(
+        c.settings(id)
+            .await
+            .unwrap()
+            .test_account_filters
+            .is_empty()
+    );
+
+    let mut replaced = c.settings(id).await.unwrap();
+    replaced.test_account_filters = filters.clone();
+    replaced.replace_test_account_filters = true;
+    c.patch_project(
+        id,
+        ProjectPatch {
+            settings: Some(replaced),
+            ..ProjectPatch::default()
+        },
+        &Precondition::unconditional(),
+        &actor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
+
+    // A remote-config-only patch is applied under the project lock onto the
+    // stored document and must not touch the rules. The previous read of
+    // `project_settings` alone decoded as an empty list and deleted them.
+    let before = c.settings(id).await.unwrap();
+    let mut remote = before.remote_config.clone();
+    remote["sample_rate"] = json!(0.5);
+    c.patch_project(
+        id,
+        ProjectPatch {
+            remote_config: Some(remote),
+            ..ProjectPatch::default()
+        },
+        &Precondition::unconditional(),
+        &actor,
+    )
+    .await
+    .unwrap();
+    let stored = c.settings(id).await.unwrap();
+    assert_eq!(stored.test_account_filters, filters);
+    assert_eq!(stored.remote_config["sample_rate"], json!(0.5));
+    assert_eq!(
+        stored.remote_config_version,
+        before.remote_config_version + 1
+    );
+}

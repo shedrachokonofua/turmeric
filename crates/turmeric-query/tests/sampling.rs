@@ -45,6 +45,7 @@ fn context(project: &str) -> turmeric_query::CompileContext<'_> {
         project_id: project,
         timezone: "UTC",
         now: "2026-06-04T00:00:00Z".parse().unwrap(),
+        test_account_filters: &[],
         leaf: Default::default(),
     }
 }

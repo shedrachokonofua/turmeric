@@ -5,14 +5,20 @@ use chrono::{DateTime, Utc};
 use crate::{DateRange, InsightError, RangeUnit};
 
 /// Trusted request context, never taken from the insight document. `project_id`
-/// is the authenticated project's ch_project_id, `timezone` its stored setting.
-/// `now` is captured once by the caller and makes relative windows reproducible.
+/// is the authenticated project's ch_project_id, `timezone` its stored setting,
+/// and `test_account_filters` the project's stored test-account rules. `now`
+/// is captured once by the caller and makes relative windows reproducible.
 /// `leaf` is the events leaf the compiled statement reads: the base table for
 /// the project reader, the surface view of a restricted reader.
+/// `filter_test_accounts` on the document only chooses whether those rules
+/// apply; it never supplies them.
 pub struct CompileContext<'a> {
     pub project_id: &'a str,
     pub timezone: &'a str,
     pub now: DateTime<Utc>,
+    /// Property filters that mark a person or event as a test account. Empty
+    /// for a project that has configured none, which excludes nobody.
+    pub test_account_filters: &'a [crate::PropertyFilter],
     pub leaf: ReadLeaf,
 }
 
