@@ -991,6 +991,10 @@ and a Postgres URL, supplied as `control.database_url` or
 `TURMERIC_DATABASE_URL`. Missing control configuration or an unreachable
 database fails startup before serving or consuming. There is no static
 project, API token, edge credential or signing-key configuration fallback.
+An optional `control.acquire_timeout_secs` (a positive integer, absent by
+default) bounds how long startup waits for a database connection; absent keeps
+the driver's 30 s default. Only tests that expect an unreachable database set
+it.
 API authentication resolves hashed database tokens and member roles; edge
 authentication resolves database project-scoped credentials.
 `turmeric token mint --project` accepts a database project UUID or unambiguous
