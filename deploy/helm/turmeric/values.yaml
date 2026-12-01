@@ -37,6 +37,9 @@ secrets:
     clickhousePassword: clickhouse-password
     replayKeks: replay-keks
     replayActiveKid: replay-active-kid
+oidc:
+  existingSecret: ""
+
 projectReaders:
   existingSecret: ""
 config:

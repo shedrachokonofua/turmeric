@@ -110,6 +110,11 @@ listen = "0.0.0.0:8082"
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       value: {{ . | quote }}
   {{- end }}
+  {{- if and (eq .role "api") .root.Values.oidc .root.Values.oidc.existingSecret }}
+  envFrom:
+    - secretRef:
+        name: {{ .root.Values.oidc.existingSecret | quote }}
+  {{- end }}
   securityContext:
     runAsNonRoot: true
     runAsUser: 65532
