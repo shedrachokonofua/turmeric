@@ -1,0 +1,224 @@
+{
+  "title": "Turmeric Operations",
+  "uid": "turmeric-operations",
+  "tags": ["turmeric", "analytics", "observability"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Ingest & NATS Pipeline",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "collapsed": false
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Ingest Throughput (events/s & batches/s)",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 1 },
+      "targets": [
+        {
+          "expr": "sum(rate(turmeric_ingest_events_accepted_total[5m]))",
+          "legendFormat": "events/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(turmeric_ingest_batches_accepted_total[5m]))",
+          "legendFormat": "batches/s",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Ingest Rejections & Warnings",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 1 },
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(turmeric_ingest_batches_rejected_total[5m]))",
+          "legendFormat": "rejected: {{reason}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (reason) (rate(turmeric_ingest_warnings_total[5m]))",
+          "legendFormat": "warning: {{reason}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Ingest & NATS Publish Latency (p50 / p95 / p99)",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(turmeric_ingest_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "ingest p95",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(turmeric_ingest_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "ingest p99",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(turmeric_nats_publish_duration_seconds_bucket[5m])))",
+          "legendFormat": "nats publish p95",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "row",
+      "title": "Worker, ClickHouse Storage & Replay",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 },
+      "collapsed": false
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "NATS Consumer Lag (pending messages)",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 10 },
+      "targets": [
+        {
+          "expr": "max by (consumer) (turmeric_ch_writer_consumer_lag)",
+          "legendFormat": "{{consumer}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "ClickHouse Insert Latency & Errors",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 10 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(turmeric_clickhouse_insert_duration_seconds_bucket[5m])))",
+          "legendFormat": "insert p95 (s)",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(turmeric_clickhouse_insert_errors_total[5m]))",
+          "legendFormat": "insert errors/s",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (channel) (rate(turmeric_worker_dead_lettered_total[5m]))",
+          "legendFormat": "DLQ: {{channel}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Replay Storage Efficiency (raw vs stored vs deduped)",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 10 },
+      "fieldConfig": { "defaults": { "unit": "Bps" } },
+      "targets": [
+        {
+          "expr": "sum(rate(turmeric_replay_bytes_raw_total[5m]))",
+          "legendFormat": "raw bytes/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(turmeric_replay_bytes_stored_total[5m]))",
+          "legendFormat": "stored bytes/s",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(turmeric_replay_bytes_deduped_total[5m]))",
+          "legendFormat": "deduped bytes/s",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "row",
+      "title": "API, Insights, SQL & Symbolication",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 18 },
+      "collapsed": false
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "API HTTP Request Duration p95 by Route",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 19 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(turmeric_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{route}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Query & SQL Duration p95",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 19 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(turmeric_query_job_run_duration_seconds_bucket[5m])))",
+          "legendFormat": "insight ({{outcome}})",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(turmeric_sql_duration_seconds_bucket[5m])))",
+          "legendFormat": "sql ({{outcome}})",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Query & Symbolication Cache Hit Rate",
+      "datasource": { "type": "prometheus", "uid": "$datasource" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 19 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
+      "targets": [
+        {
+          "expr": "sum(rate(turmeric_query_cache_total{result=\"hit\"}[5m])) / clamp_min(sum(rate(turmeric_query_cache_total[5m])), 1e-9)",
+          "legendFormat": "query cache hit ratio",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(turmeric_symbolicate_cache_total{result=\"hit\"}[5m])) / clamp_min(sum(rate(turmeric_symbolicate_cache_total[5m])), 1e-9)",
+          "legendFormat": "sourcemap cache hit ratio",
+          "refId": "B"
+        }
+      ]
+    }
+  ]
+}

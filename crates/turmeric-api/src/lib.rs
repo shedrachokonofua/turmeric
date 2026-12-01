@@ -11,6 +11,7 @@ mod erasures_http;
 pub mod events;
 mod iac;
 pub mod mcp;
+pub mod openapi;
 mod queries;
 pub mod query_cache;
 pub mod replay;
@@ -343,7 +344,8 @@ pub fn router(state: AppState) -> Router {
     let api = api
         .merge(sql::routes())
         .merge(debug::routes())
-        .merge(mcp::routes());
+        .merge(mcp::routes())
+        .merge(workspace_http::api_routes());
     let api = api
         .merge(control::routes())
         .route_layer(middleware::from_fn_with_state(
@@ -354,6 +356,7 @@ pub fn router(state: AppState) -> Router {
         .merge(api)
         .merge(workspace_http::auth_routes())
         .route("/api/v1/edge/config", get(edge::config_route))
+        .route("/api/v1/openapi.json", get(openapi::spec))
         .route("/healthz", get(healthz))
         .route("/", get(|| async { Redirect::permanent("/app/") }))
         .merge(assets::router())

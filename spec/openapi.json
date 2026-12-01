@@ -1,0 +1,2545 @@
+{
+  "components": {
+    "schemas": {
+      "Definition": {
+        "properties": {
+          "etag": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "managed_by": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "McpRequest": {
+        "properties": {
+          "id": {},
+          "jsonrpc": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "initialize",
+              "ping",
+              "tools/list",
+              "tools/call"
+            ],
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "method"
+        ],
+        "type": "object"
+      },
+      "Problem": {
+        "description": "RFC 9457 Problem Details error response",
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "Project": {
+        "properties": {
+          "ch_project_id": {
+            "type": "string"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "managed_by": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "SqlRequest": {
+        "properties": {
+          "max_rows": {
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sql": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sql"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "Turmeric API token",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "sessionCookie": {
+        "in": "cookie",
+        "name": "turmeric_session",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Turmeric exposes a versioned REST API with RFC 9457 Problem errors, ETag/If-Match optimistic concurrency, managed_by IaC ownership, a tenant-isolated ClickHouse SQL endpoint, and a Streamable HTTP MCP server at POST /mcp.",
+    "summary": "Self-hosted product analytics, session intelligence, AI frontend debugging, and IaC control plane.",
+    "title": "Turmeric API",
+    "version": "1.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/edge/config": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Edge config"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Signed Caddy edge module runtime configuration",
+        "tags": [
+          "Edge"
+        ]
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Events page"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Stream/paginate raw events",
+        "tags": [
+          "Telemetry"
+        ]
+      }
+    },
+    "/api/v1/events/counts": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Counts"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Time-bucketed event counts",
+        "tags": [
+          "Telemetry"
+        ]
+      }
+    },
+    "/api/v1/me": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Principal metadata"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Current authenticated principal",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OpenAPI JSON"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "security": [],
+        "summary": "OpenAPI 3.1.0 specification",
+        "tags": [
+          "System"
+        ]
+      }
+    },
+    "/api/v1/orgs": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Org list"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List organizations",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create organization",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Organization"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read organization",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "patch": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update organization",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Idempotent upsert organization (IaC)",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/api-tokens": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "API tokens"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List API tokens",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created with one-time secret"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create API token",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/api-tokens/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Revoke API token",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Token"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read API token metadata",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Upsert API token (IaC)",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/audit": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Audit events"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Query OCSF 1.1 audit log",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/members": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Members"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List organization members",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Add organization member",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/members/{member}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Remove organization member",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Member"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read organization member",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "patch": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update member role",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Upsert organization member (IaC)",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/projects": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Projects"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List org projects",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create project",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/projects/{project}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Project"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read project under org",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Upsert project (IaC)",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/service-accounts": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Service accounts"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List service accounts",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create service account",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/orgs/{org}/service-accounts/{account}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Service account"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read service account",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "patch": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Disable or update service account",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Upsert service account (IaC)",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Project"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read project by UUID",
+        "tags": [
+          "Control Plane"
+        ]
+      },
+      "patch": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update project settings",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/ai/investigate": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Investigation report"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Natural-language AI frontend bug investigator",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/ai/scanners": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Scanners"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List AI session scanners & scouts",
+        "tags": [
+          "AI"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create AI scanner or scout",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/ai/scanners/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete AI scanner",
+        "tags": [
+          "AI"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Scanner"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read AI scanner",
+        "tags": [
+          "AI"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update AI scanner",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/ai/scanners/{id}/run": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Run results"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Run AI scanner over recent notable sessions with PII output gate",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/ai/watch": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Watch feed"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Prioritized 'What to Watch' AI triage feed",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/alerts": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Alerts"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List alerts",
+        "tags": [
+          "Alerts"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create alert",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/alerts/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete alert",
+        "tags": [
+          "Alerts"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Alert"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read alert",
+        "tags": [
+          "Alerts"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update alert",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/alerts/{id}/simulate": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Simulation result"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Simulate alert threshold over historical telemetry",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/annotations": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Annotations"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List release/incident annotations",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create annotation",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/cohorts": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Cohorts"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List cohorts",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create cohort",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/cohorts/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete cohort",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Cohort"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read cohort",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update cohort",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/dashboards": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Dashboards"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List dashboards",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create dashboard",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/dashboards/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete dashboard",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Dashboard"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read dashboard",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update dashboard",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/definitions/{kind}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Definitions"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List declarative project definitions by kind",
+        "tags": [
+          "Definitions"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/definitions/{kind}/{name}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete definition",
+        "tags": [
+          "Definitions"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Definition"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read declarative definition",
+        "tags": [
+          "Definitions"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Idempotent upsert definition (IaC)",
+        "tags": [
+          "Definitions"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/edge-credentials": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Edge credentials"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List edge credentials",
+        "tags": [
+          "Edge"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create edge credential",
+        "tags": [
+          "Edge"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/edge-credentials/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Revoke edge credential",
+        "tags": [
+          "Edge"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Credential"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read edge credential",
+        "tags": [
+          "Edge"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Upsert edge credential (IaC)",
+        "tags": [
+          "Edge"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/erasures": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Erasures"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List GDPR/CCPA erasure jobs",
+        "tags": [
+          "Compliance"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Create erasure job",
+        "tags": [
+          "Compliance"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/errors": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Error groups"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Grouped frontend errors and console failures",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/errors/{fingerprint}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Error issue"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Symbolicated error issue detail & occurrences",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/heatmaps": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Heatmaps"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Click hotspots and scroll-depth buckets",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/insights": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Insights"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List saved insights",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "post": {
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Save insight",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/insights/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete saved insight",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Insight"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read saved insight",
+        "tags": [
+          "Workspace"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update saved insight",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/patterns": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Pattern clusters"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Drain3-clustered error, console, or network patterns",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/people": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "People list"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List identified users and activity summaries",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/people/{distinct_id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Person profile"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Person profile & session history",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/queries": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Query result"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Execute M5 Insight query (Trends, Funnels, Retention, Stickiness, Lifecycle, Paths)",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/releases/compare": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Release comparison"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Release Guard before/after regression comparison",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/releases/{release}/sourcemaps": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Sourcemaps"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List uploaded sourcemaps for release",
+        "tags": [
+          "Symbolication"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/releases/{release}/sourcemaps/{path}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete sourcemap artifact",
+        "tags": [
+          "Symbolication"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Uploaded"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Upload sourcemap artifact",
+        "tags": [
+          "Symbolication"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/sessions": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Sessions"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List sessions ranked by frustration, notability, errors, and vitals",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/sessions/{session_id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Session detail"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Full session detail bundle (events, network, errors, vitals, OTel spans)",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/sessions/{session_id}/dossier": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Dossier"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Structured + Markdown AI Session Dossier",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/sessions/{session_id}/replay": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Shredded"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Cryptographically shred per-session replay key",
+        "tags": [
+          "Compliance"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "NDJSON replay stream"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Stream decrypted rrweb NDJSON session replay",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/sessions/{session_id}/repro-bundle": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Repro bundle"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Reproducible bug bundle with HAR 1.2, actions, errors, vitals, and traces",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/sessions/{session_id}/root-cause": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Root cause report"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Click-to-root-cause causal chain (click -> network -> OTel span -> error)",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/signing-keys": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Signing keys"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List edge HMAC signing keys",
+        "tags": [
+          "Edge"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/signing-keys:rotate": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Rotated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Rotate active edge HMAC signing key",
+        "tags": [
+          "Edge"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/sql": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SqlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Tabular rows and columns"
+          }
+        },
+        "summary": "Execute read-only tenant-isolated ClickHouse SQL",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/traces/{trace_id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Trace waterfall"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Tenant-verified backend OpenTelemetry waterfall from otel.otel_traces",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/usage": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Usage"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Project usage & quota meters",
+        "tags": [
+          "Control Plane"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/ux-diagnostics": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "UX diagnostics report"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Derived UX diagnostics: form analytics, third-party script tax, dead elements, hydration mismatches",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/warnings": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Warnings"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Ingestion validation and drop warnings",
+        "tags": [
+          "Operations"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/web-analytics": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Web analytics"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Web analytics overview, top pages, referrers, and Core Web Vitals P75/P95",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
+    "/auth/callback": {
+      "get": {
+        "responses": {
+          "302": {
+            "description": "Redirect to /app/"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "security": [],
+        "summary": "Complete OIDC callback and set session cookie",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/auth/config": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OIDC config"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "security": [],
+        "summary": "OIDC browser login configuration",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/auth/login": {
+      "get": {
+        "responses": {
+          "302": {
+            "description": "Redirect to IdP"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "security": [],
+        "summary": "Begin OIDC PKCE login redirect",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Logged out"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "security": [],
+        "summary": "Revoke browser OIDC session cookie",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Healthy"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "security": [],
+        "summary": "Liveness & readiness check",
+        "tags": [
+          "System"
+        ]
+      }
+    },
+    "/mcp": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "JSON-RPC 2.0 response"
+          }
+        },
+        "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (14 debugging & analytics tools)",
+        "tags": [
+          "MCP"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    },
+    {
+      "sessionCookie": []
+    }
+  ],
+  "servers": [
+    {
+      "description": "Current Turmeric deployment",
+      "url": "/"
+    }
+  ]
+}

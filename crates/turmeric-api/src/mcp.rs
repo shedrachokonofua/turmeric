@@ -411,6 +411,17 @@ async fn dispatch_tool(
             Ok(json!({ "patterns": patterns }))
         }
 
+        "ux_diagnostics" => {
+            let project_id = require_project_id(&args)?;
+            let params = debug::UxDiagnosticsQuery {
+                since: opt_str(&args, "since"),
+                until: opt_str(&args, "until"),
+                first_party_hosts: opt_str(&args, "first_party_hosts"),
+                limit: args.get("limit").and_then(Value::as_u64),
+            };
+            debug::query_ux_diagnostics(state, principal, project_id, &params).await
+        }
+
         "compare_windows" => {
             let project_id = require_project_id(&args)?;
             let query = debug::ReleaseCompareQuery {
@@ -576,6 +587,21 @@ fn tool_definitions() -> Vec<Value> {
                     "since": { "type": "string" },
                     "until": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }
+        }),
+        json!({
+            "name": "ux_diagnostics",
+            "description": "Analyze form abandonment, third-party script/API latency tax, dead/frustrating UI elements, and React/Svelte SSR hydration mismatches.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["project_id"],
+                "properties": {
+                    "project_id": { "type": "string", "format": "uuid" },
+                    "since": { "type": "string" },
+                    "until": { "type": "string" },
+                    "first_party_hosts": { "type": "string", "description": "Comma-separated first-party domains" },
+                    "limit": { "type": "integer", "minimum": 10, "maximum": 2000 }
                 }
             }
         }),

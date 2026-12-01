@@ -81,6 +81,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/projects/{project}/heatmaps", get(get_heatmaps))
         .route("/api/v1/projects/{project}/warnings", get(list_warnings))
+        .route(
+            "/api/v1/projects/{project}/ux-diagnostics",
+            get(get_ux_diagnostics),
+        )
 }
 
 fn parse_uuid(path: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, Problem> {
@@ -2051,5 +2055,141 @@ async fn list_warnings(
     let project_id = parse_uuid(path)?;
     Ok(Json(
         query_warnings(&state, &principal, project_id, &params).await?,
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UxDiagnosticsQuery {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub first_party_hosts: Option<String>,
+    pub limit: Option<u64>,
+}
+
+pub(crate) async fn query_ux_diagnostics(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+    params: &UxDiagnosticsQuery,
+) -> Result<Value, Problem> {
+    let (project, reader) = resolve_unrestricted_reader(state, principal, project_id).await?;
+    let (since, until) = parse_window(params.since.as_deref(), params.until.as_deref(), 24 * 7)?;
+    let limit = params.limit.unwrap_or(500).clamp(10, 2000);
+
+    let event_rows: Vec<EventRow> = reader
+        .client()
+        .query(&format!(
+            "SELECT uuid, event, distinct_id, session_id, toUnixTimestamp64Milli(ts) AS ts_ms,                     properties, release, trace_id, span_id              FROM turmeric.events              WHERE project_id = ?                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?)              ORDER BY ts DESC              LIMIT {limit}"
+        ))
+        .bind(&project.ch_project_id)
+        .bind(since.timestamp_millis())
+        .bind(until.timestamp_millis())
+        .fetch_all()
+        .await
+        .map_err(|e| map_ch_err("ux_events", e))?;
+
+    let net_rows: Vec<NetworkRow> = reader
+        .client()
+        .query(&format!(
+            "SELECT uuid, toUnixTimestamp64Milli(ts) AS ts_ms, method, url, host, path, status,                     initiator, duration, request_headers, response_headers, request_body,                     response_body, trace_id, span_id, error              FROM turmeric.network              WHERE project_id = ?                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?)              ORDER BY ts DESC              LIMIT {limit}"
+        ))
+        .bind(&project.ch_project_id)
+        .bind(since.timestamp_millis())
+        .bind(until.timestamp_millis())
+        .fetch_all()
+        .await
+        .map_err(|e| map_ch_err("ux_network", e))?;
+
+    let err_rows: Vec<ErrorRow> = reader
+        .client()
+        .query(&format!(
+            "SELECT uuid, toUnixTimestamp64Milli(ts) AS ts_ms, kind, level, type, message,                     raw_stack, symbolicated_stack, fingerprint, args, release, url, trace_id              FROM turmeric.errors              WHERE project_id = ?                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?)              ORDER BY ts DESC              LIMIT {limit}"
+        ))
+        .bind(&project.ch_project_id)
+        .bind(since.timestamp_millis())
+        .bind(until.timestamp_millis())
+        .fetch_all()
+        .await
+        .map_err(|e| map_ch_err("ux_errors", e))?;
+
+    state.revalidate_read(&project, principal, &reader).await?;
+
+    let events: Vec<DebugEvent> = event_rows
+        .into_iter()
+        .map(|r| DebugEvent {
+            uuid: r.uuid,
+            event: r.event,
+            distinct_id: r.distinct_id,
+            session_id: r.session_id,
+            ts: DateTime::from_timestamp_millis(r.ts_ms).unwrap_or_else(Utc::now),
+            properties: serde_json::from_str(&r.properties).unwrap_or_else(|_| json!({})),
+            release: r.release,
+            trace_id: r.trace_id,
+            span_id: r.span_id,
+        })
+        .collect();
+    let network: Vec<DebugNetwork> = net_rows
+        .into_iter()
+        .map(|r| DebugNetwork {
+            uuid: r.uuid,
+            ts: DateTime::from_timestamp_millis(r.ts_ms).unwrap_or_else(Utc::now),
+            method: r.method,
+            url: r.url,
+            host: r.host,
+            path: r.path,
+            status: r.status,
+            initiator: r.initiator,
+            duration_ms: r.duration,
+            request_headers: r.request_headers.into_iter().collect(),
+            response_headers: r.response_headers.into_iter().collect(),
+            request_body: r.request_body,
+            response_body: r.response_body,
+            trace_id: r.trace_id,
+            span_id: r.span_id,
+            error: r.error,
+        })
+        .collect();
+    let errors: Vec<DebugError> = err_rows
+        .into_iter()
+        .map(|r| DebugError {
+            uuid: r.uuid,
+            ts: DateTime::from_timestamp_millis(r.ts_ms).unwrap_or_else(Utc::now),
+            kind: r.kind,
+            level: r.level,
+            error_type: r.error_type,
+            message: r.message,
+            raw_stack: r.raw_stack,
+            symbolicated_stack: r.symbolicated_stack,
+            fingerprint: r.fingerprint,
+            args: r.args,
+            release: r.release,
+            url: r.url,
+            trace_id: r.trace_id,
+        })
+        .collect();
+
+    let first_party: Vec<String> = params
+        .first_party_hosts
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let report = turmeric_derive::analyze_ux_diagnostics(&events, &network, &errors, &first_party);
+    Ok(serde_json::to_value(&report).unwrap_or_else(|_| json!({})))
+}
+
+async fn get_ux_diagnostics(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Uuid>, PathRejection>,
+    Query(params): Query<UxDiagnosticsQuery>,
+) -> Result<Json<Value>, Problem> {
+    let project_id = parse_uuid(path)?;
+    Ok(Json(
+        query_ux_diagnostics(&state, &principal, project_id, &params).await?,
     ))
 }
