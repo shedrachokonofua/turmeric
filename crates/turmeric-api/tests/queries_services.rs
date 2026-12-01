@@ -1211,7 +1211,7 @@ async fn a_late_event_and_a_definition_change_miss() {
                 settings: Some(settings),
                 ..turmeric_control::ProjectPatch::default()
             },
-            &turmeric_control::Precondition::default(),
+            &turmeric_control::Precondition::any(),
             &turmeric_control::Actor::Platform,
         )
         .await

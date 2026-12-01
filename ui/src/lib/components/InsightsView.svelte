@@ -14,6 +14,7 @@
       filters: [],
       insight: {
         kind: 'trends',
+        display: 'line',
         series: [
           { source: 'event', name: '$pageview', math: { type: 'total' } },
           { source: 'event', name: '$autocapture', math: { type: 'total' } },
@@ -154,12 +155,12 @@
       // Poll async query job if queued/running
       const jobId = typeof res.id === 'string' ? res.id : typeof res.job_id === 'string' ? res.job_id : '';
       let attempts = 0;
-      while (jobId && (res.status === 'queued' || res.status === 'running') && attempts < 25) {
+      while (jobId && (res.state === 'queued' || res.state === 'running') && attempts < 30) {
         await new Promise((r) => setTimeout(r, 350));
         res = await api.getQuery(projectId, jobId);
         attempts += 1;
       }
-      if (res.status === 'failed') {
+      if (res.state === 'failed') {
         const err = (res.error as { detail?: string } | undefined)?.detail ?? 'Query job failed';
         errMsg = err;
       }

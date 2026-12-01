@@ -60,26 +60,28 @@ async fn submit(
     // binding or policy change, does not match. A mark or authority that
     // cannot be read fails the request rather than serve a result that may
     // be stale or broader.
-    let authority = control
-        .resolve_effective_access(&principal, project.id)
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "query cache: access unresolved");
-            Problem::internal()
-        })?
-        .authority;
-    if let Some(hit) = cached(
-        &state,
-        project.id,
-        &details.settings.timezone,
-        &insight,
-        &authority,
-        now,
-    )
-    .await?
-    {
-        state.metrics.record_query_cache(true);
-        return Ok(hit_response(hit));
+    if principal.actor.access_subject().is_some() {
+        let authority = control
+            .resolve_effective_access(&principal, project.id)
+            .await
+            .map_err(|error| {
+                tracing::error!(error = %error, "query cache: access unresolved");
+                Problem::internal()
+            })?
+            .authority;
+        if let Some(hit) = cached(
+            &state,
+            project.id,
+            &details.settings.timezone,
+            &insight,
+            &authority,
+            now,
+        )
+        .await?
+        {
+            state.metrics.record_query_cache(true);
+            return Ok(hit_response(hit));
+        }
     }
     state.metrics.record_query_cache(false);
     let context = CompileContext {
