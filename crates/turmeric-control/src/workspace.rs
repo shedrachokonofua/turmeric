@@ -1022,7 +1022,7 @@ impl Control {
         email: &str,
     ) -> Result<Option<(Uuid, Option<Uuid>, Role)>> {
         if let Some(row) = sqlx::query(
-            "SELECT id, org_id, role FROM members WHERE idp_subject = $1 OR ($2 != '' AND lower(email) = lower($2)) LIMIT 1",
+            "SELECT id, org_id, role FROM members WHERE deleted_at IS NULL AND (user_id = $1 OR ($2 != '' AND lower(email) = lower($2))) LIMIT 1",
         )
         .bind(subject)
         .bind(email)
