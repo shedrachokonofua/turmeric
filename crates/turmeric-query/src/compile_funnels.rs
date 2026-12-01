@@ -1,9 +1,14 @@
 // Event funnel compilation. All modes resolve identity and reuse guarded
-// sources, typed filters and the shared definition expansion. Ordered uses
-// windowFunnel. Strict matches a contiguous run of each person's canonical
-// history: level k is live at a row when the previous k-1 rows match steps
-// 1..=k-1 and the row matches step k inside that attempt's entry window, so
-// repeated and overlapping steps work and one event fills one position. The
+// sources, typed filters and the shared definition expansion. Ordered assigns
+// each sequential position a distinct physical occurrence: one window per
+// level takes the latest prior completion of the previous level, every
+// occurrence fills every position it can extend from the chains as they stood
+// before it, and it also opens its own entry. Repeated and overlapping steps
+// therefore need distinct occurrences, while unrelated and intervening events
+// do not break a chain. Strict matches a contiguous run of each person's
+// canonical history: level k is live at a row when the previous k-1 rows match
+// steps 1..=k-1 and the row matches step k inside that attempt's entry window,
+// so repeated and overlapping steps work and one event fills one position. The
 // state is one chain flag per level, read through `lagInFrame`; the detailed
 // path keeps only the winning row's last step-count values in its aggregate,
 // so no per-person event history is buffered.
@@ -11,23 +16,21 @@
 // Exclusions, a held property, an event breakdown and conversion timing read
 // the same winning attempt.
 //
-// A funnel without those options keeps the landed aggregate shape: ordered
-// stays `windowFunnel`, unordered stays its running-prefix matcher, and strict
-// uses the same level ends as the option path so a repeated step does not
-// change who converted. The option path orders rows by whole second and then
-// step index (the order windowFunnel applies inside one second) and locates
-// the winning attempt: ordered walks back from the earliest completion, strict
-// keeps the farthest level and, on a tie, the earliest entry, and unordered
-// keeps its earliest-end window. Exclusions, the held value, attribution and
-// timing all read those located events.
+// A funnel without those options keeps the aggregate shape of its mode: plain
+// ordered keeps one window per level, plain strict the same level ends as the
+// option path, and plain unordered its running-prefix matcher. Rows are
+// ordered by whole second, then step index, then UUID, the equal-time order
+// all matching shares, and that order also locates the winning attempt:
+// ordered keeps the earliest completion of the farthest chain, strict the
+// farthest level and, on a tie, the earliest entry, and unordered its
+// earliest-end window. Exclusions, the held value, attribution and timing all
+// read those located events.
 //
 // Unordered does not collect an unordered timestamp array. Each step keeps a
 // per-person running latest timestamp (`maxIf` of `step_ts + 1` over rows
 // from the start of the person through the current row), and the prefix at
 // the current event is how many of those latest timestamps still satisfy
 // `t + window > step_ts + 1` (docs/spec.md §11).
-
-use std::collections::BTreeSet;
 
 /// Most step entries one funnel result may hold: dimensions times steps. The
 /// query asks ClickHouse for one row past this, and the executor refuses a
@@ -411,10 +414,6 @@ struct MatcherConstraint {
 struct StepQuery {
     predicate: String,
     label: String,
-    /// Event names this step can match, including every matcher of a
-    /// virtual event or action. Two sequential steps whose sets intersect can
-    /// match one occurrence and are rejected.
-    events: BTreeSet<String>,
     matchers: Vec<MatcherConstraint>,
 }
 
@@ -462,38 +461,6 @@ fn compile_funnels(
         ));
     }
     let steps = step_queries(&funnels.steps, definitions, &identity, &context.leaf, &mut parameters)?;
-    // Repeated labels are a temporary Ordered restriction. Strict matches
-    // them: one physical event still fills only one sequential position, and
-    // a later entry starts the next attempt rather than continuing the one
-    // it broke. Ordered keeps the landed rejection until its own matcher
-    // (item 189) lands.
-    if funnels.order == FunnelOrder::Ordered
-        && steps.iter().enumerate().any(|(index, step)| {
-            steps[..index]
-                .iter()
-                .any(|earlier| earlier.label == step.label)
-        })
-    {
-        return Err(unsupported("ordered funnels with repeated steps"));
-    }
-    // One occurrence must not satisfy two sequential ordered steps. Any two
-    // steps that can match the same raw event name qualify (a repeated label,
-    // the same definition, or a virtual event/action whose matcher covers
-    // another step's event). Ordered rejects that shape; strict matches it by
-    // predicate, one occurrence per sequential position. Unordered funnels
-    // keep the landed contract that repeated definitions may share an
-    // occurrence.
-    if funnels.order == FunnelOrder::Ordered
-        && steps.iter().enumerate().any(|(index, step)| {
-            steps[..index]
-                .iter()
-                .any(|earlier| !earlier.events.is_disjoint(&step.events))
-        })
-    {
-        return Err(unsupported(
-            "funnel steps whose predicates can match one occurrence",
-        ));
-    }
     let exclusions = exclusion_queries(funnels, definitions, &identity, &context.leaf, &mut parameters)?;
     // An exclusion is accepted only when each of its matchers is provably
     // disjoint from every step matcher on the same raw event (see
@@ -527,13 +494,14 @@ fn compile_funnels(
     let audience = audience(insight, context.test_account_filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
     let filters = format!("{filters}{audience}");
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
-    // windowFunnel includes its upper bound. Passing one second less makes
-    // the documented half-open [entry, entry + W) exact at whole seconds.
-    // The unordered matcher compares with its own exclusive bound.
-    let funnel_window = if matches!(funnels.order, FunnelOrder::Unordered) {
-        window
-    } else {
+    // Strict's landed chain adds the missing second back (`< entry + W + 1`
+    // against `W - 1`), while ordered and unordered compare an exclusive
+    // bound at the full window. Every mode therefore uses the documented
+    // half-open [entry, entry + W) at whole seconds.
+    let funnel_window = if matches!(funnels.order, FunnelOrder::Strict) {
         window.saturating_sub(1)
+    } else {
+        window
     };
     parameters.push((
         "funnel_window".to_owned(),
@@ -642,8 +610,7 @@ fn named_predicate(
                     event: name.clone(),
                     filters: Vec::new(),
                 }],
-                label: name.clone(),
-                events: BTreeSet::from([name]),
+                label: name,
             }
         }
         FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => {
@@ -651,7 +618,6 @@ fn named_predicate(
             StepQuery {
                 predicate: derived::matcher_predicate(name, definitions, identity, leaf, parameters)?,
                 label: name.clone(),
-                events: matchers.iter().map(|matcher| matcher.event.clone()).collect(),
                 matchers,
             }
         }
@@ -758,29 +724,22 @@ fn fast_sql(
 ) -> String {
     match funnels.order {
         FunnelOrder::Ordered => {
-            // The plain path uses the same whole-second, step-index, UUID
-            // order as windowFunnel and the option path, so an equal-second
-            // step 2 cannot be seen before step 1.
-            let matches = steps
-                .iter()
-                .enumerate()
-                .map(|(index, step)| format!("({}) AS m{}", step.predicate, index + 1))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let step_idx = (1..=steps.len())
-                .rev()
-                .fold("0".to_owned(), |rest, index| {
-                    format!("if(m{index}, {index}, {rest})")
-                });
-            let rows = format!(
-                "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, uuid, {matches}, {step_idx} AS step_idx, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, step_idx, uuid"
-            );
-            let conditions = (1..=steps.len())
-                .map(|index| format!("m{index}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            // The plain path shares the occurrence assignment with the
+            // option path: one window per level over the person's canonical
+            // occurrence order, so an option never changes who converted.
+            let input = ScanInput {
+                identity,
+                source,
+                since,
+                until,
+                filters,
+                held: None,
+                event_dimension: None,
+            };
+            let rows = ordered_scan(steps, &[], &input);
+            let assigned = ordered_person_levels(steps.len(), &rows);
             format!(
-                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, max(level) AS level\nFROM (\nSELECT person, windowFunnel({{funnel_window:UInt64}})(funnel_ts, {conditions}) AS level\nFROM (\n{rows}\n)\nGROUP BY person\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
+                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, level\nFROM (\n{assigned}\n)\nWHERE level > 0\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
             )
         }
         FunnelOrder::Strict => {
@@ -859,67 +818,52 @@ fn detailed_sql(
     parameters: &mut Vec<(String, Parameter)>,
     leaf: &crate::ReadLeaf,
 ) -> Result<String, InsightError> {
-    // Ordered compares step matches by whole second and, inside one second,
-    // in step order: native windowFunnel does the same, so the projected
-    // match flags and `step_idx` define one canonical row order.
-    let order = match funnels.order {
-        FunnelOrder::Unordered => "person, funnel_ts, uuid",
-        FunnelOrder::Ordered => "person, funnel_ts, step_idx, uuid",
-        FunnelOrder::Strict => "person, step_ts, step_idx, uuid",
-    };
-    let mut columns = match funnels.order {
-        FunnelOrder::Unordered => format!(
-            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id, {columns}",
-            columns = crate::materialized::PROJECTION
-        ),
-        FunnelOrder::Ordered => format!(
-            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
-        ),
-        FunnelOrder::Strict => format!(
-            "{identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
-        ),
-    };
-    let matches = (1..=steps.len())
-        .map(|index| format!("({}) AS m{index}", steps[index - 1].predicate))
-        .collect::<Vec<_>>();
-    if funnels.order != FunnelOrder::Unordered {
-        for predicate in &matches {
-            columns.push_str(&format!(", {predicate}"));
-        }
-        let mut step_idx = "0".to_owned();
-        for index in (1..=steps.len()).rev() {
-            step_idx = format!("if(m{index}, {index}, {step_idx})");
-        }
-        columns.push_str(&format!(", {step_idx} AS step_idx"));
-    }
-    if let Some(hold) = held {
-        columns.push_str(&format!(", {hold}"));
-    }
-    if let Some(dimension) = event_dimension {
-        columns.push_str(&format!(", {dimension} AS raw_dim"));
-    }
-    if funnels.order != FunnelOrder::Strict {
-        for (index, exclusion) in exclusions.iter().enumerate() {
-            columns.push_str(&format!(", ({}) AS x{}", exclusion.predicate, index + 1));
-        }
-    }
-    // Ordered matching ignores rows that match no step and no exclusion, so
-    // the scan can drop all others before the window passes. Strict keeps
-    // them: an unrelated event between two steps occupies its ordinal, so the
-    // later step no longer immediately follows the chain.
-    let matching = steps
+    // Ordered's plain and option paths share `ordered_scan`, so an option
+    // never changes which occurrences match. Strict keeps nonmatching rows:
+    // an unrelated event between two steps occupies its ordinal, so the later
+    // step no longer immediately follows the chain. Unordered keeps every
+    // matching row with the materialized projection.
+    let held_columns = held.map(|hold| format!(", {hold}")).unwrap_or_default();
+    let dimension_column = event_dimension
+        .map(|dimension| format!(", {dimension} AS raw_dim"))
+        .unwrap_or_default();
+    let exclusion_columns = exclusions
         .iter()
-        .map(|step| step.predicate.clone())
-        .chain(exclusions.iter().map(|exclusion| exclusion.predicate.clone()))
-        .collect::<Vec<_>>();
-    let restrict = if funnels.order == FunnelOrder::Ordered {
-        format!("\nAND ({})", matching.join(" OR "))
-    } else {
-        String::new()
+        .enumerate()
+        .map(|(index, exclusion)| format!(", ({}) AS x{}", exclusion.predicate, index + 1))
+        .collect::<String>();
+    let scan = match funnels.order {
+        FunnelOrder::Ordered => ordered_scan(
+            steps,
+            exclusions,
+            &ScanInput {
+                identity,
+                source,
+                since,
+                until,
+                filters,
+                held,
+                event_dimension,
+            },
+        ),
+        FunnelOrder::Strict => {
+            let matches = (1..=steps.len())
+                .map(|index| format!("({}) AS m{index}", steps[index - 1].predicate))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut step_idx = "0".to_owned();
+            for index in (1..=steps.len()).rev() {
+                step_idx = format!("if(m{index}, {index}, {step_idx})");
+            }
+            format!(
+                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, {matches}, {step_idx} AS step_idx{held_columns}{dimension_column}\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, step_ts, step_idx, uuid"
+            )
+        }
+        FunnelOrder::Unordered => format!(
+            "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id, {projection}{held_columns}{dimension_column}{exclusion_columns}\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, uuid",
+            projection = crate::materialized::PROJECTION,
+        ),
     };
-    let scan = format!(
-        "SELECT {columns}\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}{restrict}\nORDER BY {order}"
-    );
     let rows = match funnels.order {
         FunnelOrder::Ordered => ordered_rows(
             steps,
@@ -947,14 +891,159 @@ fn detailed_sql(
     Ok(aggregate(&attributed, funnels, limit, parameters))
 }
 
-/// Ordered detail. The `windowFunnel` prefix stays authoritative for the
-/// level; the earliest row that reaches it is that person's completion. The
-/// winning attempt is reconstructed backwards from that row: each earlier
-/// step takes the last matching occurrence before the next match, and its
-/// match must follow the next step's own previous occurrence. That is the
-/// latest-entry (shortest) attempt completing at the earliest completion, so
-/// a stale earlier entry never supplies the entry timestamp or a gap
-/// boundary.
+/// Columns shared by an ordered or strict event scan.
+struct ScanInput<'a> {
+    identity: &'a str,
+    source: &'a str,
+    since: &'a str,
+    until: &'a str,
+    filters: &'a str,
+    held: Option<&'a str>,
+    event_dimension: Option<&'a str>,
+}
+
+/// Ordered scan of the rows that can change a chain. `step_idx` is the
+/// earliest matching step, the equal-time order shared with strict. An
+/// overlapping row still has one occurrence identity: its UUID.
+fn ordered_scan(
+    steps: &[StepQuery],
+    exclusions: &[ExclusionQuery],
+    input: &ScanInput<'_>,
+) -> String {
+    let ScanInput {
+        identity,
+        source,
+        since,
+        until,
+        filters,
+        held,
+        event_dimension,
+    } = input;
+    let mut columns = format!(
+        "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
+    );
+    for (index, step) in steps.iter().enumerate() {
+        columns.push_str(&format!(", ({}) AS m{}", step.predicate, index + 1));
+    }
+    let mut step_idx = "0".to_owned();
+    for index in (1..=steps.len()).rev() {
+        step_idx = format!("if(m{index}, {index}, {step_idx})");
+    }
+    columns.push_str(&format!(", {step_idx} AS step_idx"));
+    if let Some(held) = held {
+        columns.push_str(&format!(", {held}"));
+    }
+    if let Some(dimension) = event_dimension {
+        columns.push_str(&format!(", {dimension} AS raw_dim"));
+    }
+    for (index, exclusion) in exclusions.iter().enumerate() {
+        columns.push_str(&format!(", ({}) AS x{}", exclusion.predicate, index + 1));
+    }
+    let matching = steps
+        .iter()
+        .map(|step| step.predicate.clone())
+        .chain(exclusions.iter().map(|exclusion| exclusion.predicate.clone()))
+        .collect::<Vec<_>>();
+    format!(
+        "SELECT {columns}\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nAND ({})\nORDER BY person, funnel_ts, step_idx, uuid",
+        matching.join(" OR ")
+    )
+}
+
+/// Ordered assignment shared by the plain and option paths. Each level reads
+/// the latest prior occurrence that completed the previous level, so one
+/// occurrence fills each level from the state before it and also opens its
+/// own entry. `lvl` is the farthest level completed at this occurrence; the
+/// person's level is its maximum. An optioned funnel additionally records,
+/// for every level completion, the ordinal of the previous level's latest
+/// completion, so it can walk the winning chain without a per-event fold.
+fn ordered_stages(count: usize, scan: &str, detailed: bool) -> String {
+    let order = "PARTITION BY person ORDER BY funnel_ts, step_idx, uuid";
+    let ordinal = format!("SELECT *, row_number() OVER ({order}) AS ordinal\nFROM (\n{scan}\n)");
+    let matches = (1..=count)
+        .map(|index| format!("m{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base = format!("person, ordinal, step_ts, {matches}");
+    let mut definitions = vec![format!("e AS (SELECT {base}\nFROM (\n{ordinal}\n))")];
+    definitions.push(format!(
+        "l1 AS (SELECT {base}, if(m1, step_ts, toUInt64(0)) AS e1, toUInt8(m1) AS x1, toUInt16(if(m1, 1, 0)) AS lvl FROM e)"
+    ));
+    let window = "PARTITION BY person ORDER BY ordinal ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING";
+    let mut pointers: Vec<String> = Vec::new();
+    let mut previous = 1;
+    for level in 2..=count {
+        let carried = pointers.join(", ");
+        let carried = if carried.is_empty() {
+            String::new()
+        } else {
+            format!("{carried}, ")
+        };
+        definitions.push(format!(
+            "l{level}a AS (SELECT {base}, e{previous}, x{previous}, lvl, {carried}maxIf(ordinal, x{previous} = 1) OVER ({window}) AS lp{level}, maxIf(e{previous}, x{previous} = 1) OVER ({window}) AS le{level} FROM l{previous})"
+        ));
+        let extends =
+            format!("m{level} AND lp{level} > 0 AND le{level} + {{funnel_window:UInt64}} > step_ts");
+        let pointer = if detailed {
+            format!(", if({extends}, toUInt32(lp{level}), toUInt32(0)) AS p{level}")
+        } else {
+            String::new()
+        };
+        let retained = if detailed && !pointers.is_empty() {
+            format!(", {}", pointers.join(", "))
+        } else {
+            String::new()
+        };
+        definitions.push(format!(
+            "l{level} AS (SELECT {base}, if({extends}, le{level}, toUInt64(0)) AS e{level}, toUInt8({extends}) AS x{level}, toUInt16(if({extends}, {level}, lvl)) AS lvl{pointer}{retained} FROM l{level}a)"
+        ));
+        if detailed {
+            pointers.push(format!("p{level}"));
+        }
+        previous = level;
+    }
+    definitions.join(",\n")
+}
+
+/// Plain ordered aggregation needs only each person's farthest level.
+fn ordered_person_levels(count: usize, scan: &str) -> String {
+    let stages = ordered_stages(count, scan, false);
+    format!("WITH {stages}\nSELECT person, max(lvl) AS level\nFROM l{count}\nGROUP BY person")
+}
+
+/// Optioned ordered aggregation. The farthest level is the maximum `lvl` and
+/// its earliest completion ordinal wins. `ps` maps an occurrence ordinal to
+/// that occurrence's per-level previous pointers; walking those pointers
+/// reconstructs the winning chain in at most `steps` recursive rows per
+/// person, never per event.
+fn ordered_levels(count: usize, scan: &str) -> String {
+    let stages = ordered_stages(count, scan, true);
+    let pointers = (2..=count)
+        .map(|level| format!("p{level}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ptrs = format!("[toUInt32(0), {pointers}]");
+    let winners = format!(
+        "w AS (SELECT person, argMin(tuple(lvl, ordinal), tuple(-toInt64(lvl), ordinal)) AS best, arraySort(row -> tupleElement(row, 1), groupArray(tuple(toUInt32(ordinal), {ptrs}))) AS ps\nFROM l{count}\nGROUP BY person)"
+    );
+    let winners2 = "w2 AS (SELECT person, toUInt16(tupleElement(best, 1)) AS level, toUInt32(tupleElement(best, 2)) AS completion, arrayMap(row -> tupleElement(row, 2), ps) AS ptrs\nFROM w)".to_owned();
+    let chain = format!(
+        "chain AS (\nSELECT person, level, completion AS cur, toUInt32(1) AS depth, arrayMap(x -> toUInt32(0), range(1, {})) AS positions\nFROM w2\nUNION ALL\nSELECT c.person, c.level, arrayElement(arrayElement(w.ptrs, c.cur), c.level - c.depth + 1) AS cur, c.depth + 1 AS depth, arrayMap((pos, i) -> if(i = c.level - c.depth + 1, c.cur, pos), c.positions, arrayEnumerate(c.positions)) AS positions\nFROM chain c INNER JOIN w2 w ON w.person = c.person\nWHERE c.depth < c.level\n)",
+        count + 1
+    );
+    let final_positions = "SELECT person, level, if(level = 0, positions, arrayMap((pos, i) -> if(i = level - depth + 1, cur, pos), positions, arrayEnumerate(positions))) AS positions\nFROM chain\nWHERE depth = greatest(level, toUInt16(1))";
+    let selected = (1..=count)
+        .map(|index| format!("arrayElement(positions, {index})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "WITH RECURSIVE {stages},\n{winners},\n{winners2},\n{chain}\nSELECT person, tuple(tuple({selected}), level) AS winner\nFROM (\n{final_positions}\n)"
+    )
+}
+
+/// Ordered detail. The plain and option paths share `ordered_stages`, so a
+/// held value, exclusion, breakdown or timing request locates the same chain
+/// the count used. Each position is a distinct ordinal.
 fn ordered_rows(
     steps: &[StepQuery],
     exclusions: &[ExclusionQuery],
@@ -964,46 +1053,19 @@ fn ordered_rows(
 ) -> PersonRows {
     let count = steps.len();
     let order = "PARTITION BY person ORDER BY funnel_ts, step_idx, uuid";
-    let matches = (1..=count)
-        .map(|index| format!("m{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let assigned = ordered_levels(count, scan);
     let ordinal = format!("SELECT *, row_number() OVER ({order}) AS ordinal\nFROM (\n{scan}\n)");
-    let leveled = format!(
-        "SELECT *, windowFunnel({{funnel_window:UInt64}})(funnel_ts, {matches}) OVER ({order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS window_level\nFROM (\n{ordinal}\n)"
-    );
-    let mut lasts = "SELECT *".to_owned();
-    for index in 1..count {
-        lasts.push_str(&format!(
-            ", maxIf(ordinal, step_idx = {index}) OVER ({order} ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS last{index}"
-        ));
-    }
-    let lasts = format!("{lasts}\nFROM (\n{leveled}\n)");
-    let leveled = format!(
-        "SELECT *, max(window_level) OVER (PARTITION BY person) AS person_level\nFROM (\n{lasts}\n)"
-    );
-    let mut fields = vec![
-        "ordinal".to_owned(),
-        "step_ts".to_owned(),
-        "step_idx".to_owned(),
-    ];
-    fields.extend((1..count).map(|index| format!("last{index}")));
+    let mut fields = vec!["ordinal".to_owned(), "step_ts".to_owned()];
     if held {
         fields.push("held".to_owned());
     }
     if event_breakdown {
         fields.push("raw_dim".to_owned());
     }
-    // `rows` is sorted by the unique ordinal so the arrays keep the canonical
-    // order no matter how the aggregation consumed the groups.
-    let mut aggregates = vec![
-        "max(person_level) AS level".to_owned(),
-        "minIf(ordinal, window_level = person_level) AS entry_ordinal".to_owned(),
-        format!(
-            "arraySort(groupArray(tuple({}))) AS rows",
-            fields.join(", ")
-        ),
-    ];
+    let mut aggregates = vec![format!(
+        "arraySort(groupArray(tuple({}))) AS rows",
+        fields.join(", ")
+    )];
     for index in 0..exclusions.len() {
         aggregates.push(format!(
             "groupArrayIf(step_ts, x{}) AS excl{}",
@@ -1011,80 +1073,77 @@ fn ordered_rows(
             index + 1
         ));
     }
-    let aggregated = format!(
-        "SELECT person, {}\nFROM (\n{leveled}\n)\nGROUP BY person",
+    let events = format!(
+        "SELECT person, {}\nFROM (\n{ordinal}\n)\nGROUP BY person",
         aggregates.join(", ")
     );
-    // Field 1 is the ordinal, 2 the step second and 3 the step index; the
-    // last-occurrence columns follow, then the optional held value and
-    // event-breakdown dimension.
-    let mut field = count + 2;
+    let exclusion_columns = (1..=exclusions.len())
+        .map(|index| format!(", e.excl{index} AS excl{index}"))
+        .collect::<String>();
+    let joined = format!(
+        "SELECT e.person AS person, w.winner AS winner, e.rows AS rows{exclusion_columns}\nFROM (\n{events}\n) AS e\nINNER JOIN (\n{assigned}\n) AS w ON e.person = w.person"
+    );
+    let mut payload = 2;
     let held_field = held.then(|| {
-        field += 1;
-        field
+        payload += 1;
+        payload
     });
     let dimension_field = event_breakdown.then(|| {
-        field += 1;
-        field
+        payload += 1;
+        payload
     });
-    let mut arrays = vec![
+    let positions = (1..=count)
+        .map(|index| format!("tupleElement(tupleElement(winner, 1), {index})"))
+        .collect::<Vec<_>>();
+    let mut selected = vec![
         "person".to_owned(),
-        "level".to_owned(),
-        "entry_ordinal".to_owned(),
+        "winner".to_owned(),
+        "tupleElement(winner, 2) AS level".to_owned(),
         "arrayMap(t -> tupleElement(t, 2), rows) AS ts_at".to_owned(),
     ];
-    for index in 1..count {
-        arrays.push(format!(
-            "arrayMap(t -> tupleElement(t, {}), rows) AS last{index}_at",
-            3 + index
-        ));
-    }
     if let Some(held_field) = held_field {
-        arrays.push(format!(
+        selected.push(format!(
             "arrayMap(t -> tupleElement(t, {held_field}), rows) AS held_at"
         ));
     }
     if let Some(dimension_field) = dimension_field {
-        arrays.push(format!(
+        selected.push(format!(
             "arrayMap(t -> tupleElement(t, {dimension_field}), rows) AS dim_at"
         ));
     }
     for index in 1..=exclusions.len() {
-        arrays.push(format!("excl{index}"));
+        selected.push(format!("excl{index}"));
     }
-    let arrays = format!("SELECT {}\nFROM (\n{aggregated}\n)", arrays.join(", "));
-    let mut chain = format!(
-        "SELECT *, if(level = {count}, entry_ordinal, 0) AS c{count}\nFROM (\n{arrays}\n)"
-    );
-    for index in (1..count).rev() {
-        let next = index + 1;
-        chain = format!(
-            "SELECT *, if(level = {index}, entry_ordinal, if(level > {index}, arrayElement(last{index}_at, c{next}), 0)) AS c{index}\nFROM (\n{chain}\n)"
-        );
-    }
-    let indices = (1..=count)
-        .map(|index| format!("c{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let step_at = (1..=count)
-        .map(|index| format!("arrayElement(ts_at, c{index})"))
+    let mapped = format!("SELECT {}\nFROM (\n{joined}\n)", selected.join(", "));
+    let step_at = positions
+        .iter()
+        .map(|position| format!("if({position} = 0, toUInt64(0), arrayElement(ts_at, {position}))"))
         .collect::<Vec<_>>()
         .join(", ");
     let mut outputs = vec![
         "person".to_owned(),
-        format!("least(level, arrayCount(x -> x > 0, [{indices}])) AS level"),
+        "level".to_owned(),
         format!("[{step_at}] AS step_at"),
-        "arrayElement(ts_at, c1) AS entry_ts".to_owned(),
+        format!(
+            "if({entry} = 0, toUInt64(0), arrayElement(ts_at, {entry})) AS entry_ts",
+            entry = positions[0]
+        ),
     ];
     if held {
-        let hold_at = (1..=count)
-            .map(|index| format!("arrayElement(held_at, c{index})"))
+        let hold_at = positions
+            .iter()
+            .map(|position| {
+                format!("if({position} = 0, NULL, arrayElement(held_at, {position}))")
+            })
             .collect::<Vec<_>>()
             .join(", ");
         outputs.push(format!("[{hold_at}] AS hold_at"));
     }
     if event_breakdown {
-        outputs.push("arrayElement(dim_at, c1) AS entry_dim".to_owned());
+        outputs.push(format!(
+            "if({entry} = 0, 'm', arrayElement(dim_at, {entry})) AS entry_dim",
+            entry = positions[0]
+        ));
     }
     if !exclusions.is_empty() {
         let mut mask = "toUInt64(0)".to_owned();
@@ -1104,8 +1163,9 @@ fn ordered_rows(
                 format!("arrayConcat({})", seconds.join(", "))
             };
             mask = format!(
-                "bitOr({mask}, if(arrayExists(x -> x > arrayElement(ts_at, c{}) AND x < arrayElement(ts_at, c{}), {seconds}), toUInt64({}), toUInt64(0)))",
+                "bitOr({mask}, if(arrayExists(x -> x > arrayElement(step_at, {}) AND arrayElement(step_at, {}) > 0 AND x < arrayElement(step_at, {}), {seconds}), toUInt64({}), toUInt64(0)))",
                 after + 1,
+                after + 2,
                 after + 2,
                 1_u64 << after
             );
@@ -1113,7 +1173,7 @@ fn ordered_rows(
         outputs.push(format!("{mask} AS excluded_mask"));
     }
     PersonRows {
-        sql: format!("SELECT {}\nFROM (\n{chain}\n)", outputs.join(", ")),
+        sql: format!("SELECT {}\nFROM (\n{mapped}\n)", outputs.join(", ")),
         hold_entry: held.then(|| "hold_at[1]".to_owned()),
         dimension: event_breakdown.then(|| "entry_dim".to_owned()),
         mask: (!exclusions.is_empty()).then(|| "excluded_mask".to_owned()),
