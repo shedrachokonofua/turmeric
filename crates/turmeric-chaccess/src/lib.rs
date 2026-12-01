@@ -785,6 +785,24 @@ async fn provision_project(
         .await?;
     let policy = policy_name(&project.ch_project_id);
     for table in turmeric_tables(admin).await? {
+        // Ensure the ClickHouse admin/writer user running materialized views on
+        // INSERT retains unrestricted SELECT once row policies exist on a table.
+        for bypass in [
+            format!(
+                "CREATE ROW POLICY IF NOT EXISTS turmeric_internal_writer ON {}.{} \
+                 FOR SELECT USING 1 TO CURRENT_USER",
+                ident(DATABASE),
+                ident(&table),
+            ),
+            format!(
+                "ALTER ROW POLICY turmeric_internal_writer ON {}.{} \
+                 FOR SELECT USING 1 TO CURRENT_USER",
+                ident(DATABASE),
+                ident(&table),
+            ),
+        ] {
+            admin.query(&bypass).execute().await?;
+        }
         // The policy restricts SELECT only; writes are refused by the
         // `readonly` profile and by the absence of any write grant.
         for statement in [
