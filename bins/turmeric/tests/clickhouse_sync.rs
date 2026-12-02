@@ -108,7 +108,7 @@ async fn project(control: &Control, org: Uuid, slug: &str, ch: &str) -> Project 
 }
 
 fn batch(project: &str, event: &str, environment: &str, release: &str) -> IngestedBatch {
-    let ts: chrono::DateTime<chrono::Utc> = "2026-11-01T12:00:00.000Z".parse().unwrap();
+    let ts: chrono::DateTime<chrono::Utc> = chrono::Utc::now();
     IngestedBatch {
         batch_id: format!("batch-{}", Uuid::new_v4()),
         project_id: project.into(),
@@ -474,7 +474,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         &admin,
         &batch(&ch_a, "production", "production", "1.0.0"),
         &format!("a-{suffix}"),
-        30,
+        3650,
     )
     .await
     .expect("production event");
@@ -482,7 +482,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         &admin,
         &batch(&ch_a, "staging", "staging", "2.0.0"),
         &format!("b-{suffix}"),
-        30,
+        3650,
     )
     .await
     .expect("staging event");
@@ -1488,7 +1488,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             &admin,
             &batch(&ch_a, "pageview", "env0", "1.0.0"),
             &format!("w-{suffix}-{copy}"),
-            30,
+            3650,
         )
         .await
         .expect("env0 events");

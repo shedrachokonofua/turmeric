@@ -362,7 +362,7 @@ async fn a_crawler_first_attempt_retries_with_a_browser_agent() {
     let first = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 1),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 1),
             RequestFacts {
                 user_agent: Some(crawler),
                 country: None,
@@ -390,7 +390,7 @@ async fn a_crawler_first_attempt_retries_with_a_browser_agent() {
     let retry = adapter
         .prepare(
             project,
-            validated("p", "b", id, "a", start, start, 2),
+            validated("p", &batch_uuid("b"), id, "a", start, start, 2),
             RequestFacts {
                 user_agent: Some(browser),
                 country: None,

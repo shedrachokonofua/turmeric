@@ -2161,22 +2161,23 @@ async fn restricted_insights() {
         ]
     );
 
-    // Paths is the sixth kind but is not compiled on this head; the secured
-    // capability still answers with the documented typed refusal.
+    // Paths is compiled on restricted capabilities too and must read only from
+    // the secured surface view, never raw `turmeric.events`.
     let paths = base(json!({
         "kind": "paths",
         "direction": "forward",
         "start": {"source": "event", "name": "view"},
         "max_steps": 5
     }));
-    let error = failure(&main, &project.ch_project_id, paths).await;
+    let paths_sql = compiled_sql(&main, &project.ch_project_id, paths.clone()).await;
     assert!(
-        matches!(
-            &error,
-            ResolveError::Insight(InsightError::Unsupported { feature })
-                if feature == "paths insights"
-        ),
-        "{error:?}"
+        paths_sql.contains(main.sources().events.as_str()),
+        "paths SQL must query the restricted surface view: {paths_sql}"
+    );
+    let paths_result = run(&main, &project.ch_project_id, paths).await;
+    assert!(
+        matches!(paths_result, QueryResult::Paths(_)),
+        "expected Paths result, got {paths_result:?}"
     );
 
     // ------------------------------------------------------------------

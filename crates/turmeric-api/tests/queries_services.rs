@@ -365,19 +365,28 @@ fn slow() -> Value {
 }
 
 /// Stores `rows` `view` events for `ch`, each with a numeric `n` property.
+/// Inserts in bounded chunks so pushing through `usage_events_mv` and
+/// `sessions_mv` stays well within ClickHouse's container memory limit.
 async fn seed_views(admin: &clickhouse::Client, ch: &str, rows: u64) {
-    admin
-        .query(&format!(
-            "INSERT INTO turmeric.events \
-             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
-             SELECT '{ch}', generateUUIDv4(), 'view', concat('p', toString(number)), 's', \
-                    toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), \
-                    concat('{{\"n\":', toString(number), '}}'), '{{}}', toDateTime('2099-01-01 00:00:00') \
-             FROM numbers({rows})"
-        ))
-        .execute()
-        .await
-        .expect("seed events");
+    const CHUNK: u64 = 1_000_000;
+    let mut offset = 0u64;
+    while offset < rows {
+        let count = (rows - offset).min(CHUNK);
+        admin
+            .query(&format!(
+                "INSERT INTO turmeric.events \
+                 (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+                 SELECT '{ch}', generateUUIDv4(), 'view', concat('p', toString(number + {offset})), 's', \
+                        toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), \
+                        concat('{{\"n\":', toString(number + {offset}), '}}'), '{{}}', toDateTime('2099-01-01 00:00:00') \
+                 FROM numbers({count}) \
+                 SETTINGS max_insert_block_size = 65536, max_block_size = 65536"
+            ))
+            .execute()
+            .await
+            .expect("seed events");
+        offset += count;
+    }
 }
 
 /// Running ClickHouse queries of one project's reader, job attempts only.
