@@ -11,7 +11,7 @@
     api: TurmericApi;
     projectId: string;
     initialDistinctId?: string;
-    onSelectPerson?: (id: string) => void;
+    onSelectPerson?: (id: string, replace?: boolean) => void;
     onOpenSession: (sid: string) => void;
   } = $props();
 
@@ -33,10 +33,10 @@
       const res = await api.people(projectId, search.trim());
       people = res.people;
       if (initialDistinctId) {
-        await selectPerson(initialDistinctId, false);
+        await selectPerson(initialDistinctId, true, true);
       } else if (res.people.length > 0) {
         const keep = res.people.find((p) => p.distinct_id === selectedId);
-        await selectPerson(keep ? keep.distinct_id : res.people[0].distinct_id, false);
+        await selectPerson(keep ? keep.distinct_id : res.people[0].distinct_id, true, true);
       } else {
         selectedId = '';
         profile = null;
@@ -48,10 +48,10 @@
     }
   }
 
-  async function selectPerson(did: string, syncUrl = true) {
+  async function selectPerson(did: string, syncUrl = true, replace = false) {
     selectedId = did;
     if (syncUrl) {
-      onSelectPerson?.(did);
+      onSelectPerson?.(did, replace);
     }
     try {
       profile = await api.personDetail(projectId, did);
@@ -63,6 +63,12 @@
   $effect(() => {
     void projectId;
     void loadPeople();
+  });
+
+  $effect(() => {
+    if (initialDistinctId && initialDistinctId !== selectedId && projectId) {
+      void selectPerson(initialDistinctId, false);
+    }
   });
 </script>
 

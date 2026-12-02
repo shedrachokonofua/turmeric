@@ -20,7 +20,7 @@
     projectId: string;
     since: string;
     initialSessionId?: string;
-    onSelectSession?: (sid: string) => void;
+    onSelectSession?: (sid: string, replace?: boolean) => void;
   } = $props();
 
   let sessions = $state<SessionSummary[]>([]);
@@ -38,6 +38,7 @@
   let errMsg = $state('');
   let copiedDossier = $state(false);
   let subTab = $state('timeline');
+  let networkFilter = $state<'all' | 'errors'>('all');
 
   function shortPath(raw: string): string {
     if (!raw) return '/';
@@ -90,10 +91,10 @@
       });
       sessions = res.sessions;
       if (initialSessionId) {
-        await selectSession(initialSessionId, false);
+        await selectSession(initialSessionId, true, true);
       } else if (res.sessions.length > 0) {
         const keep = res.sessions.find((s) => s.session_id === selectedId);
-        await selectSession(keep ? keep.session_id : res.sessions[0].session_id);
+        await selectSession(keep ? keep.session_id : res.sessions[0].session_id, true, true);
       } else {
         selectedId = '';
         detail = null;
@@ -108,10 +109,11 @@
     }
   }
 
-  async function selectSession(sid: string, syncUrl = true) {
+  async function selectSession(sid: string, syncUrl = true, replace = false) {
     selectedId = sid;
+    networkFilter = 'all';
     if (syncUrl) {
-      onSelectSession?.(sid);
+      onSelectSession?.(sid, replace);
     }
     loadingDetail = true;
     errMsg = '';
@@ -191,6 +193,12 @@
     void since;
     void filterMode;
     void loadSessions();
+  });
+
+  $effect(() => {
+    if (initialSessionId && initialSessionId !== selectedId && projectId) {
+      void selectSession(initialSessionId, false);
+    }
   });
 </script>
 
@@ -351,22 +359,26 @@
         <div class="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Events</div>
-            <div class="text-lg font-semibold font-mono text-ink">{detail.events.length}</div>
+            <div class="text-lg font-semibold font-mono text-ink">
+              {Math.max(s.event_count, detail.events.length).toLocaleString()}
+            </div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Pageviews</div>
-            <div class="text-lg font-semibold font-mono text-ink">{s.pageview_count}</div>
+            <div class="text-lg font-semibold font-mono text-ink">
+              {s.pageview_count.toLocaleString()}
+            </div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Network</div>
             <div class="text-lg font-semibold font-mono {s.network_error_count > 0 ? 'text-danger' : 'text-ink'}">
-              {detail.network.length}{s.network_error_count > 0 ? ` (${s.network_error_count} err)` : ''}
+              {Math.max(s.network_count, detail.network.length).toLocaleString()}{s.network_error_count > 0 ? ` (${s.network_error_count} err)` : ''}
             </div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Errors</div>
-            <div class="text-lg font-semibold font-mono {detail.errors.length > 0 ? 'text-danger' : 'text-ink'}">
-              {detail.errors.length}
+            <div class="text-lg font-semibold font-mono {s.error_count + s.console_error_count > 0 || detail.errors.length > 0 ? 'text-danger' : 'text-ink'}">
+              {Math.max(s.error_count + s.console_error_count, detail.errors.length).toLocaleString()}
             </div>
           </div>
           <div class="card-subtle p-2.5">
@@ -402,7 +414,7 @@
             {#each [
               { id: 'timeline', label: `Timeline (${dossier.entries.length})` },
               { id: 'root-cause', label: `Root Cause (${rootCause?.findings.length ?? 0})` },
-              { id: 'network', label: `Network (${detail.network.length})` },
+              { id: 'network', label: `Network (${Math.max(s.network_count, detail.network.length).toLocaleString()})` },
               { id: 'errors', label: `Errors (${detail.errors.length})` },
               { id: 'replay', label: `Replay (${replayEvents.length})` },
               { id: 'dossier', label: 'AI Dossier (MD)' },
@@ -486,40 +498,83 @@
             {/if}
           </Tabs.Content>
 
-          <Tabs.Content value="network">
+          <Tabs.Content value="network" class="space-y-3">
+            {@const failedNet = detail.network.filter((n) => (n.status ?? 0) >= 400 || Boolean(n.error))}
+            {@const visibleNet = networkFilter === 'errors' ? failedNet : detail.network}
+            {@const totalNet = Math.max(s.network_count, detail.network.length)}
             {#if detail.network.length === 0}
               <div class="py-10 text-center text-sm text-muted">
                 No network requests recorded in this session.
               </div>
             {:else}
-              <div class="overflow-x-auto">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Method</th>
-                      <th>Status</th>
-                      <th>Endpoint</th>
-                      <th>Duration</th>
-                      <th>Trace</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {#each detail.network as n}
-                      <tr>
-                        <td class="font-mono font-semibold text-xs">{n.method}</td>
-                        <td>
-                          <span class="badge font-mono {(n.status ?? 0) >= 400 || n.error ? 'badge-danger' : 'badge-success'}">
-                            {n.status ?? 'ERR'}
-                          </span>
-                        </td>
-                        <td class="font-mono text-xs text-ink break-all">{n.path || n.url}</td>
-                        <td class="font-mono text-xs text-muted">{Math.round(n.duration_ms)}ms</td>
-                        <td class="font-mono text-xs text-info">{n.trace_id ? n.trace_id.slice(0, 10) : '—'}</td>
-                      </tr>
-                    {/each}
-                  </tbody>
-                </table>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="seg-group">
+                  <button
+                    type="button"
+                    onclick={() => (networkFilter = 'all')}
+                    class="seg-btn {networkFilter === 'all' ? 'seg-btn-active' : ''}"
+                  >
+                    All ({detail.network.length})
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => (networkFilter = 'errors')}
+                    class="seg-btn {networkFilter === 'errors' ? 'seg-btn-active' : ''}"
+                  >
+                    Errors ({failedNet.length})
+                  </button>
+                </div>
+                {#if totalNet > detail.network.length}
+                  <div class="text-xs text-muted">
+                    Showing {detail.network.length.toLocaleString()} of {totalNet.toLocaleString()} requests (failed requests prioritized)
+                  </div>
+                {/if}
               </div>
+
+              {#if visibleNet.length === 0}
+                <div class="py-8 text-center text-sm text-muted">
+                  No failed network requests in this session.
+                </div>
+              {:else}
+                <div class="overflow-x-auto">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Method</th>
+                        <th>Status</th>
+                        <th>Endpoint</th>
+                        <th>Duration</th>
+                        <th>Trace</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {#each visibleNet as n}
+                        {@const isErr = (n.status ?? 0) >= 400 || Boolean(n.error)}
+                        <tr>
+                          <td class="font-mono font-semibold text-xs">{n.method}</td>
+                          <td>
+                            {#if isErr}
+                              <span class="badge font-mono badge-danger">{n.status ?? 'ERR'}</span>
+                            {:else if n.status != null}
+                              <span class="badge font-mono badge-success">{n.status}</span>
+                            {:else}
+                              <span class="badge font-mono">{n.initiator || 'asset'}</span>
+                            {/if}
+                          </td>
+                          <td class="font-mono text-xs text-ink break-all">
+                            <div>{n.path || n.url}</div>
+                            {#if n.error}
+                              <div class="text-[11px] text-danger mt-0.5">{n.error}</div>
+                            {/if}
+                          </td>
+                          <td class="font-mono text-xs text-muted">{Math.round(n.duration_ms)}ms</td>
+                          <td class="font-mono text-xs text-info">{n.trace_id ? n.trace_id.slice(0, 10) : '—'}</td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
             {/if}
           </Tabs.Content>
 

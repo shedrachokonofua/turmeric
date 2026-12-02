@@ -569,7 +569,7 @@ pub(crate) async fn load_session_bundle(
         .await
         .map_err(|e| map_ch_err("session_events", e))?;
 
-    let net_rows: Vec<NetworkRow> = reader
+    let mut net_rows: Vec<NetworkRow> = reader
         .client()
         .query(
             "SELECT uuid, toUnixTimestamp64Milli(ts) AS ts_ms, method, url, host, path, status, \
@@ -577,7 +577,7 @@ pub(crate) async fn load_session_bundle(
                     response_body, trace_id, span_id, error \
              FROM turmeric.network \
              WHERE project_id = ? AND session_id = ? \
-             ORDER BY ts ASC \
+             ORDER BY (coalesce(status, 0) >= 400 OR error != '') DESC, ts ASC \
              LIMIT 500",
         )
         .bind(&project.ch_project_id)
@@ -585,6 +585,7 @@ pub(crate) async fn load_session_bundle(
         .fetch_all()
         .await
         .map_err(|e| map_ch_err("session_network", e))?;
+    net_rows.sort_by_key(|row| row.ts_ms);
 
     let err_rows: Vec<ErrorRow> = reader
         .client()

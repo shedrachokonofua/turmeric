@@ -13,7 +13,7 @@
     projectId: string;
     since: string;
     initialFingerprint?: string;
-    onSelectFingerprint?: (fp: string) => void;
+    onSelectFingerprint?: (fp: string, replace?: boolean) => void;
     onOpenSession: (sid: string) => void;
   } = $props();
 
@@ -46,10 +46,10 @@
       patterns = patRes.patterns;
       ux = uxRes;
       if (initialFingerprint) {
-        await selectError(initialFingerprint, false);
+        await selectError(initialFingerprint, true, true);
       } else if (errRes.errors.length > 0) {
         const keep = errRes.errors.find((e) => e.fingerprint === selectedFp);
-        await selectError(keep ? keep.fingerprint : errRes.errors[0].fingerprint, false);
+        await selectError(keep ? keep.fingerprint : errRes.errors[0].fingerprint, true, true);
       } else {
         selectedFp = '';
         detail = null;
@@ -61,10 +61,10 @@
     }
   }
 
-  async function selectError(fp: string, syncUrl = true) {
+  async function selectError(fp: string, syncUrl = true, replace = false) {
     selectedFp = fp;
     if (syncUrl) {
-      onSelectFingerprint?.(fp);
+      onSelectFingerprint?.(fp, replace);
     }
     try {
       detail = await api.errorDetail(projectId, fp);
@@ -78,6 +78,12 @@
     void since;
     void patternSource;
     void loadAll();
+  });
+
+  $effect(() => {
+    if (initialFingerprint && initialFingerprint !== selectedFp && projectId) {
+      void selectError(initialFingerprint, false);
+    }
   });
 </script>
 

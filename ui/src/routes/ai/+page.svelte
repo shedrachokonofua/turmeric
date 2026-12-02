@@ -5,7 +5,7 @@
   import AiHubView from '$lib/components/AiHubView.svelte';
 
   function openSession(sid: string) {
-    void goto(`${base}/sessions?id=${encodeURIComponent(sid)}`);
+    void goto(`${base}/sessions/${encodeURIComponent(sid)}`);
   }
 </script>
 
