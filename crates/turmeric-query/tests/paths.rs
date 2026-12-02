@@ -2241,8 +2241,13 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     );
 
     // Project B's session never reaches A's reader.
-    let leaked = run(&sampled, &other, &reader).await;
-    assert!(leaked.nodes.is_empty(), "A's reader saw project B");
+    let error = compile_resolved(&reader, &sampled, context(&other))
+        .await
+        .expect_err("A's reader cannot compile project B's sampled SQL");
+    assert!(
+        error.to_string().contains("belongs to another project"),
+        "{error}"
+    );
 }
 
 /// A person filter matching only the kept actor must not hide the dropped

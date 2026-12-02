@@ -4219,16 +4219,17 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     close(first.average_time_seconds, 50.0);
 
     // Project B's conversion is invisible to A's reader and visible to its own.
-    assert_eq!(
-        persons(
-            &run(
-                &insight(&["A", "A"], "ordered", 1, "minute", SINCE, UNTIL),
-                &other,
-                &reader,
-            )
-            .await
-        ),
-        [0, 0]
+    let error = compile(
+        &insight(&["A", "A"], "ordered", 1, "minute", SINCE, UNTIL),
+        context(&other),
+    )
+    .unwrap()
+    .execute(&reader)
+    .await
+    .expect_err("A's reader cannot execute project B's SQL");
+    assert!(
+        error.to_string().contains("different read capability"),
+        "{error}"
     );
     assert_eq!(
         persons(
