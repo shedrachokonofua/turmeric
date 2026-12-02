@@ -188,6 +188,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
   const vitalIdentities = [{ at: -Infinity, session_id: activeId, distinct_id: distinctId() }];
   function observeSession(id: string): string {
     if (id !== activeId) {
+      lastAct = clock();
       activeId = id;
       tokens.setSession(id);
       const now = clock();

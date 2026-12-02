@@ -59,9 +59,9 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
   let epoch = 0;
   function emit(event: ReplayEvent, sourceEpoch = epoch) {
     if (stopped || !opts.active() || sourceEpoch !== epoch) return;
-    if (opts.shouldRecord && !opts.shouldRecord()) return;
     const next = opts.session();
     if (next !== id) { controller.session(next); return; }
+    if (event.type === 3 && opts.shouldRecord && !opts.shouldRecord()) return;
     if (sourceEpoch === epoch && opts.sampled()) void delivery.append(event);
   }
   function start() {
