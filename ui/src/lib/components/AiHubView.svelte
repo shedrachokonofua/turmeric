@@ -127,7 +127,7 @@
 
 <div class="space-y-5">
   {#if errMsg}
-    <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
+    <div class="alert-danger">{errMsg}</div>
   {/if}
 
   <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -136,7 +136,7 @@
       <div class="flex items-center justify-between">
         <div>
           <div class="eyebrow">AI Frontend Investigator</div>
-          <div class="text-xs text-zinc-400 mt-0.5">Ask about errors, friction, or user behavior in {projectSlug}</div>
+          <div class="text-xs text-muted mt-0.5">Ask about errors, friction, or user behavior in {projectSlug}</div>
         </div>
         {#if answerMode}
           <span class="badge font-mono">{answerMode}</span>
@@ -160,7 +160,7 @@
       <div class="flex items-center justify-between">
         <div>
           <div class="eyebrow">MCP Server (14 Tools)</div>
-          <div class="text-xs text-zinc-400 mt-0.5">Connect Claude Code, Cursor, or Antigravity</div>
+          <div class="text-xs text-muted mt-0.5">Connect Claude Code, Cursor, or Antigravity</div>
         </div>
         <button class="btn text-xs" onclick={copyMcp}>
           {copiedMcp ? 'Copied' : 'Copy JSON'}
@@ -175,14 +175,14 @@
     <div class="card p-5 space-y-3">
       <div class="eyebrow">Notable Sessions ({notableSessions.length})</div>
       {#if notableSessions.length === 0}
-        <div class="py-6 text-xs text-zinc-500">No high-notability sessions flagged right now.</div>
+        <div class="py-6 text-xs text-muted">No high-notability sessions flagged right now.</div>
       {:else}
-        <div class="divide-y divide-[#27272e]">
+        <div class="divide-theme">
           {#each notableSessions as s}
             <div class="py-2.5 flex items-center justify-between gap-3">
               <div class="min-w-0">
-                <div class="font-mono text-xs text-zinc-100 truncate">{s.entry_url || s.session_id}</div>
-                <div class="text-[11px] text-zinc-400 mt-0.5">
+                <div class="font-mono text-xs text-ink truncate">{s.entry_url || s.session_id}</div>
+                <div class="text-[11px] text-muted mt-0.5">
                   notability {s.notability} · {s.error_count} err · {s.network_error_count} net err
                 </div>
               </div>
@@ -198,14 +198,14 @@
     <div class="card p-5 space-y-3">
       <div class="eyebrow">Top Errors ({topErrors.length})</div>
       {#if topErrors.length === 0}
-        <div class="py-6 text-xs text-zinc-500">No errors in recent sessions.</div>
+        <div class="py-6 text-xs text-muted">No errors in recent sessions.</div>
       {:else}
-        <div class="divide-y divide-[#27272e]">
+        <div class="divide-theme">
           {#each topErrors as e}
             <div class="py-2.5 flex items-center justify-between gap-3">
               <div class="min-w-0">
-                <div class="text-xs text-red-300 truncate">{e.message}</div>
-                <div class="font-mono text-[11px] text-zinc-500">{e.sample_url}</div>
+                <div class="text-xs text-danger truncate">{e.message}</div>
+                <div class="font-mono text-[11px] text-muted">{e.sample_url}</div>
               </div>
               <span class="badge badge-danger font-mono shrink-0">{e.count}×</span>
             </div>
@@ -225,19 +225,19 @@
     </form>
 
     {#if scanners.length > 0}
-      <div class="divide-y divide-[#27272e] border border-[#27272e] rounded-lg overflow-hidden">
+      <div class="divide-theme border border-theme rounded-lg overflow-hidden">
         {#each scanners as sc (sc.id)}
-          <div class="p-3.5 bg-[#0c0c0f] flex items-center justify-between gap-3">
+          <div class="p-3.5 bg-surface-2 flex items-center justify-between gap-3">
             <div class="min-w-0">
-              <div class="text-sm font-medium text-zinc-100">{sc.name}</div>
-              <div class="text-xs text-zinc-400 truncate">{sc.prompt}</div>
+              <div class="text-sm font-medium text-ink">{sc.name}</div>
+              <div class="text-xs text-muted truncate">{sc.prompt}</div>
             </div>
             <div class="flex gap-2 shrink-0">
               <button class="btn text-xs" onclick={() => runScanner(sc.id)} disabled={runningScannerId === sc.id}>
                 {runningScannerId === sc.id ? 'Running…' : 'Run now'}
               </button>
               <button
-                class="btn-ghost text-xs text-red-400 px-2 py-1 rounded"
+                class="btn-ghost text-xs text-danger px-2 py-1 rounded"
                 onclick={async () => {
                   await api.deleteScanner(projectId, sc.id);
                   await loadAll();
@@ -257,8 +257,8 @@
         {#each findings as f (f.id)}
           <div class="card-subtle p-3.5 flex items-start justify-between gap-3">
             <div class="space-y-1 min-w-0">
-              <div class="text-xs font-medium text-zinc-100">{f.summary}</div>
-              <div class="font-mono text-[11px] text-zinc-500">
+              <div class="text-xs font-medium text-ink">{f.summary}</div>
+              <div class="font-mono text-[11px] text-muted">
                 Session {f.session_id.slice(0, 12)} · score {f.score}
               </div>
             </div>

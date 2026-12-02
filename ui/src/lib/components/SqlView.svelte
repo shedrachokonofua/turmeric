@@ -86,13 +86,13 @@
     ></textarea>
 
     {#if errMsg}
-      <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
+      <div class="alert-danger">{errMsg}</div>
     {/if}
   </div>
 
   {#if columns.length > 0}
     <div class="card overflow-hidden">
-      <div class="px-4 py-2.5 border-b border-[#27272e] flex justify-between text-xs text-zinc-400">
+      <div class="px-4 py-2.5 border-b border-theme flex justify-between text-xs text-muted">
         <span class="eyebrow">Results</span>
         <span class="font-mono">{rows.length} rows</span>
       </div>
@@ -109,7 +109,7 @@
             {#each rows as row}
               <tr>
                 {#each columns as col}
-                  <td class="font-mono text-xs text-zinc-200">{String(row[col.name] ?? '')}</td>
+                  <td class="font-mono text-xs text-ink">{String(row[col.name] ?? '')}</td>
                 {/each}
               </tr>
             {/each}

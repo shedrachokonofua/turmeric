@@ -14,11 +14,13 @@
     projectId,
     since,
     initialSessionId = '',
+    onSelectSession,
   }: {
     api: TurmericApi;
     projectId: string;
     since: string;
     initialSessionId?: string;
+    onSelectSession?: (sid: string) => void;
   } = $props();
 
   let sessions = $state<SessionSummary[]>([]);
@@ -87,8 +89,8 @@
         limit: 50,
       });
       sessions = res.sessions;
-      if (initialSessionId && res.sessions.some((s) => s.session_id === initialSessionId)) {
-        await selectSession(initialSessionId);
+      if (initialSessionId) {
+        await selectSession(initialSessionId, false);
       } else if (res.sessions.length > 0) {
         const keep = res.sessions.find((s) => s.session_id === selectedId);
         await selectSession(keep ? keep.session_id : res.sessions[0].session_id);
@@ -106,8 +108,11 @@
     }
   }
 
-  async function selectSession(sid: string) {
+  async function selectSession(sid: string, syncUrl = true) {
     selectedId = sid;
+    if (syncUrl) {
+      onSelectSession?.(sid);
+    }
     loadingDetail = true;
     errMsg = '';
     const summaryHint = sessions.find((s) => s.session_id === sid);
@@ -215,23 +220,23 @@
             type="button"
             onclick={() => (filterMode = f.id as typeof filterMode)}
             class="px-2.5 py-1 rounded-md text-xs cursor-pointer border transition-colors {filterMode === f.id
-              ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 font-medium'
-              : 'bg-transparent border-[#27272e] text-zinc-400 hover:text-zinc-200'}"
+              ? 'pill-active'
+              : 'bg-transparent border-theme text-muted hover-ink'}"
           >
             {f.label}
           </button>
         {/each}
-        <span class="ml-auto text-[11px] font-mono text-zinc-500 self-center">
+        <span class="ml-auto text-[11px] font-mono text-muted self-center">
           {sessions.length}
         </span>
       </div>
     </div>
 
-    <div class="card divide-y divide-[#27272e] max-h-[75vh] overflow-y-auto">
+    <div class="card divide-theme max-h-[75vh] overflow-y-auto">
       {#if loadingList && sessions.length === 0}
-        <div class="p-8 text-center text-xs text-zinc-500">Loading sessions…</div>
+        <div class="p-8 text-center text-xs text-muted">Loading sessions…</div>
       {:else if sessions.length === 0}
-        <div class="p-8 text-center text-xs text-zinc-500">
+        <div class="p-8 text-center text-xs text-muted">
           No sessions match this filter in the selected time range.
         </div>
       {:else}
@@ -243,22 +248,22 @@
             type="button"
             onclick={() => selectSession(s.session_id)}
             class="w-full text-left p-3.5 transition-colors cursor-pointer border-0 block {selectedId === s.session_id
-              ? 'bg-amber-500/10 border-l-2 border-l-amber-400'
-              : 'bg-transparent hover:bg-zinc-900/70'}"
+              ? 'list-row-active border-l-2'
+              : 'bg-transparent hover-surface'}"
           >
             <div class="flex items-start justify-between gap-2">
-              <div class="font-mono text-xs font-medium text-zinc-100 truncate">
+              <div class="font-mono text-xs font-medium text-ink truncate">
                 {entry}{exit && exit !== entry ? ` → ${exit}` : ''}
               </div>
-              <span class="text-[11px] font-mono text-zinc-500 shrink-0">
+              <span class="text-[11px] font-mono text-muted shrink-0">
                 {relTime(s.end)}
               </span>
             </div>
 
-            <div class="mt-1.5 flex items-center gap-2 text-[11px] text-zinc-400">
+            <div class="mt-1.5 flex items-center gap-2 text-[11px] text-muted">
               <span>{user.label}</span>
               {#if user.cookieless}
-                <span class="text-[10px] text-zinc-500">(cookieless)</span>
+                <span class="text-[10px] text-muted">(cookieless)</span>
               {/if}
               <span>·</span>
               <span class="font-mono">{fmtDuration(s.duration_ms)}</span>
@@ -292,13 +297,13 @@
   <!-- Right Main Pane -->
   <div class="lg:col-span-8 space-y-4 min-w-0">
     {#if errMsg}
-      <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3.5 text-xs text-red-300">
+      <div class="alert-danger">
         {errMsg}
       </div>
     {/if}
 
     {#if loadingDetail && !detail}
-      <div class="card p-12 text-center text-sm text-zinc-400">Loading session…</div>
+      <div class="card p-12 text-center text-sm text-muted">Loading session…</div>
     {:else if detail && dossier}
       {@const s = detail.summary}
       {@const entry = shortPath(s.entry_url)}
@@ -308,7 +313,7 @@
         <div class="flex flex-wrap items-start justify-between gap-4">
           <div class="space-y-1 min-w-0">
             <div class="flex items-center gap-2 flex-wrap">
-              <span class="font-mono text-sm font-semibold text-zinc-100">
+              <span class="font-mono text-sm font-semibold text-ink">
                 {entry}{exit && exit !== entry ? ` → ${exit}` : ''}
               </span>
               {#if s.error_count > 0 || s.network_error_count > 0}
@@ -317,7 +322,7 @@
                 <span class="badge badge-success">Clean session</span>
               {/if}
             </div>
-            <div class="text-xs text-zinc-400 flex flex-wrap items-center gap-2 font-mono">
+            <div class="text-xs text-muted flex flex-wrap items-center gap-2 font-mono">
               <span>{s.session_id}</span>
               <span>·</span>
               <span>{new Date(s.start).toLocaleString()}</span>
@@ -329,7 +334,7 @@
           <div class="flex items-center gap-2 shrink-0">
             <button class="btn text-xs" onclick={copyDossier}>
               {#if copiedDossier}
-                <Check class="w-3.5 h-3.5 text-emerald-400" />
+                <Check class="w-3.5 h-3.5 text-success" />
                 <span>Copied</span>
               {:else}
                 <Copy class="w-3.5 h-3.5" />
@@ -346,46 +351,46 @@
         <div class="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Events</div>
-            <div class="text-lg font-semibold font-mono text-zinc-100">{detail.events.length}</div>
+            <div class="text-lg font-semibold font-mono text-ink">{detail.events.length}</div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Pageviews</div>
-            <div class="text-lg font-semibold font-mono text-zinc-100">{s.pageview_count}</div>
+            <div class="text-lg font-semibold font-mono text-ink">{s.pageview_count}</div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Network</div>
-            <div class="text-lg font-semibold font-mono {s.network_error_count > 0 ? 'text-red-400' : 'text-zinc-100'}">
+            <div class="text-lg font-semibold font-mono {s.network_error_count > 0 ? 'text-danger' : 'text-ink'}">
               {detail.network.length}{s.network_error_count > 0 ? ` (${s.network_error_count} err)` : ''}
             </div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Errors</div>
-            <div class="text-lg font-semibold font-mono {detail.errors.length > 0 ? 'text-red-400' : 'text-zinc-100'}">
+            <div class="text-lg font-semibold font-mono {detail.errors.length > 0 ? 'text-danger' : 'text-ink'}">
               {detail.errors.length}
             </div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Frustration</div>
-            <div class="text-lg font-semibold font-mono {s.frustration_score > 0 ? 'text-amber-400' : 'text-zinc-100'}">
+            <div class="text-lg font-semibold font-mono {s.frustration_score > 0 ? 'text-accent' : 'text-ink'}">
               {s.frustration_score}
             </div>
           </div>
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Replay</div>
-            <div class="text-lg font-semibold font-mono text-zinc-100">
+            <div class="text-lg font-semibold font-mono text-ink">
               {s.replay_chunks > 0 ? `${s.replay_chunks} ch` : '—'}
             </div>
           </div>
         </div>
 
         {#if dossier.key_moments.length > 0}
-          <div class="rounded-lg border border-amber-500/30 bg-amber-500/8 p-3.5 space-y-1.5">
-            <div class="eyebrow text-amber-400">Key Moments</div>
+          <div class="alert-warn space-y-1.5">
+            <div class="eyebrow text-accent">Key Moments</div>
             {#each dossier.key_moments as m}
               <div class="text-xs flex items-center gap-2">
-                <span class="font-mono text-amber-300">[{m.cite}]</span>
-                <span class="font-mono text-zinc-400">+{fmtDuration(m.offset_ms)}</span>
-                <span class="text-zinc-100">{m.summary}</span>
+                <span class="font-mono text-accent">[{m.cite}]</span>
+                <span class="font-mono text-muted">+{fmtDuration(m.offset_ms)}</span>
+                <span class="text-ink">{m.summary}</span>
               </div>
             {/each}
           </div>
@@ -393,7 +398,7 @@
 
         <!-- Radix (Bits UI) Accessible Tabs -->
         <Tabs.Root bind:value={subTab}>
-          <Tabs.List class="flex flex-wrap gap-1 border-b border-[#27272e] -mx-5 px-5 mb-4">
+          <Tabs.List class="flex flex-wrap gap-1 border-b border-theme -mx-5 px-5 mb-4">
             {#each [
               { id: 'timeline', label: `Timeline (${dossier.entries.length})` },
               { id: 'root-cause', label: `Root Cause (${rootCause?.findings.length ?? 0})` },
@@ -404,30 +409,30 @@
             ] as t}
               <Tabs.Trigger
                 value={t.id}
-                class="px-3.5 py-2 text-xs font-medium cursor-pointer border-0 border-b-2 transition-colors bg-transparent border-b-transparent text-zinc-400 hover:text-zinc-200 data-[state=active]:border-b-amber-400 data-[state=active]:text-amber-300"
+                class="tab-trigger"
               >
                 {t.label}
               </Tabs.Trigger>
             {/each}
           </Tabs.List>
 
-          <Tabs.Content value="timeline" class="divide-y divide-[#27272e]">
+          <Tabs.Content value="timeline" class="divide-theme">
             {#each dossier.entries as entry (entry.cite)}
               {@const raw = rawEventForCite(entry.cite)}
               <Collapsible.Root class="py-2.5">
                 <Collapsible.Trigger class="w-full text-left flex items-start gap-3 bg-transparent border-0 p-0 cursor-pointer group">
-                  <span class="font-mono text-[11px] text-zinc-500 w-16 shrink-0 pt-0.5">
+                  <span class="font-mono text-[11px] text-muted w-16 shrink-0 pt-0.5">
                     +{fmtDuration(entry.offset_ms)}
                   </span>
                   <span class="badge shrink-0 {channelBadge(entry.channel, entry.severity)}">
                     {entry.channel}
                   </span>
                   <div class="flex-1 min-w-0">
-                    <div class="text-sm text-zinc-100 group-hover:text-amber-300 transition-colors">
+                    <div class="text-sm text-ink group-hover:text-amber-600 transition-colors">
                       {entry.headline}
                     </div>
                     {#if entry.detail && !entry.detail.startsWith('url=')}
-                      <div class="text-xs font-mono text-zinc-400 mt-0.5 truncate">
+                      <div class="text-xs font-mono text-muted mt-0.5 truncate">
                         {entry.detail}
                       </div>
                     {/if}
@@ -437,7 +442,7 @@
                       trace:{entry.trace_id.slice(0, 8)}
                     </span>
                   {/if}
-                  <ChevronRight class="w-4 h-4 text-zinc-500 shrink-0 mt-0.5 group-data-[state=open]:rotate-90 transition-transform" />
+                  <ChevronRight class="w-4 h-4 text-muted shrink-0 mt-0.5 group-data-[state=open]:rotate-90 transition-transform" />
                 </Collapsible.Trigger>
                 {#if raw}
                   <Collapsible.Content>
@@ -450,7 +455,7 @@
 
           <Tabs.Content value="root-cause">
             {#if !rootCause || rootCause.findings.length === 0}
-              <div class="py-10 text-center text-sm text-zinc-400">
+              <div class="py-10 text-center text-sm text-muted">
                 No frustrated clicks, failing network requests, or uncaught exceptions detected in this session.
               </div>
             {:else}
@@ -458,7 +463,7 @@
                 {#each rootCause.findings as f}
                   <div class="card-subtle p-4 space-y-2.5">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="font-semibold text-sm text-zinc-100">{f.summary}</span>
+                      <span class="font-semibold text-sm text-ink">{f.summary}</span>
                       <span class="badge badge-warn font-mono shrink-0">
                         {f.category} · {Math.round(f.confidence * 100)}%
                       </span>
@@ -466,9 +471,9 @@
                     <div class="space-y-1.5 pt-1">
                       {#each f.chain as step, i}
                         <div class="flex items-center gap-2.5 text-xs font-mono">
-                          <span class="text-zinc-500">{i + 1}.</span>
+                          <span class="text-muted">{i + 1}.</span>
                           <span class="badge">{step.layer}</span>
-                          <span class="text-zinc-200">{step.description}</span>
+                          <span class="text-ink">{step.description}</span>
                           {#if step.trace_id}
                             <span class="badge badge-info">trace:{step.trace_id.slice(0, 8)}</span>
                           {/if}
@@ -483,7 +488,7 @@
 
           <Tabs.Content value="network">
             {#if detail.network.length === 0}
-              <div class="py-10 text-center text-sm text-zinc-400">
+              <div class="py-10 text-center text-sm text-muted">
                 No network requests recorded in this session.
               </div>
             {:else}
@@ -507,9 +512,9 @@
                             {n.status ?? 'ERR'}
                           </span>
                         </td>
-                        <td class="font-mono text-xs text-zinc-200 break-all">{n.path || n.url}</td>
-                        <td class="font-mono text-xs text-zinc-400">{Math.round(n.duration_ms)}ms</td>
-                        <td class="font-mono text-xs text-blue-300">{n.trace_id ? n.trace_id.slice(0, 10) : '—'}</td>
+                        <td class="font-mono text-xs text-ink break-all">{n.path || n.url}</td>
+                        <td class="font-mono text-xs text-muted">{Math.round(n.duration_ms)}ms</td>
+                        <td class="font-mono text-xs text-info">{n.trace_id ? n.trace_id.slice(0, 10) : '—'}</td>
                       </tr>
                     {/each}
                   </tbody>
@@ -520,7 +525,7 @@
 
           <Tabs.Content value="errors">
             {#if detail.errors.length === 0}
-              <div class="py-10 text-center text-sm text-zinc-400">
+              <div class="py-10 text-center text-sm text-muted">
                 No errors or console failures in this session.
               </div>
             {:else}
@@ -528,10 +533,10 @@
                 {#each detail.errors as err}
                   <div class="card-subtle p-4 space-y-2">
                     <div class="flex items-center justify-between gap-2">
-                      <span class="font-semibold text-sm text-red-300">
+                      <span class="font-semibold text-sm text-danger">
                         {err.error_type || err.kind}: {err.message}
                       </span>
-                      <span class="text-xs font-mono text-zinc-500">{err.release || ''}</span>
+                      <span class="text-xs font-mono text-muted">{err.release || ''}</span>
                     </div>
                     {#if err.symbolicated_stack || err.raw_stack}
                       <pre class="code-block max-h-64">{err.symbolicated_stack || err.raw_stack}</pre>
@@ -545,8 +550,8 @@
           <Tabs.Content value="replay">
             {#if replayEvents.length === 0}
               <div class="py-10 text-center space-y-1.5">
-                <div class="text-sm text-zinc-300">No session replay chunks recorded for this session.</div>
-                <div class="text-xs text-zinc-500">
+                <div class="text-sm text-ink-2">No session replay chunks recorded for this session.</div>
+                <div class="text-xs text-muted">
                   Reload Orion or Cicada to pick up the new full first-party capture cookie and record encrypted rrweb DOM snapshots.
                 </div>
               </div>
@@ -560,7 +565,7 @@
                     bind:value={replayIndex}
                     class="flex-1 accent-amber-500"
                   />
-                  <span class="font-mono text-xs text-zinc-400">
+                  <span class="font-mono text-xs text-muted">
                     Event {replayIndex + 1} / {replayEvents.length}
                   </span>
                 </div>
@@ -575,7 +580,7 @@
         </Tabs.Root>
       </div>
     {:else}
-      <div class="card p-12 text-center text-sm text-zinc-400">
+      <div class="card p-12 text-center text-sm text-muted">
         Select a session on the left to inspect its full timeline, errors, network calls, and AI dossier.
       </div>
     {/if}

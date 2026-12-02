@@ -72,7 +72,7 @@
 
 <div class="space-y-5">
   {#if errMsg}
-    <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
+    <div class="alert-danger">{errMsg}</div>
   {/if}
 
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -83,14 +83,14 @@
         <button type="submit" class="btn btn-primary text-xs">Create</button>
       </form>
       {#if dashboards.length === 0}
-        <div class="text-xs text-zinc-500">No dashboards yet.</div>
+        <div class="text-xs text-muted">No dashboards yet.</div>
       {:else}
-        <div class="divide-y divide-[#27272e]">
+        <div class="divide-theme">
           {#each dashboards as d (d.id)}
             <div class="py-2.5 flex items-center justify-between">
-              <span class="text-sm text-zinc-100">{d.name}</span>
+              <span class="text-sm text-ink">{d.name}</span>
               <button
-                class="btn-ghost text-xs text-red-400 px-2 py-1 rounded"
+                class="btn-ghost text-xs text-danger px-2 py-1 rounded"
                 onclick={async () => {
                   await api.deleteDashboard(projectId, d.id);
                   await loadAll();
@@ -111,17 +111,17 @@
         <button type="submit" class="btn btn-primary text-xs">Add</button>
       </form>
       {#if annotations.length === 0}
-        <div class="text-xs text-zinc-500">No annotations recorded yet.</div>
+        <div class="text-xs text-muted">No annotations recorded yet.</div>
       {:else}
-        <div class="divide-y divide-[#27272e]">
+        <div class="divide-theme">
           {#each annotations as a (a.id)}
             <div class="py-2.5 flex items-center justify-between gap-2">
               <div>
-                <div class="text-xs text-zinc-100">{a.title}</div>
-                <div class="font-mono text-[11px] text-zinc-500">{new Date(a.ts).toLocaleString()}</div>
+                <div class="text-xs text-ink">{a.title}</div>
+                <div class="font-mono text-[11px] text-muted">{new Date(a.ts).toLocaleString()}</div>
               </div>
               <button
-                class="btn-ghost text-xs text-red-400 px-2 py-1 rounded"
+                class="btn-ghost text-xs text-danger px-2 py-1 rounded"
                 onclick={async () => {
                   await api.deleteAnnotation(projectId, a.id);
                   await loadAll();
@@ -145,12 +145,12 @@
     </form>
 
     {#if alerts.length > 0}
-      <div class="divide-y divide-[#27272e] border border-[#27272e] rounded-lg overflow-hidden">
+      <div class="divide-theme border border-theme rounded-lg overflow-hidden">
         {#each alerts as al (al.id)}
-          <div class="p-3.5 bg-[#0c0c0f] flex items-center justify-between gap-3">
+          <div class="p-3.5 bg-surface-2 flex items-center justify-between gap-3">
             <div>
-              <div class="text-sm text-zinc-100">{al.name}</div>
-              <div class="font-mono text-[11px] text-zinc-500">{al.kind}</div>
+              <div class="text-sm text-ink">{al.name}</div>
+              <div class="font-mono text-[11px] text-muted">{al.kind}</div>
             </div>
             <div class="flex gap-2">
               <button
@@ -162,7 +162,7 @@
                 Simulate
               </button>
               <button
-                class="btn-ghost text-xs text-red-400 px-2 py-1 rounded"
+                class="btn-ghost text-xs text-danger px-2 py-1 rounded"
                 onclick={async () => {
                   await api.deleteAlert(projectId, al.id);
                   await loadAll();

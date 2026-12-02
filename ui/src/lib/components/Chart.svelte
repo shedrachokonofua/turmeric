@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import * as echarts from 'echarts';
+  import { appState } from '../appState.svelte';
 
   let {
     option,
@@ -12,16 +13,31 @@
 
   let el: HTMLDivElement | null = null;
   let instance: echarts.ECharts | null = null;
+  let currentTheme = '';
+
+  function renderChart(theme: 'light' | 'dark', opt: Record<string, unknown>) {
+    if (!el) return;
+    if (!instance || currentTheme !== theme) {
+      instance?.dispose();
+      instance = echarts.init(el, theme === 'dark' ? 'dark' : undefined);
+      currentTheme = theme;
+    }
+    instance.setOption(
+      {
+        backgroundColor: 'transparent',
+        textStyle: {
+          color: theme === 'dark' ? '#a1a1aa' : '#52525b',
+          fontFamily: 'Inter, sans-serif',
+        },
+        ...opt,
+      },
+      true,
+    );
+  }
 
   onMount(() => {
     if (!el) return;
-    instance = echarts.init(el, 'dark');
-    const themed = {
-      backgroundColor: 'transparent',
-      textStyle: { color: '#a1a1aa', fontFamily: 'Inter, sans-serif' },
-      ...option,
-    };
-    instance.setOption(themed, true);
+    renderChart(appState.resolvedTheme, option);
     const ro = new ResizeObserver(() => instance?.resize());
     ro.observe(el);
     return () => {
@@ -32,16 +48,7 @@
   });
 
   $effect(() => {
-    if (instance && option) {
-      instance.setOption(
-        {
-          backgroundColor: 'transparent',
-          textStyle: { color: '#a1a1aa', fontFamily: 'Inter, sans-serif' },
-          ...option,
-        },
-        true,
-      );
-    }
+    renderChart(appState.resolvedTheme, option);
   });
 </script>
 

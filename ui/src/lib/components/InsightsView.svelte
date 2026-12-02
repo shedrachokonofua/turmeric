@@ -118,7 +118,7 @@
     if (buckets.length > 0 && seriesList.length > 0) {
       return {
         tooltip: { trigger: 'axis' },
-        legend: { bottom: 0, textStyle: { color: '#a1a1aa' } },
+        legend: { bottom: 0 },
         grid: { top: 20, right: 20, bottom: 44, left: 48 },
         xAxis: { type: 'category', data: buckets },
         yAxis: { type: 'value' },
@@ -200,14 +200,14 @@
   <div class="lg:col-span-8 space-y-4">
     <div class="card p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="inline-flex flex-wrap rounded-lg border border-[#27272e] bg-[#09090b] p-1 gap-1">
+        <div class="seg-group flex-wrap">
           {#each Object.keys(PRESETS) as kind}
             <button
               type="button"
               onclick={() => selectPreset(kind as InsightPreset)}
               class="px-3 py-1.5 rounded-md text-xs capitalize cursor-pointer border-0 transition-colors {activePreset === kind
-                ? 'bg-amber-500/15 text-amber-300 font-medium'
-                : 'bg-transparent text-zinc-400 hover:text-zinc-200'}"
+                ? 'bg-accent-soft text-accent font-medium'
+                : 'bg-transparent text-muted hover-ink'}"
             >
               {kind}
             </button>
@@ -219,7 +219,7 @@
       </div>
 
       {#if errMsg}
-        <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
+        <div class="alert-danger">{errMsg}</div>
       {/if}
 
       <textarea
@@ -257,9 +257,9 @@
   <div class="lg:col-span-4 card p-5 space-y-3">
     <div class="eyebrow">Saved Insights ({saved.length})</div>
     {#if saved.length === 0}
-      <div class="py-6 text-xs text-zinc-500">No saved insights yet.</div>
+      <div class="py-6 text-xs text-muted">No saved insights yet.</div>
     {:else}
-      <div class="divide-y divide-[#27272e]">
+      <div class="divide-theme">
         {#each saved as item (item.id)}
           <div class="py-2.5 flex items-center justify-between gap-2">
             <button
@@ -270,11 +270,11 @@
               }}
               class="text-left bg-transparent border-0 p-0 cursor-pointer min-w-0"
             >
-              <div class="text-xs font-medium text-zinc-100 truncate">{item.name}</div>
-              <div class="text-[11px] font-mono text-zinc-500">{item.kind}</div>
+              <div class="text-xs font-medium text-ink truncate">{item.name}</div>
+              <div class="text-[11px] font-mono text-muted">{item.kind}</div>
             </button>
             <button
-              class="btn-ghost text-xs text-red-400 px-2 py-1 rounded"
+              class="btn-ghost text-xs text-danger px-2 py-1 rounded"
               onclick={async () => {
                 await api.deleteInsight(projectId, item.id);
                 await loadSaved();

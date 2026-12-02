@@ -4,10 +4,14 @@
   let {
     api,
     projectId,
+    initialDistinctId = '',
+    onSelectPerson,
     onOpenSession,
   }: {
     api: TurmericApi;
     projectId: string;
+    initialDistinctId?: string;
+    onSelectPerson?: (id: string) => void;
     onOpenSession: (sid: string) => void;
   } = $props();
 
@@ -28,9 +32,11 @@
     try {
       const res = await api.people(projectId, search.trim());
       people = res.people;
-      if (res.people.length > 0) {
+      if (initialDistinctId) {
+        await selectPerson(initialDistinctId, false);
+      } else if (res.people.length > 0) {
         const keep = res.people.find((p) => p.distinct_id === selectedId);
-        await selectPerson(keep ? keep.distinct_id : res.people[0].distinct_id);
+        await selectPerson(keep ? keep.distinct_id : res.people[0].distinct_id, false);
       } else {
         selectedId = '';
         profile = null;
@@ -42,8 +48,11 @@
     }
   }
 
-  async function selectPerson(did: string) {
+  async function selectPerson(did: string, syncUrl = true) {
     selectedId = did;
+    if (syncUrl) {
+      onSelectPerson?.(did);
+    }
     try {
       profile = await api.personDetail(projectId, did);
     } catch (e) {
@@ -70,26 +79,26 @@
     </div>
 
     {#if errMsg}
-      <div class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{errMsg}</div>
+      <div class="alert-danger">{errMsg}</div>
     {/if}
 
-    <div class="card divide-y divide-[#27272e] max-h-[75vh] overflow-y-auto">
+    <div class="card divide-theme max-h-[75vh] overflow-y-auto">
       {#if people.length === 0}
-        <div class="p-8 text-center text-xs text-zinc-500">No visitors recorded yet.</div>
+        <div class="p-8 text-center text-xs text-muted">No visitors recorded yet.</div>
       {:else}
         {#each people as p (p.distinct_id)}
           <button
             type="button"
             onclick={() => selectPerson(p.distinct_id)}
             class="w-full text-left p-3.5 border-0 cursor-pointer block transition-colors {selectedId === p.distinct_id
-              ? 'bg-amber-500/10 border-l-2 border-l-amber-400'
-              : 'bg-transparent hover:bg-zinc-900/70'}"
+              ? 'list-row-active border-l-2'
+              : 'bg-transparent hover-surface'}"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="font-mono text-xs text-zinc-100 truncate">{p.distinct_id}</span>
+              <span class="font-mono text-xs text-ink truncate">{p.distinct_id}</span>
               <span class="badge font-mono shrink-0">{p.session_count} sess · {p.event_count} ev</span>
             </div>
-            <div class="text-[11px] font-mono text-zinc-500 mt-1">
+            <div class="text-[11px] font-mono text-muted mt-1">
               Last seen {new Date(p.last_seen).toLocaleString()}
             </div>
           </button>
@@ -103,7 +112,7 @@
       <div class="card p-5 space-y-4">
         <div>
           <div class="eyebrow">Person Profile</div>
-          <div class="font-mono text-sm font-semibold text-zinc-100 mt-1 break-all">{profile.person.distinct_id}</div>
+          <div class="font-mono text-sm font-semibold text-ink mt-1 break-all">{profile.person.distinct_id}</div>
         </div>
 
         {#if Object.keys(profile.person.properties ?? {}).length > 0}
@@ -115,12 +124,12 @@
 
         <div class="space-y-2">
           <div class="eyebrow">Sessions ({profile.sessions.length})</div>
-          <div class="divide-y divide-[#27272e] border border-[#27272e] rounded-lg overflow-hidden">
+          <div class="divide-theme border border-theme rounded-lg overflow-hidden">
             {#each profile.sessions as s}
-              <div class="p-3 flex items-center justify-between gap-3 bg-[#0c0c0f]">
+              <div class="p-3 flex items-center justify-between gap-3 bg-surface-2">
                 <div class="min-w-0">
-                  <div class="font-mono text-xs text-zinc-100 truncate">{s.entry_url || s.session_id}</div>
-                  <div class="font-mono text-[11px] text-zinc-500 mt-0.5">
+                  <div class="font-mono text-xs text-ink truncate">{s.entry_url || s.session_id}</div>
+                  <div class="font-mono text-[11px] text-muted mt-0.5">
                     {new Date(s.start).toLocaleString()} · {s.event_count} events · {s.error_count} errors
                   </div>
                 </div>
@@ -133,7 +142,7 @@
         </div>
       </div>
     {:else}
-      <div class="card p-12 text-center text-sm text-zinc-400">
+      <div class="card p-12 text-center text-sm text-muted">
         Select a person on the left to view their traits and sessions.
       </div>
     {/if}
