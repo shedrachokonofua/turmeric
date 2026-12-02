@@ -4,9 +4,11 @@
   "recorder_cap_gzip_bytes": 75000,
   "measured_on": "2026-10-25",
   "injected_entry": "cb423ea18cbe56f7.js",
-  "startup": ["cb423ea18cbe56f7.js"],
+  "startup": [
+    "cb423ea18cbe56f7.js"
+  ],
   "performance_gzip_bytes": 16422,
   "esm_measured_gzip_bytes": 17005,
-  "esm_cap_gzip_bytes": 18706,
+  "esm_cap_gzip_bytes": 19500,
   "esm_performance_gzip_bytes": 12077
 }

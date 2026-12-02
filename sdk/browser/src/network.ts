@@ -30,7 +30,6 @@ export interface NetworkOptions {
   enqueue: (record: NetworkRecord) => void;
   ownUrls: string[];
   traceOrigins?: string[];
-  shouldCapture?: (record: NetworkRecord) => boolean;
   clock: () => number;
 }
 
@@ -66,7 +65,6 @@ export function initNetwork(options: NetworkOptions | null): void {
   function finish(record: NetworkRecord, opts: NetworkOptions): void {
     if (state.options !== opts) return;
     try {
-      if (opts.shouldCapture && !opts.shouldCapture(record)) return;
       Object.assign(record, redactNetworkRecord(record));
       opts.enqueue(record);
     } catch { /* Capture cannot break the app. */ }
@@ -233,8 +231,7 @@ function ownTraffic(url: URL, opts: NetworkOptions): boolean {
   // The SDK namespace includes ingest, renewal, recorder chunks and asset URLs.
   // Also skip standard OTLP telemetry endpoints so observability traffic never
   // recursively floods session network logs.
-  if (url.pathname.includes("/_turmeric/")) return true;
-  if (/\/v1\/(traces|metrics|logs)$/.test(url.pathname)) return true;
+  if (/\/(_turmeric\/|v1\/(traces|metrics|logs)$)/.test(url.pathname)) return true;
   return opts.ownUrls.some(raw => {
     const own = new URL(raw, document.baseURI);
     return own.origin === url.origin && own.pathname === url.pathname;

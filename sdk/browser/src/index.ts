@@ -177,17 +177,8 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
   }
   const distinctId = () => (cookieless ? sessionId(false) : anonymousDistinctId());
 
-  // Sentry/PostHog hybrid idle model:
-  // - Session boundaries remain 30 min idle / 24h max (product-analytics standard),
-  //   driven strictly by real user activity (never background fetch polls).
-  // - Heavy capture (replay mutations + 200 OK background network polls) pauses
-  //   after 5 min without user interaction or while the tab is hidden, and drops
-  //   all background traffic once the 30 min session idle window expires.
-  const IDLE_CAPTURE_PAUSE_MS = 5 * 60 * 1000;
-  const SESSION_IDLE_EXPIRE_MS = 30 * 60 * 1000;
-  let lastUserActivityAt = clock();
-  const isTabHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
-  const isCapturePaused = () => isTabHidden() || clock() - lastUserActivityAt >= IDLE_CAPTURE_PAUSE_MS;
+  let lastAct = clock();
+  const activeCap = () => document.visibilityState !== "hidden" && clock() - lastAct < 3e5;
 
   let activeId = sessionId(false);
   let recorder: Recorder | undefined;
@@ -210,7 +201,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
     return id;
   }
   const recordActivity = () => {
-    lastUserActivityAt = clock();
+    lastAct = clock();
     return observeSession(sessionId(true));
   };
   const capture = createCapture({
@@ -317,7 +308,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
           session: () => observeSession(sessionId(false)),
           sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
           active: replayActive,
-          shouldRecord: () => !isCapturePaused() && clock() - lastUserActivityAt <= SESSION_IDLE_EXPIRE_MS,
+          shouldRecord: activeCap,
           maskAllText: opts.maskAllText === true,
           canvas: features.canvas, maskRegions: opts.maskCanvasRegions,
         });
@@ -355,15 +346,9 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
     sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
     // Reads only: background polling fetches must never extend an idle session.
     identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
-    shouldCapture: (record) => {
-      const idleMs = clock() - lastUserActivityAt;
-      if (idleMs > SESSION_IDLE_EXPIRE_MS) return false;
-      if (isTabHidden() || idleMs >= IDLE_CAPTURE_PAUSE_MS) {
-        return (record.status !== null && record.status >= 400) || Boolean(record.error);
-      }
-      return true;
+    enqueue: r => {
+      if (clock() - lastAct <= 18e5 && (activeCap() || (r.status ?? 0) >= 400 || r.error)) diagnostics.enqueueNetwork(r);
     },
-    enqueue: diagnostics.enqueueNetwork,
     ownUrls: [`${opts.ingestUrl}/_turmeric/e`, `${opts.ingestUrl}/_turmeric/r`, opts.renewUrl ?? "/_turmeric/renew"],
     traceOrigins: opts.traceOrigins,
     clock,
