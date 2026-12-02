@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Tabs, Collapsible } from 'bits-ui';
+  import ReplayPlayer from './ReplayPlayer.svelte';
   import { Check, ChevronRight, Copy, Download, RefreshCw } from '@lucide/svelte';
   import type {
     TurmericApi,
@@ -33,12 +34,15 @@
   let dossier = $state<SessionDossier | null>(null);
   let rootCause = $state<RootCauseReport | null>(null);
   let replayEvents = $state<unknown[]>([]);
-  let replayIndex = $state(0);
+  let replayLoadedFor = $state('');
+  let replayLoading = $state(false);
+  let replayError = $state('');
   let loadingDetail = $state(false);
   let errMsg = $state('');
   let copiedDossier = $state(false);
   let subTab = $state('timeline');
   let networkFilter = $state<'all' | 'errors'>('all');
+  let groupPolls = $state(true);
 
   function shortPath(raw: string): string {
     if (!raw) return '/';
@@ -127,17 +131,108 @@
       detail = d;
       dossier = dos;
       rootCause = rc;
-      replayIndex = 0;
-      if ((summaryHint?.replay_chunks ?? d.summary.replay_chunks) > 0) {
-        replayEvents = await api.sessionReplayNdjson(projectId, sid).catch(() => []);
-      } else {
-        replayEvents = [];
+      replayEvents = [];
+      replayLoadedFor = '';
+      replayError = '';
+      if (subTab === 'replay' && (summaryHint?.replay_chunks ?? d.summary.replay_chunks) > 0) {
+        void loadReplay(sid);
       }
     } catch (e) {
       errMsg = e instanceof Error ? e.message : String(e);
     } finally {
       loadingDetail = false;
     }
+  }
+
+  async function loadReplay(sid: string) {
+    if (!projectId || !sid || replayLoadedFor === sid) return;
+    replayLoading = true;
+    replayError = '';
+    try {
+      const evs = await api.sessionReplayNdjson(projectId, sid);
+      if (selectedId === sid) {
+        replayEvents = evs;
+        replayLoadedFor = sid;
+      }
+    } catch (e) {
+      if (selectedId === sid) {
+        replayError = e instanceof Error ? e.message : String(e);
+      }
+    } finally {
+      if (selectedId === sid) {
+        replayLoading = false;
+      }
+    }
+  }
+
+  $effect(() => {
+    if (
+      subTab === 'replay' &&
+      selectedId &&
+      detail &&
+      detail.summary.replay_chunks > 0 &&
+      replayLoadedFor !== selectedId &&
+      !replayLoading &&
+      !replayError
+    ) {
+      void loadReplay(selectedId);
+    }
+  });
+
+  type GroupedNetworkRow = {
+    method: string;
+    status: number | null;
+    initiator: string;
+    path: string;
+    url: string;
+    error: string;
+    trace_id: string;
+    count: number;
+    avg_ms: number;
+    max_ms: number;
+    is_err: boolean;
+  };
+
+  function groupNetworkRows(
+    rows: SessionDetail['network'],
+    collapsePolls: boolean,
+  ): GroupedNetworkRow[] {
+    const out: GroupedNetworkRow[] = [];
+    for (const n of rows) {
+      const isErr = (n.status ?? 0) >= 400 || Boolean(n.error);
+      const endpoint = n.path || n.url;
+      const prev = out[out.length - 1];
+      if (
+        collapsePolls &&
+        !isErr &&
+        prev &&
+        !prev.is_err &&
+        prev.method === n.method &&
+        prev.status === n.status &&
+        prev.path === endpoint
+      ) {
+        const nextCount = prev.count + 1;
+        prev.avg_ms = (prev.avg_ms * prev.count + n.duration_ms) / nextCount;
+        prev.max_ms = Math.max(prev.max_ms, n.duration_ms);
+        prev.count = nextCount;
+        if (!prev.trace_id && n.trace_id) prev.trace_id = n.trace_id;
+      } else {
+        out.push({
+          method: n.method,
+          status: n.status,
+          initiator: n.initiator,
+          path: endpoint,
+          url: n.url,
+          error: n.error,
+          trace_id: n.trace_id,
+          count: 1,
+          avg_ms: n.duration_ms,
+          max_ms: n.duration_ms,
+          is_err: isErr,
+        });
+      }
+    }
+    return out;
   }
 
   async function copyDossier() {
@@ -372,11 +467,11 @@
           <div class="card-subtle p-2.5">
             <div class="eyebrow text-[10px]">Network</div>
             <div class="text-lg font-semibold font-mono {s.network_error_count > 0 ? 'text-danger' : 'text-ink'}">
-              {Math.max(s.network_count, detail.network.length).toLocaleString()}{s.network_error_count > 0 ? ` (${s.network_error_count} err)` : ''}
+              {Math.max(s.network_count, detail.network.length).toLocaleString()}{s.network_error_count > 0 ? ` (${s.network_error_count} failed)` : ''}
             </div>
           </div>
           <div class="card-subtle p-2.5">
-            <div class="eyebrow text-[10px]">Errors</div>
+            <div class="eyebrow text-[10px]">JS Errors</div>
             <div class="text-lg font-semibold font-mono {s.error_count + s.console_error_count > 0 || detail.errors.length > 0 ? 'text-danger' : 'text-ink'}">
               {Math.max(s.error_count + s.console_error_count, detail.errors.length).toLocaleString()}
             </div>
@@ -415,8 +510,8 @@
               { id: 'timeline', label: `Timeline (${dossier.entries.length})` },
               { id: 'root-cause', label: `Root Cause (${rootCause?.findings.length ?? 0})` },
               { id: 'network', label: `Network (${Math.max(s.network_count, detail.network.length).toLocaleString()})` },
-              { id: 'errors', label: `Errors (${detail.errors.length})` },
-              { id: 'replay', label: `Replay (${replayEvents.length})` },
+              { id: 'errors', label: `JS Errors (${detail.errors.length})` },
+              { id: 'replay', label: `Replay (${s.replay_chunks > 0 ? `${s.replay_chunks} ch` : '0'})` },
               { id: 'dossier', label: 'AI Dossier (MD)' },
             ] as t}
               <Tabs.Trigger
@@ -500,7 +595,8 @@
 
           <Tabs.Content value="network" class="space-y-3">
             {@const failedNet = detail.network.filter((n) => (n.status ?? 0) >= 400 || Boolean(n.error))}
-            {@const visibleNet = networkFilter === 'errors' ? failedNet : detail.network}
+            {@const baseNet = networkFilter === 'errors' ? failedNet : detail.network}
+            {@const groupedNet = groupNetworkRows(baseNet, groupPolls && networkFilter === 'all')}
             {@const totalNet = Math.max(s.network_count, detail.network.length)}
             {#if detail.network.length === 0}
               <div class="py-10 text-center text-sm text-muted">
@@ -508,30 +604,42 @@
               </div>
             {:else}
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="seg-group">
-                  <button
-                    type="button"
-                    onclick={() => (networkFilter = 'all')}
-                    class="seg-btn {networkFilter === 'all' ? 'seg-btn-active' : ''}"
-                  >
-                    All ({detail.network.length})
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => (networkFilter = 'errors')}
-                    class="seg-btn {networkFilter === 'errors' ? 'seg-btn-active' : ''}"
-                  >
-                    Errors ({failedNet.length})
-                  </button>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <div class="seg-group">
+                    <button
+                      type="button"
+                      onclick={() => (networkFilter = 'all')}
+                      class="seg-btn {networkFilter === 'all' ? 'seg-btn-active' : ''}"
+                    >
+                      All ({detail.network.length})
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => (networkFilter = 'errors')}
+                      class="seg-btn {networkFilter === 'errors' ? 'seg-btn-active' : ''}"
+                    >
+                      Failed ({failedNet.length})
+                    </button>
+                  </div>
+                  {#if networkFilter === 'all'}
+                    <button
+                      type="button"
+                      onclick={() => (groupPolls = !groupPolls)}
+                      class="pill {groupPolls ? 'pill-active' : ''}"
+                      title="Collapse consecutive identical 200 OK polling calls into one row"
+                    >
+                      {groupPolls ? `Polls grouped (${groupedNet.length} rows)` : 'Group polls'}
+                    </button>
+                  {/if}
                 </div>
                 {#if totalNet > detail.network.length}
                   <div class="text-xs text-muted">
-                    Showing {detail.network.length.toLocaleString()} of {totalNet.toLocaleString()} requests (failed requests prioritized)
+                    Showing {detail.network.length.toLocaleString()} of {totalNet.toLocaleString()} requests (all failed requests prioritized)
                   </div>
                 {/if}
               </div>
 
-              {#if visibleNet.length === 0}
+              {#if groupedNet.length === 0}
                 <div class="py-8 text-center text-sm text-muted">
                   No failed network requests in this session.
                 </div>
@@ -548,12 +656,11 @@
                       </tr>
                     </thead>
                     <tbody>
-                      {#each visibleNet as n}
-                        {@const isErr = (n.status ?? 0) >= 400 || Boolean(n.error)}
+                      {#each groupedNet as n}
                         <tr>
                           <td class="font-mono font-semibold text-xs">{n.method}</td>
                           <td>
-                            {#if isErr}
+                            {#if n.is_err}
                               <span class="badge font-mono badge-danger">{n.status ?? 'ERR'}</span>
                             {:else if n.status != null}
                               <span class="badge font-mono badge-success">{n.status}</span>
@@ -562,12 +669,23 @@
                             {/if}
                           </td>
                           <td class="font-mono text-xs text-ink break-all">
-                            <div>{n.path || n.url}</div>
+                            <div class="flex items-center gap-2 flex-wrap">
+                              <span>{n.path}</span>
+                              {#if n.count > 1}
+                                <span class="badge badge-info font-mono">×{n.count}</span>
+                              {/if}
+                            </div>
                             {#if n.error}
                               <div class="text-[11px] text-danger mt-0.5">{n.error}</div>
                             {/if}
                           </td>
-                          <td class="font-mono text-xs text-muted">{Math.round(n.duration_ms)}ms</td>
+                          <td class="font-mono text-xs text-muted whitespace-nowrap">
+                            {#if n.count > 1}
+                              avg {Math.round(n.avg_ms)}ms · max {Math.round(n.max_ms)}ms
+                            {:else}
+                              {Math.round(n.avg_ms)}ms
+                            {/if}
+                          </td>
                           <td class="font-mono text-xs text-info">{n.trace_id ? n.trace_id.slice(0, 10) : '—'}</td>
                         </tr>
                       {/each}
@@ -603,29 +721,38 @@
           </Tabs.Content>
 
           <Tabs.Content value="replay">
-            {#if replayEvents.length === 0}
+            {#if s.replay_chunks === 0}
               <div class="py-10 text-center space-y-1.5">
                 <div class="text-sm text-ink-2">No session replay chunks recorded for this session.</div>
                 <div class="text-xs text-muted">
-                  Reload Orion or Cicada to pick up the new full first-party capture cookie and record encrypted rrweb DOM snapshots.
+                  Reload the instrumented app to pick up full first-party consent and capture encrypted rrweb DOM snapshots.
                 </div>
+              </div>
+            {:else if replayLoading}
+              <div class="py-12 text-center text-sm text-muted">
+                Decrypting and streaming {s.replay_chunks.toLocaleString()} replay chunks…
+              </div>
+            {:else if replayError}
+              <div class="alert-danger flex items-center justify-between gap-3">
+                <span>Failed to load session replay: {replayError}</span>
+                <button
+                  type="button"
+                  class="btn text-xs py-1 px-2.5 shrink-0"
+                  onclick={() => {
+                    replayError = '';
+                    replayLoadedFor = '';
+                    void loadReplay(selectedId);
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            {:else if replayEvents.length === 0}
+              <div class="py-10 text-center text-sm text-muted">
+                Replay chunks were indexed ({s.replay_chunks}), but no playable frames were returned.
               </div>
             {:else}
-              <div class="space-y-3">
-                <div class="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min="0"
-                    max={Math.max(0, replayEvents.length - 1)}
-                    bind:value={replayIndex}
-                    class="flex-1 accent-amber-500"
-                  />
-                  <span class="font-mono text-xs text-muted">
-                    Event {replayIndex + 1} / {replayEvents.length}
-                  </span>
-                </div>
-                <pre class="code-block max-h-[420px]">{JSON.stringify(replayEvents[replayIndex], null, 2)}</pre>
-              </div>
+              <ReplayPlayer events={replayEvents} />
             {/if}
           </Tabs.Content>
 

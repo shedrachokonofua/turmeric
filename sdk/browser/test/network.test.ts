@@ -295,3 +295,79 @@ test("pageview reuses edge meta trace context and before_send remains Event-only
   expect(batches.flatMap(b => b.events).find(e => e.event === "$pageview")?.properties).toMatchObject({ $trace_id: "0123456789abcdef0123456789abcdef", $span_id: "0123456789abcdef" });
   expect(batches.flatMap(b => b.network ?? [])[0]?.request_headers.authorization).toBe("[REDACTED:header]");
 });
+
+test("auto-ignores OTLP telemetry endpoints (/v1/traces, /v1/metrics, /v1/logs)", async () => {
+  harness();
+  const captured: string[] = [];
+  initNetwork({
+    bodies: false,
+    sampled: () => true,
+    identity: () => ({ session_id: "s1", distinct_id: "d1" }),
+    enqueue: (r) => { captured.push(new URL(r.url).pathname); },
+    ownUrls: [],
+    clock: Date.now,
+  });
+  await fetch("/api/otel/v1/traces", { method: "POST" });
+  await fetch("/otlp/v1/metrics", { method: "POST" });
+  await fetch("/v1/logs", { method: "POST" });
+  await fetch("/api/orders");
+  await new Promise((r) => setTimeout(r, 10));
+  expect(captured).toEqual(["/api/orders"]);
+});
+
+test("idle pause drops 200 OK background polls after 5m idle, keeps errors, and drops all after 30m idle without extending session", async () => {
+  harness();
+  localStorage.clear();
+  let now = Date.now();
+  const batches: Batch[] = [];
+  const sdk = await init({
+    token: "tmt1.payload.signature",
+    ingestUrl: "",
+    outbox: createMemoryOutbox(),
+    autocapture: false,
+    setInterval: () => 0,
+    lifecycle: { on() {} },
+    gzip: false,
+    clock: () => now,
+    fetch: async (_url, init) => {
+      batches.push(JSON.parse(String(init.body)));
+      return new Response(null, { status: 200 });
+    },
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  const firstSession = sdk.getSessionId();
+
+  // Active (< 5m idle): 200 OK poll IS captured
+  now += 60 * 1000;
+  response = new Response("ok", { status: 200 });
+  await fetch("/api/active-poll");
+  await tick();
+
+  // Idle-paused (6m idle, < 30m): 200 OK poll is DROPPED, 503 error IS captured
+  now += 6 * 60 * 1000;
+  response = new Response("ok", { status: 200 });
+  await fetch("/api/idle-poll");
+  await tick();
+  response = new Response("err", { status: 503 });
+  await fetch("/api/idle-fail");
+  await tick();
+
+  // Session idle-expired (>30m since last user activity): ALL background fetches dropped, session NOT extended
+  now += 26 * 60 * 1000;
+  response = new Response("ok", { status: 200 });
+  await fetch("/api/zombie-poll");
+  await tick();
+  response = new Response("err", { status: 503 });
+  await fetch("/api/zombie-fail");
+  await tick();
+
+  await sdk.flush();
+
+  const netPaths = batches.flatMap((b) => b.network ?? []).map((n) => new URL(n.url).pathname);
+  expect(netPaths).toEqual(["/api/active-poll", "/api/idle-fail"]);
+
+  // Next real user activity cleanly rolls to a NEW session id
+  sdk.capture("user_returned");
+  expect(sdk.getSessionId()).not.toBe(firstSession);
+});

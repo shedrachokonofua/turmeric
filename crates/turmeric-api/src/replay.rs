@@ -91,7 +91,7 @@ pub async fn stream(
     principal: Option<Extension<Principal>>,
     Path((project, session_id)): Path<(String, String)>,
 ) -> Result<Response, Problem> {
-    let token = bearer(&headers).ok_or_else(Problem::unauthorized)?;
+    let credential = extract_credential(&headers).ok_or_else(Problem::unauthorized)?;
     let Some(project) = crate::access::project(
         &state,
         principal.as_ref(),
@@ -121,7 +121,7 @@ pub async fn stream(
         StreamCursor {
             state,
             project_id,
-            token: token.to_owned(),
+            credential,
             project,
             reader,
             session_id,
@@ -143,7 +143,7 @@ pub async fn asset(
     principal: Option<Extension<Principal>>,
     Path((project, session_id, hash)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
-    let token = bearer(&headers).ok_or_else(Problem::unauthorized)?;
+    let credential = extract_credential(&headers).ok_or_else(Problem::unauthorized)?;
     let Some(project) = crate::access::project(
         &state,
         principal.as_ref(),
@@ -204,7 +204,7 @@ pub async fn asset(
         })?;
     // The authority can change while the object bytes are read: this delivery
     // boundary re-checks it and discards them when it did.
-    current_reader(&state, project_id, &project, token, &reader).await?;
+    current_reader(&state, project_id, &project, &credential, &reader).await?;
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -266,7 +266,7 @@ pub async fn shred(
 struct StreamCursor {
     state: AppState,
     project_id: uuid::Uuid,
-    token: String,
+    credential: ReplayCredential,
     reader: ReadCapability,
     project: String,
     session_id: String,
@@ -383,7 +383,7 @@ impl StreamCursor {
             &self.state,
             self.project_id,
             &self.project,
-            &self.token,
+            &self.credential,
             &self.reader,
         )
         .await?;
@@ -392,9 +392,31 @@ impl StreamCursor {
     }
 }
 
-/// Re-authenticates the token and preserves a closed 404 for a deleted actor.
-async fn authenticate(state: &AppState, token: &str) -> Result<Principal, Problem> {
-    state.control.authenticate(token).await.map_err(|error| {
+enum ReplayCredential {
+    Bearer(String),
+    OidcCookie(String),
+}
+
+fn extract_credential(headers: &HeaderMap) -> Option<ReplayCredential> {
+    if let Some(token) = bearer(headers) {
+        return Some(ReplayCredential::Bearer(token.to_owned()));
+    }
+    crate::workspace_http::extract_session_cookie(headers).map(ReplayCredential::OidcCookie)
+}
+
+/// Re-authenticates the request credential (bearer token or OIDC session cookie)
+/// and preserves a closed 404 for a deleted/revoked actor.
+async fn authenticate(
+    state: &AppState,
+    credential: &ReplayCredential,
+) -> Result<Principal, Problem> {
+    let result = match credential {
+        ReplayCredential::Bearer(token) => state.control.authenticate(token).await,
+        ReplayCredential::OidcCookie(cookie) => {
+            state.control.authenticate_oidc_cookie(cookie).await
+        }
+    };
+    result.map_err(|error| {
         if matches!(error, turmeric_control::Error::Unauthorized) {
             missing()
         } else {
@@ -485,10 +507,10 @@ async fn current_reader(
     state: &AppState,
     project_id: uuid::Uuid,
     project: &str,
-    token: &str,
+    credential: &ReplayCredential,
     reader: &ReadCapability,
 ) -> Result<ReadCapability, Problem> {
-    let principal = authenticate(state, token).await?;
+    let principal = authenticate(state, credential).await?;
     let resolved = resolve_project(state, project, &principal, project_id).await?;
     let access = current_access(state, &principal, project_id).await?;
     match &access {
