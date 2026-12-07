@@ -28,6 +28,7 @@
     third_party_tax: Array<{ host: string; request_count: number; error_count: number; error_rate: number; avg_duration_ms: number; p95_duration_ms: number }>;
     dead_or_frustrating_elements: Array<{ selector: string; path: string; total_clicks: number; frustrated_clicks: number; frustration_rate: number; affected_sessions: number }>;
     hydration_mismatches: Array<{ route: string; occurrence_count: number; sample_message: string; sample_fingerprint: string }>;
+    responsive_issues?: Array<{ issue_kind: string; path: string; selector: string; occurrence_count: number; affected_sessions: number; min_viewport_width: number; max_viewport_width: number; worst_metric: number; metric_unit: string; summary: string }>;
   } | null>(null);
   let loading = $state(false);
   let errMsg = $state('');
@@ -229,6 +230,27 @@
     </div>
   {:else if ux}
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <div class="card p-5 space-y-3 lg:col-span-2">
+        <div class="eyebrow">Responsive Ergonomics</div>
+        {#if !ux.responsive_issues || ux.responsive_issues.length === 0}
+          <div class="py-6 text-xs text-muted">No responsive layout or touch-ergonomic issues detected.</div>
+        {:else}
+          <table class="data-table">
+            <thead><tr><th>Issue</th><th>Path</th><th>Element</th><th>Detail</th><th>Sessions</th></tr></thead>
+            <tbody>
+              {#each ux.responsive_issues as r}
+                <tr>
+                  <td class="font-mono text-xs text-accent">{r.issue_kind}</td>
+                  <td class="font-mono text-xs text-muted">{r.path}</td>
+                  <td class="font-mono text-xs text-ink">{r.selector}</td>
+                  <td class="text-xs text-ink-2">{r.summary}</td>
+                  <td class="font-mono text-xs">{r.affected_sessions} ({r.occurrence_count}x)</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+      </div>
       <div class="card p-5 space-y-3">
         <div class="eyebrow">Frustrating / Dead Elements</div>
         {#if ux.dead_or_frustrating_elements.length === 0}

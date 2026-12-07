@@ -1411,7 +1411,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ux_diagnostics",
-            "description": "Analyze form abandonment, third-party script/API latency tax, dead/frustrating UI elements, and React/Svelte SSR hydration mismatches.",
+            "description": "Analyze form abandonment, third-party script/API latency tax, dead/frustrating UI elements, React/Svelte SSR hydration mismatches, and Responsive Ergonomics issues (horizontal overflow, sticky/fixed chrome crowding, small/crowded tap targets, pinch-to-zoom, input auto-zoom, and virtual keyboard occlusion).",
             "annotations": ro,
             "inputSchema": {
                 "type": "object",

@@ -52,11 +52,26 @@ pub struct HydrationDiagnostic {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ResponsiveIssueDiagnostic {
+    pub issue_kind: String,
+    pub path: String,
+    pub selector: String,
+    pub occurrence_count: usize,
+    pub affected_sessions: usize,
+    pub min_viewport_width: u64,
+    pub max_viewport_width: u64,
+    pub worst_metric: f64,
+    pub metric_unit: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct UxDiagnosticsReport {
     pub forms: Vec<FormDiagnostic>,
     pub third_party_tax: Vec<ThirdPartyTaxEntry>,
     pub dead_or_frustrating_elements: Vec<DeadElementDiagnostic>,
     pub hydration_mismatches: Vec<HydrationDiagnostic>,
+    pub responsive_issues: Vec<ResponsiveIssueDiagnostic>,
 }
 
 /// Analyze cross-session events, network calls, and errors to surface UX regressions.
@@ -76,6 +91,7 @@ pub fn analyze_ux_diagnostics(
         third_party_tax: compute_third_party_tax(network, &first_party),
         dead_or_frustrating_elements: compute_dead_elements(events),
         hydration_mismatches: compute_hydration_diagnostics(errors),
+        responsive_issues: compute_responsive_issues(events),
     }
 }
 
@@ -360,7 +376,7 @@ fn compute_third_party_tax(
         });
         acc.durations.push(req.duration_ms.max(0.0).round() as u64);
         let is_err = match req.status {
-            None | Some(0) => true,
+            None | Some(0) => req.initiator != "resource" || !req.error.is_empty(),
             Some(code) => code >= 400,
         } || !req.error.is_empty();
         if is_err {
@@ -517,6 +533,237 @@ fn compute_hydration_diagnostics(errors: &[DebugError]) -> Vec<HydrationDiagnost
         })
         .collect();
     out.sort_by_key(|a| std::cmp::Reverse(a.occurrence_count));
+    out
+}
+
+fn compute_responsive_issues(events: &[DebugEvent]) -> Vec<ResponsiveIssueDiagnostic> {
+    struct Acc {
+        occurrences: usize,
+        sessions: BTreeSet<String>,
+        min_vw: u64,
+        max_vw: u64,
+        worst_metric: f64,
+        lower_is_worse: bool,
+        metric_unit: String,
+        axis: String,
+    }
+
+    let mut by_key: BTreeMap<(String, String, String), Acc> = BTreeMap::new();
+
+    for ev in events {
+        if ev.event != "$responsive_issue" {
+            continue;
+        }
+        let kind = prop_str(ev, &["$issue_kind", "issue_kind"]).to_string();
+        if kind.is_empty() {
+            continue;
+        }
+        let path = event_path(ev);
+        let selector = {
+            let s = event_selector(ev);
+            if s.is_empty() {
+                "document".to_string()
+            } else {
+                s
+            }
+        };
+        let vw = ev
+            .properties
+            .get("$viewport_width")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64))
+            })
+            .unwrap_or(0);
+
+        let (metric, lower_is_worse, unit, axis) = match kind.as_str() {
+            "horizontal_overflow" => (
+                ev.properties
+                    .get("$overflow_px")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                false,
+                "px",
+                "",
+            ),
+            "chrome_crowding" => (
+                (ev.properties
+                    .get("$chrome_ratio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    * 100.0)
+                    .round(),
+                false,
+                "%",
+                prop_str(ev, &["$chrome_axis"]),
+            ),
+            "small_tap_target" => {
+                let tw = ev
+                    .properties
+                    .get("$target_width")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let th = ev
+                    .properties
+                    .get("$target_height")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                (tw.min(th), true, "px", "")
+            }
+            "crowded_tap_targets" => (
+                ev.properties
+                    .get("$gap_px")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                true,
+                "px",
+                "",
+            ),
+            "pinch_zoom" => (
+                ev.properties
+                    .get("$zoom_scale")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0),
+                false,
+                "x",
+                "",
+            ),
+            "input_auto_zoom" => (
+                ev.properties
+                    .get("$font_size_px")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                true,
+                "px",
+                "",
+            ),
+            "keyboard_occlusion" => (
+                ev.properties
+                    .get("$occluded_px")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                false,
+                "px",
+                "",
+            ),
+            _ => (0.0, false, "", ""),
+        };
+
+        let acc = by_key.entry((kind, path, selector)).or_insert_with(|| Acc {
+            occurrences: 0,
+            sessions: BTreeSet::new(),
+            min_vw: if vw > 0 { vw } else { u64::MAX },
+            max_vw: vw,
+            worst_metric: metric,
+            lower_is_worse,
+            metric_unit: unit.to_string(),
+            axis: axis.to_string(),
+        });
+        acc.occurrences += 1;
+        if !ev.session_id.is_empty() {
+            acc.sessions.insert(ev.session_id.clone());
+        }
+        if vw > 0 {
+            acc.min_vw = acc.min_vw.min(vw);
+            acc.max_vw = acc.max_vw.max(vw);
+        }
+        if acc.lower_is_worse {
+            if metric < acc.worst_metric {
+                acc.worst_metric = metric;
+            }
+        } else if metric > acc.worst_metric {
+            acc.worst_metric = metric;
+        }
+        if acc.axis.is_empty() && !axis.is_empty() {
+            acc.axis = axis.to_string();
+        }
+    }
+
+    let mut out: Vec<ResponsiveIssueDiagnostic> = by_key
+        .into_iter()
+        .map(|((issue_kind, path, selector), acc)| {
+            let min_vw = if acc.min_vw == u64::MAX {
+                0
+            } else {
+                acc.min_vw
+            };
+            let max_vw = acc.max_vw;
+            let vw_label = if min_vw == 0 {
+                String::new()
+            } else if min_vw == max_vw {
+                format!(" at {min_vw}px wide")
+            } else {
+                format!(" at {min_vw}-{max_vw}px wide")
+            };
+            let worst_rounded = (acc.worst_metric * 100.0).round() / 100.0;
+            let summary = match issue_kind.as_str() {
+                "horizontal_overflow" => {
+                    format!(
+                        "Overflows viewport by up to {:.0}px{vw_label}",
+                        worst_rounded
+                    )
+                }
+                "chrome_crowding" => {
+                    let axis = if acc.axis == "height" {
+                        "height"
+                    } else {
+                        "width"
+                    };
+                    format!(
+                        "Sticky/fixed chrome eats up to {:.0}% of viewport {axis}{vw_label}",
+                        worst_rounded
+                    )
+                }
+                "small_tap_target" => {
+                    format!(
+                        "Undersized tap target (min {:.0}px, <36px){vw_label}",
+                        worst_rounded
+                    )
+                }
+                "crowded_tap_targets" => {
+                    format!(
+                        "Adjacent tap targets only {:.0}px apart{vw_label}",
+                        worst_rounded
+                    )
+                }
+                "pinch_zoom" => {
+                    format!("User pinched to {:.2}x zoom{vw_label}", worst_rounded)
+                }
+                "input_auto_zoom" => {
+                    format!(
+                        "Input font-size {:.1}px (<16px triggers mobile auto-zoom){vw_label}",
+                        worst_rounded
+                    )
+                }
+                "keyboard_occlusion" => {
+                    format!(
+                        "Virtual keyboard covered input by {:.0}px{vw_label}",
+                        worst_rounded
+                    )
+                }
+                _ => format!("{issue_kind}{vw_label}"),
+            };
+            ResponsiveIssueDiagnostic {
+                issue_kind,
+                path,
+                selector,
+                occurrence_count: acc.occurrences,
+                affected_sessions: acc.sessions.len().max(1),
+                min_viewport_width: min_vw,
+                max_viewport_width: max_vw,
+                worst_metric: worst_rounded,
+                metric_unit: acc.metric_unit,
+                summary,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.affected_sessions
+            .cmp(&a.affected_sessions)
+            .then_with(|| b.occurrence_count.cmp(&a.occurrence_count))
+            .then_with(|| a.issue_kind.cmp(&b.issue_kind))
+    });
     out
 }
 
@@ -795,5 +1042,102 @@ mod tests {
             .find(|e| e.selector == "p")
             .expect("dead_click p diagnosed");
         assert_eq!(dead_p.frustrated_clicks, 1);
+    }
+
+    #[test]
+    fn analyzes_responsive_ergonomics_and_ignores_opaque_resource_timing() {
+        let now = Utc::now();
+        let events = vec![
+            DebugEvent {
+                uuid: Uuid::from_u128(100),
+                event: "$responsive_issue".into(),
+                distinct_id: "u1".into(),
+                session_id: "s1".into(),
+                ts: now,
+                properties: json!({
+                    "$issue_kind": "chrome_crowding",
+                    "$pathname": "/ui/pentest/runs",
+                    "$viewport_width": 390,
+                    "$chrome_axis": "width",
+                    "$chrome_ratio": 0.57,
+                    "$chrome_px": 224,
+                    "$elements": [{ "tag": "aside", "id": null, "classes": ["sticky", "w-56"] }]
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+            DebugEvent {
+                uuid: Uuid::from_u128(101),
+                event: "$responsive_issue".into(),
+                distinct_id: "u2".into(),
+                session_id: "s2".into(),
+                ts: now,
+                properties: json!({
+                    "$issue_kind": "chrome_crowding",
+                    "$pathname": "/ui/pentest/runs",
+                    "$viewport_width": 707,
+                    "$chrome_axis": "width",
+                    "$chrome_ratio": 0.77,
+                    "$chrome_px": 544,
+                    "$elements": [{ "tag": "aside", "id": null, "classes": ["sticky", "w-56"] }]
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+            DebugEvent {
+                uuid: Uuid::from_u128(102),
+                event: "$responsive_issue".into(),
+                distinct_id: "u1".into(),
+                session_id: "s1".into(),
+                ts: now,
+                properties: json!({
+                    "$issue_kind": "small_tap_target",
+                    "$pathname": "/ui/ndr/alerts",
+                    "$viewport_width": 390,
+                    "$target_width": 28,
+                    "$target_height": 24,
+                    "$elements": [{ "tag": "button", "id": null, "classes": ["bp-control"] }]
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+        ];
+        let network = vec![DebugNetwork {
+            uuid: Uuid::from_u128(103),
+            ts: now,
+            method: "GET".into(),
+            url: "https://fonts.googleapis.com/css2?family=IBM+Plex+Sans".into(),
+            host: "fonts.googleapis.com".into(),
+            path: "/css2".into(),
+            status: None,
+            initiator: "resource".into(),
+            duration_ms: 20.0,
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: String::new(),
+            response_body: String::new(),
+            trace_id: String::new(),
+            span_id: String::new(),
+            error: String::new(),
+        }];
+
+        let report =
+            analyze_ux_diagnostics(&events, &network, &[], &["metatron.home.shdr.ch".into()]);
+        assert_eq!(report.responsive_issues.len(), 2);
+        assert_eq!(report.responsive_issues[0].issue_kind, "chrome_crowding");
+        assert_eq!(report.responsive_issues[0].affected_sessions, 2);
+        assert_eq!(report.responsive_issues[0].min_viewport_width, 390);
+        assert_eq!(report.responsive_issues[0].max_viewport_width, 707);
+        assert_eq!(report.responsive_issues[0].worst_metric, 77.0);
+        assert_eq!(report.responsive_issues[1].issue_kind, "small_tap_target");
+        assert_eq!(report.responsive_issues[1].worst_metric, 24.0);
+
+        // Opaque cross-origin PerformanceResourceTiming entry (status=None, initiator=resource) is not an error.
+        assert_eq!(report.third_party_tax.len(), 1);
+        assert_eq!(report.third_party_tax[0].error_count, 0);
+        assert_eq!(report.third_party_tax[0].error_rate, 0.0);
     }
 }

@@ -4,6 +4,7 @@ import { createDetector, THRESHOLDS, type Fact, type Signal } from "./frustratio
 import { onNavigate } from "./navigation.ts";
 import { onNetwork } from "./network.ts";
 import { redactUrl } from "./redact.ts";
+import { installResponsiveErgonomics } from "./responsive.ts";
 
 export const STOP_KEY = Symbol.for("turmeric.frustration.stop");
 
@@ -339,7 +340,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
       send({
         kind: "click", at, id: ++sequence, target, x: e.clientX, y: e.clientY,
         rageExcluded: !!el.closest('input[type="number"], [role="spinbutton"], [data-turmeric-increment], [data-turmeric-stepper]'),
-        deadExcluded: !!el.closest("input, select, textarea, label, [contenteditable]"),
+        deadExcluded: !!el.closest("input, select, textarea, label, [contenteditable], a[target=\"_blank\"]"),
         properties: {
           $elements: buildElementChain(el, sensitive, options.maskAllText),
           $el_name: resolveElementName(el, sensitive, options.maskAllText),
@@ -376,6 +377,12 @@ export function installFrustration(options: FrustrationOptions): () => void {
     }
   });
   const offNavigate = onNavigate(() => { send({ kind: "navigation", at: now() }); page(); });
+  const offResponsive = installResponsiveErgonomics({
+    enqueue: options.enqueue,
+    maskAllText: options.maskAllText,
+    setTimeout: options.setTimeout,
+    clearTimeout: options.clearTimeout,
+  });
 
   const stop = () => {
     stopped = true;
@@ -385,6 +392,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
     offNetwork();
     offError();
     offNavigate();
+    offResponsive();
     for (const remove of listeners) remove();
     worker?.terminate();
     if (blobUrl) URL.revokeObjectURL(blobUrl);

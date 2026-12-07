@@ -625,6 +625,7 @@ export function createApi(
       third_party_tax: Array<{ host: string; request_count: number; error_count: number; error_rate: number; avg_duration_ms: number; p95_duration_ms: number; total_duration_ms: number }>;
       dead_or_frustrating_elements: Array<{ selector: string; path: string; total_clicks: number; frustrated_clicks: number; frustration_rate: number; affected_sessions: number }>;
       hydration_mismatches: Array<{ route: string; occurrence_count: number; sample_message: string; sample_fingerprint: string }>;
+      responsive_issues?: Array<{ issue_kind: string; path: string; selector: string; occurrence_count: number; affected_sessions: number; min_viewport_width: number; max_viewport_width: number; worst_metric: number; metric_unit: string; summary: string }>;
     }> {
       return request(`projects/${projectId}/ux-diagnostics`, toParams({ since, until }));
     },

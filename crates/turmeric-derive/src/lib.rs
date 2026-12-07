@@ -23,8 +23,8 @@ pub use compare::{
 };
 pub use dossier::{DossierEntry, KeyMoment, SessionDossier, build_dossier};
 pub use insights::{
-    DeadElementDiagnostic, FormDiagnostic, HydrationDiagnostic, ThirdPartyTaxEntry,
-    UxDiagnosticsReport, analyze_ux_diagnostics,
+    DeadElementDiagnostic, FormDiagnostic, HydrationDiagnostic, ResponsiveIssueDiagnostic,
+    ThirdPartyTaxEntry, UxDiagnosticsReport, analyze_ux_diagnostics,
 };
 pub use patterns::{PatternCluster, cluster_messages, normalize_template};
 pub use repro::{HarEntry, HarLog, ReproAction, ReproBundle, build_repro_bundle};

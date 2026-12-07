@@ -389,6 +389,7 @@ fn is_frustration_event(event: &str) -> bool {
             | "$excessive_scroll"
             | "$field_thrash"
             | "$back_and_forth"
+            | "$responsive_issue"
     )
 }
 
@@ -527,6 +528,16 @@ fn format_event_headline(event: &str, props: &Value) -> String {
         "$mouse_thrash" => "Mouse thrash",
         "$excessive_scroll" => "Excessive scroll",
         "$back_and_forth" => "Back-and-forth navigation",
+        "$responsive_issue" => match props.get("$issue_kind").and_then(Value::as_str) {
+            Some("horizontal_overflow") => "Horizontal overflow",
+            Some("chrome_crowding") => "Sticky/fixed chrome crowding",
+            Some("small_tap_target") => "Undersized tap target",
+            Some("crowded_tap_targets") => "Crowded tap targets",
+            Some("pinch_zoom") => "Pinch-to-zoom",
+            Some("input_auto_zoom") => "Input auto-zoom (<16px)",
+            Some("keyboard_occlusion") => "Virtual keyboard occluded input",
+            _ => "Responsive issue",
+        },
         other => other,
     };
 
