@@ -1047,6 +1047,63 @@ fn collect_dom_nodes(
     ret
 }
 
+async fn load_index_seq(
+    reader: &turmeric_chaccess::ReadCapability,
+    project: &str,
+    session_id: &str,
+    seq: u64,
+) -> Result<Vec<IndexRow>, Problem> {
+    let projection = if reader.is_restricted() {
+        "seq, chunk, asset_refs"
+    } else {
+        "seq, arrayElement(splitByChar('/', object_key), -1) AS chunk, asset_refs"
+    };
+    let sql = format!(
+        "SELECT {projection} FROM {} \
+         WHERE project_id = ? AND session_id = ? AND seq = ? \
+         ORDER BY chunk LIMIT 16",
+        reader.sources().replay
+    );
+    reader
+        .client()
+        .query(&sql)
+        .bind(project)
+        .bind(session_id)
+        .bind(seq)
+        .fetch_all::<IndexRow>()
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "api: replay index seq query failed");
+            Problem::internal()
+        })
+}
+
+async fn count_index_chunks(
+    reader: &turmeric_chaccess::ReadCapability,
+    project: &str,
+    session_id: &str,
+) -> Result<u64, Problem> {
+    #[derive(Deserialize, Row)]
+    struct CountRow {
+        cnt: u64,
+    }
+    let row = reader
+        .client()
+        .query(&format!(
+            "SELECT count() AS cnt FROM {} WHERE project_id = ? AND session_id = ?",
+            reader.sources().replay
+        ))
+        .bind(project)
+        .bind(session_id)
+        .fetch_optional::<CountRow>()
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "api: replay index count query failed");
+            Problem::internal()
+        })?;
+    Ok(row.map_or(0, |r| r.cnt))
+}
+
 /// Decrypts and inspects a session's encrypted rrweb replay chunks through
 /// [`ReadCapability`] (refusing hidden session IDs and revalidating access
 /// before returning), producing a compact PII-scrubbed `summary`, `timeline`,
@@ -1071,12 +1128,12 @@ pub(crate) async fn inspect_session_replay(
     let reader = state.read_capability(&project, principal).await?;
     refuse_hidden_session(&reader)?;
 
-    let all_rows = load_index(&reader, &project.ch_project_id, session_id, None).await?;
-    if all_rows.is_empty() {
+    let total_chunks_indexed =
+        count_index_chunks(&reader, &project.ch_project_id, session_id).await?;
+    if total_chunks_indexed == 0 {
         return Err(missing());
     }
     let gaps = load_gaps(&reader, &project.ch_project_id, session_id).await?;
-    let total_chunks_indexed = all_rows.len();
     let max_chunks = params.max_chunks.unwrap_or(8).clamp(1, 24);
     let max_items = params.max_items.unwrap_or(100).clamp(1, 300);
     let max_bytes = params
@@ -1085,12 +1142,13 @@ pub(crate) async fn inspect_session_replay(
         .clamp(1024, 128 * 1024);
 
     let selected_rows: Vec<IndexRow> = if let Some(target_seq) = params.chunk_seq {
-        all_rows
-            .into_iter()
-            .filter(|r| r.seq == target_seq)
-            .collect()
+        load_index_seq(&reader, &project.ch_project_id, session_id, target_seq).await?
     } else {
-        all_rows.into_iter().take(max_chunks).collect()
+        load_index(&reader, &project.ch_project_id, session_id, None)
+            .await?
+            .into_iter()
+            .take(max_chunks)
+            .collect()
     };
     if selected_rows.is_empty() {
         return Err(Problem::not_found_detail(
