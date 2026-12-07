@@ -222,6 +222,8 @@ async fn seed(admin: &Client, project_id: &str, label: &str) {
             },
             loaf_scripts: Vec::new(),
             profile: None,
+            url: String::new(),
+            release: String::new(),
         }],
     };
     turmeric_store::capture::insert_vitals(admin, &vitals, &token(), DAYS)

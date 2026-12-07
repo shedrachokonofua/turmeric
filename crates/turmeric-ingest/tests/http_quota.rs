@@ -264,6 +264,7 @@ fn state(
                 max_raw_bytes: 64 * 1024,
                 max_decompressed_bytes: 256 * 1024,
                 asset_min_bytes: 1024,
+                max_json_depth: turmeric_ingest::replay::DEFAULT_MAX_JSON_DEPTH,
             },
             active: turmeric_protocol::replay_crypto::Kek {
                 kid: "rk1".into(),

@@ -168,3 +168,50 @@ test("capture rollover and flush persist without bypassing scheduled retry backo
   await delivery.flush();
   expect(posts).toHaveLength(2);
 });
+
+test("large gzippable FullSnapshot (>512 KiB uncompressed) is uploaded with contiguous seqs", async () => {
+  const outbox = await openReplayOutbox("p", new IDBFactory());
+  const posts: Array<{ url: string; bodyLen: number; chunk: ReplayChunk }> = [];
+  const delivery = createReplayDelivery({ outbox, tokens: createTokens({ initial: "legacy" }), ingestUrl: "https://ingest.test",
+    worker: () => null,
+    fetch: async (url, init) => {
+      const gzip = typeof init.body !== "string";
+      const bodyLen = gzip ? (init.body as ArrayBuffer).byteLength : new TextEncoder().encode(String(init.body)).length;
+      const json = gzip
+        ? await new Response(new Blob([init.body as ArrayBuffer]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
+        : String(init.body);
+      posts.push({ url, bodyLen, chunk: JSON.parse(json) });
+      return new Response(null, { status: 200 });
+    } });
+  await delivery.beginSession("s");
+  await delivery.append({ type: 4, timestamp: 1790000000000, data: { href: "https://app.test/", width: 1440, height: 963 } });
+  // Highly compressible DOM snapshot exceeding 512 KiB uncompressed JSON.
+  await delivery.append({ type: 2, timestamp: 1790000000001, data: { node: "<div>hello</div>".repeat(40_000) } });
+  await delivery.flush();
+  expect(posts.map(p => p.chunk.seq)).toEqual([0, 1]);
+  expect(posts[0]!.chunk.events.map(e => e.type)).toEqual([4]);
+  expect(posts[1]!.chunk.events.map(e => e.type)).toEqual([2]);
+  expect(posts[1]!.url).toContain("c=gzip");
+  expect(posts[1]!.bodyLen).toBeLessThan(512 * 1024);
+});
+
+test("indivisible event over maxDecompressedBytes is dropped without burning a seq number", async () => {
+  const outbox = await openReplayOutbox("p", new IDBFactory());
+  const posts: ReplayChunk[] = [];
+  const delivery = createReplayDelivery({ outbox, tokens: createTokens({ initial: "legacy" }), ingestUrl: "https://ingest.test",
+    maxRawBytes: 2048, maxDecompressedBytes: 4096, worker: () => null,
+    fetch: async (_url, init) => {
+      const json = typeof init.body === "string" ? init.body
+        : await new Response(new Blob([init.body as ArrayBuffer]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+      posts.push(JSON.parse(json));
+      return new Response(null, { status: 200 });
+    } });
+  await delivery.beginSession("s");
+  await delivery.append({ type: 4, timestamp: 1790000000000, data: { href: "https://app.test/" } });
+  // Exceeds maxDecompressedBytes (4096) -> must be dropped without allocating seq 1.
+  await delivery.append({ type: 2, timestamp: 1790000000001, data: { huge: "x".repeat(5000) } });
+  await delivery.flush();
+  await delivery.append({ type: 4, timestamp: 1790000060000, data: { href: "https://app.test/" } });
+  await delivery.flush();
+  expect(posts.map(c => c.seq)).toEqual([0, 1]);
+});

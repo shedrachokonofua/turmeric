@@ -1891,6 +1891,80 @@ struct ScrollBucketRow {
     sessions: u64,
 }
 
+fn heatmap_event_clause(kind: Option<&str>) -> &'static str {
+    match kind.unwrap_or("all") {
+        "rageclick" => " AND event = '$rageclick'",
+        "dead_click" => " AND event IN ('$dead_click', '$deadclick')",
+        "error_click" => " AND event IN ('$error_click', '$errorclick')",
+        "api_error_click" => " AND event = '$api_error_click'",
+        "slow_click" => " AND event = '$slow_click'",
+        "click" => {
+            " AND event = '$autocapture' AND JSONExtractString(properties, '$event_type') IN ('', 'click')"
+        }
+        _ => {
+            " AND ((event = '$autocapture' AND JSONExtractString(properties, '$event_type') IN ('', 'click')) \
+              OR event IN ('$rageclick', '$dead_click', '$deadclick', '$error_click', '$errorclick', '$api_error_click', '$slow_click'))"
+        }
+    }
+}
+
+fn heatmap_hotspots_sql(event_clause: &str, path_clause: &str) -> String {
+    // SDK click events carry `$elements` (chain of `{tag, id, classes, ...}`)
+    // and `$el_name` rather than a flat `$selector`. Prefer explicit `$selector`
+    // / `$element_selector` when present, otherwise synthesize a selector from
+    // `$elements[1]` (1-indexed in ClickHouse) and fall back to `$el_name`.
+    let first_el = "JSONExtractRaw(properties, '$elements', 1)";
+    let derived_selector = format!(
+        "concat(\
+            JSONExtractString({first_el}, 'tag'), \
+            if(JSONExtractString({first_el}, 'id') != '', concat('#', JSONExtractString({first_el}, 'id')), ''), \
+            if(length(JSONExtract({first_el}, 'classes', 'Array(String)')) > 0, \
+               concat('.', arrayStringConcat(arraySlice(JSONExtract({first_el}, 'classes', 'Array(String)'), 1, 3), '.')), \
+               '')\
+        )"
+    );
+    format!(
+        "SELECT \
+            coalesce(\
+                nullIf(JSONExtractString(properties, '$selector'), ''), \
+                nullIf(JSONExtractString(properties, '$element_selector'), ''), \
+                nullIf({derived_selector}, ''), \
+                JSONExtractString(properties, '$el_name')\
+            ) AS selector, \
+            any(coalesce(\
+                nullIf(JSONExtractString(properties, '$el_text'), ''), \
+                JSONExtractString(properties, '$el_name')\
+            )) AS el_text, \
+            event, \
+            count() AS clicks, \
+            uniqExact(session_id) AS sessions, \
+            ifNull(avg(JSONExtractFloat(properties, '$x')), 0.0) AS avg_x, \
+            ifNull(avg(JSONExtractFloat(properties, '$y')), 0.0) AS avg_y \
+         FROM turmeric.events \
+         WHERE project_id = ? \
+           AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?){event_clause}{path_clause} \
+         GROUP BY selector, event \
+         HAVING selector != '' \
+         ORDER BY clicks DESC LIMIT 100"
+    )
+}
+
+fn heatmap_scroll_sql(path_clause: &str) -> String {
+    // Browser SDK emits `$scroll_depth` (0-100%); keep `$scroll_depth_pct` as fallback.
+    format!(
+        "SELECT \
+            toUInt32(floor(if(JSONHas(properties, '$scroll_depth'), \
+                JSONExtractFloat(properties, '$scroll_depth'), \
+                JSONExtractFloat(properties, '$scroll_depth_pct')) / 10) * 10) AS bucket, \
+            uniqExact(session_id) AS sessions \
+         FROM turmeric.events \
+         WHERE project_id = ? AND event = '$pageleave' \
+           AND (JSONHas(properties, '$scroll_depth') OR JSONHas(properties, '$scroll_depth_pct')) \
+           AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?){path_clause} \
+         GROUP BY bucket ORDER BY bucket ASC"
+    )
+}
+
 pub(crate) async fn query_heatmaps(
     state: &AppState,
     principal: &Principal,
@@ -1905,31 +1979,9 @@ pub(crate) async fn query_heatmaps(
     } else {
         " AND (prop_pathname = ? OR JSONExtractString(properties, '$pathname') = ?)"
     };
-    let event_clause = match params.kind.as_deref().unwrap_or("all") {
-        "rageclick" => " AND event = '$rageclick'",
-        "dead_click" => " AND event = '$dead_click'",
-        "click" => " AND event = '$autocapture'",
-        _ => {
-            " AND event IN ('$autocapture', '$rageclick', '$dead_click', '$error_click', '$slow_click')"
-        }
-    };
+    let event_clause = heatmap_event_clause(params.kind.as_deref());
 
-    let sql = format!(
-        "SELECT \
-            JSONExtractString(properties, '$selector') AS selector, \
-            any(JSONExtractString(properties, '$el_text')) AS el_text, \
-            event, \
-            count() AS clicks, \
-            uniqExact(session_id) AS sessions, \
-            ifNull(avg(JSONExtractFloat(properties, '$x')), 0.0) AS avg_x, \
-            ifNull(avg(JSONExtractFloat(properties, '$y')), 0.0) AS avg_y \
-         FROM turmeric.events \
-         WHERE project_id = ? \
-           AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?){event_clause}{path_clause} \
-         GROUP BY selector, event \
-         HAVING selector != '' \
-         ORDER BY clicks DESC LIMIT 100"
-    );
+    let sql = heatmap_hotspots_sql(event_clause, path_clause);
     let mut q = reader
         .client()
         .query(&sql)
@@ -1944,16 +1996,7 @@ pub(crate) async fn query_heatmaps(
         .await
         .map_err(|e| map_ch_err("heatmap_hotspots", e))?;
 
-    let scroll_sql = format!(
-        "SELECT \
-            toUInt32(floor(JSONExtractFloat(properties, '$scroll_depth_pct') / 10) * 10) AS bucket, \
-            uniqExact(session_id) AS sessions \
-         FROM turmeric.events \
-         WHERE project_id = ? AND event = '$pageleave' \
-           AND JSONHas(properties, '$scroll_depth_pct') \
-           AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?){path_clause} \
-         GROUP BY bucket ORDER BY bucket ASC"
-    );
+    let scroll_sql = heatmap_scroll_sql(path_clause);
     let mut sq = reader
         .client()
         .query(&scroll_sql)
@@ -2203,4 +2246,28 @@ async fn get_ux_diagnostics(
     Ok(Json(
         query_ux_diagnostics(&state, &principal, project_id, &params).await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heatmap_sql_matches_browser_sdk_elements_and_scroll_depth() {
+        let all = heatmap_event_clause(None);
+        assert!(all.contains("$api_error_click"));
+        assert!(all.contains("$dead_click"));
+        assert!(all.contains("$slow_click"));
+        assert!(all.contains("$event_type"));
+
+        let hotspots = heatmap_hotspots_sql(all, "");
+        assert!(hotspots.contains("JSONExtractRaw(properties, '$elements', 1)"));
+        assert!(hotspots.contains("JSONExtractString(properties, '$el_name')"));
+        assert!(hotspots.contains("JSONExtractString(properties, '$selector')"));
+
+        let scroll = heatmap_scroll_sql("");
+        assert!(scroll.contains("JSONHas(properties, '$scroll_depth')"));
+        assert!(scroll.contains("JSONExtractFloat(properties, '$scroll_depth')"));
+        assert!(scroll.contains("$scroll_depth_pct"));
+    }
 }

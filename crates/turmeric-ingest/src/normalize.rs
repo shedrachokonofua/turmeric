@@ -453,6 +453,8 @@ fn normalize_vital(record: VitalRecord, ctx: &EventContext<'_>) -> Option<Ingest
         attribution: attribution_of(record.attribution),
         loaf_scripts: record.loaf_scripts.into_iter().map(script_of).collect(),
         profile: record.profile.as_deref().map(redact_url),
+        url: redact_url(&record.url),
+        release: record.release,
     })
 }
 
@@ -1192,7 +1194,9 @@ mod tests {
                         "duration": 2.0,
                         "forced_style_and_layout_duration": 0.5
                     }],
-                    "profile": "profiles/user@example.com"
+                    "profile": "profiles/user@example.com",
+                    "url": "https://app.example/threads/1?token=secret123",
+                    "release": "2026.12.07"
                 }]
             })),
             &claims(None),
@@ -1217,6 +1221,11 @@ mod tests {
         );
         assert_eq!(record.loaf_scripts[0].function, "onClick");
         assert_eq!(record.profile.as_deref(), Some("profiles/[REDACTED:email]"));
+        assert_eq!(
+            record.url,
+            "https://app.example/threads/1?token=[REDACTED:oauth]"
+        );
+        assert_eq!(record.release, "2026.12.07");
     }
 
     #[test]

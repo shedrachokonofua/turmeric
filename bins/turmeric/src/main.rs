@@ -1363,6 +1363,7 @@ fn ingest_settings(
                 max_raw_bytes: replay.max_raw_bytes,
                 max_decompressed_bytes: replay.max_decompressed_bytes,
                 asset_min_bytes: replay.asset_min_bytes,
+                max_json_depth: replay.max_json_depth,
             },
             active: replay.active()?,
             lookup: replay.keks.lookup(),

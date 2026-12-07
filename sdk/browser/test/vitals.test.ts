@@ -483,4 +483,22 @@ describe("lifecycle", () => {
     expect(reads).toBe(1);
     stopVitals();
   });
+
+  test("vital records include page url and release, and redactVitalRecord redacts url", async () => {
+    const { redactVitalRecord } = await import("../src/redact.ts");
+    const { options } = recordsOf();
+    const record = recordMetric(
+      {
+        ...options,
+        release: "2026.12.07",
+        url: () => "https://home.shdr.ch/threads/1?token=secret123&email=ada@example.com",
+      },
+      { name: "CLS", value: 0.04, rating: "good", navigationType: "navigate" },
+    );
+    expect(record).not.toBeNull();
+    expect(record!.url).toBe("https://home.shdr.ch/threads/1?token=secret123&email=ada@example.com");
+    expect(record!.release).toBe("2026.12.07");
+    const redacted = redactVitalRecord(record!);
+    expect(redacted.url).toBe("https://home.shdr.ch/threads/1?token=[REDACTED:oauth]&email=[REDACTED:email]");
+  });
 });

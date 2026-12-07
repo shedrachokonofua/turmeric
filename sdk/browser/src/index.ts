@@ -269,6 +269,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
         clock: () => number;
         uuid: () => string;
         maskAllText: boolean;
+        release: string;
       }) => unknown>(loaded, "installVitals");
       install?.({
         profiling: features.profiling,
@@ -286,6 +287,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
         clock,
         uuid: () => uuidv7(clock()),
         maskAllText: opts.maskAllText === true,
+        release: opts.release ?? "",
       });
     }).catch(() => {});
   } else {

@@ -301,5 +301,5 @@ export function redactErrorRecord(r: ErrorRecord): ErrorRecord {
 
 export function redactVitalRecord(r: VitalRecord): VitalRecord {
   const a = r.attribution;
-  return { ...r, attribution: { ...a, ...(a.resource_url != null && { resource_url: redactUrl(a.resource_url) }), element: textOr(a.element), interaction_target: textOr(a.interaction_target), largest_shift_target: textOr(a.largest_shift_target) }, loaf_scripts: r.loaf_scripts.map((s) => ({ ...s, source_url: redactUrl(s.source_url) })) };
+  return { ...r, ...(r.url !== undefined && { url: redactUrl(r.url) }), attribution: { ...a, ...(a.resource_url != null && { resource_url: redactUrl(a.resource_url) }), element: textOr(a.element), interaction_target: textOr(a.interaction_target), largest_shift_target: textOr(a.largest_shift_target) }, loaf_scripts: r.loaf_scripts.map((s) => ({ ...s, source_url: redactUrl(s.source_url) })) };
 }

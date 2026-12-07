@@ -47,6 +47,7 @@ const REPLAY_ACTIVE_KID_ENV: &str = "TURMERIC_REPLAY_ACTIVE_KID";
 /// the batch cap. The raw cap stays the batch cap: both ride the same body.
 const DEFAULT_REPLAY_MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_REPLAY_ASSET_MIN_BYTES: usize = 256;
+const DEFAULT_REPLAY_MAX_JSON_DEPTH: usize = turmeric_ingest::replay::DEFAULT_MAX_JSON_DEPTH;
 
 #[derive(Debug)]
 pub struct Config {
@@ -205,6 +206,7 @@ pub struct ReplayConfig {
     pub max_raw_bytes: usize,
     pub max_decompressed_bytes: usize,
     pub asset_min_bytes: usize,
+    pub max_json_depth: usize,
     pub keks: turmeric_protocol::replay::KekMap,
     pub active_kid: String,
 }
@@ -215,6 +217,7 @@ impl fmt::Debug for ReplayConfig {
             .field("max_raw_bytes", &self.max_raw_bytes)
             .field("max_decompressed_bytes", &self.max_decompressed_bytes)
             .field("asset_min_bytes", &self.asset_min_bytes)
+            .field("max_json_depth", &self.max_json_depth)
             .field("active_kid", &self.active_kid)
             .field("keks", &self.keks.keys().collect::<Vec<_>>())
             .finish()
@@ -258,6 +261,7 @@ struct RawReplay {
     max_raw_bytes: Option<usize>,
     max_decompressed_bytes: Option<usize>,
     asset_min_bytes: Option<usize>,
+    max_json_depth: Option<usize>,
     /// Skipped by serde: a `[replay]` table in a file cannot carry KEKs, and
     /// `apply_env` is the only writer.
     #[serde(skip)]
@@ -861,11 +865,15 @@ impl ReplayConfig {
             asset_min_bytes: raw
                 .asset_min_bytes
                 .unwrap_or(DEFAULT_REPLAY_ASSET_MIN_BYTES),
+            max_json_depth: raw.max_json_depth.unwrap_or(DEFAULT_REPLAY_MAX_JSON_DEPTH),
             keks: turmeric_protocol::replay::KekMap::new(keks),
             active_kid: active_kid.trim().to_owned(),
         };
         if config.max_raw_bytes == 0 || config.max_decompressed_bytes == 0 {
             return Err(invalid("replay caps must be at least 1 byte".into()));
+        }
+        if config.max_json_depth == 0 {
+            return Err(invalid("replay.max_json_depth must be at least 1".into()));
         }
         Ok(Some(config))
     }

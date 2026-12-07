@@ -89,6 +89,8 @@ export interface VitalsOptions {
   clock: () => number;
   uuid: () => string;
   maskAllText?: boolean;
+  release?: string;
+  url?: () => string;
   /** Test host. Production uses the page globals. */
   host?: Partial<VitalsHost>;
   /** Replaces the profile window timer. Production uses setTimeout. */
@@ -534,6 +536,8 @@ function buildRecord(options: VitalsOptions, input: EmitInput): VitalRecord | nu
     attribution: input.attribution,
     loaf_scripts: input.loaf_scripts,
     profile: input.profile ?? null,
+    url: options.url ? options.url() : (typeof location === "undefined" ? "" : location.href),
+    release: options.release ?? "",
   };
 }
 

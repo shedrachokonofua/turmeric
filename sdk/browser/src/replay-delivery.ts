@@ -31,8 +31,13 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   const fetchFn = opts.fetch ?? fetch;
   const schedule = opts.schedule ?? ((run, ms) => { setTimeout(() => void run(), ms); });
   const maxRaw = opts.maxRawBytes ?? 512 * 1024;
-  // Conservative plain-JSON chunks fit even when gzip is unavailable or expands.
-  const limit = Math.min(maxRaw - 1024, opts.maxDecompressedBytes ?? 8 * 1024 * 1024);
+  const maxDecompressed = opts.maxDecompressedBytes ?? 8 * 1024 * 1024;
+  // Multi-event chunks roll over under the plain-JSON wire cap so small chunks
+  // fit even without gzip. An indivisible event (e.g. a DOM FullSnapshot) may
+  // exceed maxRaw uncompressed when CompressionStream can gzip it under maxRaw.
+  const limit = Math.min(maxRaw > 1024 ? maxRaw - 1024 : maxRaw, maxDecompressed);
+  const maxDecompressedCap = maxDecompressed > 1024 ? maxDecompressed - 1024 : maxDecompressed;
+  const encoder = new TextEncoder();
   let session = "";
   let current: PendingReplay | null = null;
   let timer: number | NodeJS.Timeout | undefined;
@@ -156,9 +161,16 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         if (!session) throw new Error("replay session not selected");
         const copy: ReplayEvent = JSON.parse(JSON.stringify(event));
         const timestamp = new Date(copy.timestamp).toISOString();
+        const maxSingle = typeof CompressionStream === "function" ? maxDecompressedCap : limit;
+        // Validate single-event size before sealing current or allocating a seq
+        // so an oversize indivisible event can never burn a sequence number.
+        const probe: ReplayChunk = { session_id: session, seq: 99999999,
+          chunk_id: "00000000-0000-0000-0000-000000000000", first_ts: timestamp,
+          last_ts: timestamp, sent_at: timestamp, events: [copy] };
+        if (encoder.encode(JSON.stringify(probe)).length > maxSingle) return;
         if (current) {
           const candidate = { ...current.chunk, last_ts: timestamp, events: [...current.chunk.events, copy] };
-          if (new TextEncoder().encode(JSON.stringify(candidate)).length > limit) {
+          if (encoder.encode(JSON.stringify(candidate)).length > limit) {
             await seal();
             void drain();
           }
@@ -172,12 +184,16 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
           timer = setTimeout(() => { void queue(seal).then(drain); }, opts.chunkIntervalMs ?? 5000);
         }
         const candidate = { ...current.chunk, last_ts: timestamp, events: [...current.chunk.events, copy] };
-        if (new TextEncoder().encode(JSON.stringify(candidate)).length > limit) {
-          // An indivisible rrweb event cannot satisfy the wire cap. Do not send an invalid chunk.
+        const bytes = encoder.encode(JSON.stringify(candidate)).length;
+        if (bytes > maxSingle) {
           if (current.chunk.events.length === 0) { current = null; clearTimeout(timer); }
           return;
         }
         current.chunk = candidate;
+        if (bytes > limit) {
+          await seal();
+          void drain();
+        }
       });
     },
     async flush() { await queue(seal); await drain(); },

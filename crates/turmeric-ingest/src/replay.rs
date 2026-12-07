@@ -22,12 +22,20 @@ use crate::pipeline::{self, KeyLookup, Limits, ProjectIdentity, Rejection};
 /// malformed even when both ends sit inside the 25 h horizon.
 const SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
 
-/// Replay byte caps; JSON depth and body timeout use the batch settings.
+/// Default JSON nesting depth for replay chunks. An rrweb DOM FullSnapshot
+/// adds two JSON levels (`childNodes` array + node object) per DOM element, so
+/// the flat-event batch default (32) rejects real pages deeper than ~13 nodes.
+/// 120 stays safely under `serde_json`'s default 128 recursion limit while
+/// allowing ~57 levels of DOM nesting.
+pub const DEFAULT_MAX_JSON_DEPTH: usize = 120;
+
+/// Replay byte and depth caps; body timeout uses the batch setting.
 #[derive(Debug, Clone)]
 pub struct ReplayLimits {
     pub max_raw_bytes: usize,
     pub max_decompressed_bytes: usize,
     pub asset_min_bytes: usize,
+    pub max_json_depth: usize,
 }
 
 /// One chunk as the handler read it.
@@ -112,7 +120,7 @@ struct RawChunk {
 
 /// Runs the acceptance rules. Storage and NATS happen after this returns.
 pub fn accept(
-    limits: &Limits,
+    _limits: &Limits,
     project: &ProjectIdentity,
     replay: &ReplayLimits,
     keys: &KeyLookup,
@@ -138,7 +146,7 @@ pub fn accept(
         }
         body.to_vec()
     };
-    if pipeline::json_depth_exceeds(&json, limits.max_json_depth) {
+    if pipeline::json_depth_exceeds(&json, replay.max_json_depth) {
         return Err(reject(Rejection::TooDeep));
     }
     let chunk: RawChunk = serde_json::from_slice(&json).map_err(|_| ChunkRejection::Malformed)?;
@@ -260,6 +268,7 @@ mod tests {
             max_raw_bytes: 256,
             max_decompressed_bytes: 512,
             asset_min_bytes: 32,
+            max_json_depth: DEFAULT_MAX_JSON_DEPTH,
         }
     }
 
@@ -574,5 +583,33 @@ mod tests {
             run_with("0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e03", t1, t2, later, later).unwrap();
         assert_eq!(retried.logical_first_ts, accepted_skew.logical_first_ts);
         assert_eq!(retried.logical_last_ts, accepted_skew.logical_last_ts);
+    }
+
+    #[test]
+    fn deep_dom_full_snapshot_is_accepted_under_replay_depth_cap() {
+        let mut wide = replay_limits();
+        wide.max_raw_bytes = 256 * 1024;
+        wide.max_decompressed_bytes = 256 * 1024;
+        // 25 nested DOM elements -> JSON depth = 5 + 2*25 + 1 = 56 (> flat batch cap 32, <= 120).
+        let mut node = serde_json::json!({ "tagName": "p", "attributes": { "class": "leaf" }, "childNodes": [] });
+        for i in 0..25 {
+            node = serde_json::json!({ "tagName": "div", "id": i, "childNodes": [node] });
+        }
+        let json = body(
+            "s1",
+            serde_json::json!([{ "type": 2, "data": { "node": node }, "timestamp": 1792454400000i64 }]),
+        );
+        assert!(pipeline::json_depth_exceeds(&json, 32));
+        assert!(!pipeline::json_depth_exceeds(&json, wide.max_json_depth));
+        let accepted = run(&json, false, &wide).expect("deep DOM snapshot should be accepted");
+        assert_eq!(accepted.seq, 3);
+
+        // Exceeding replay.max_json_depth still fails closed with json_too_deep.
+        let mut shallow = wide.clone();
+        shallow.max_json_depth = 20;
+        assert_eq!(
+            run(&json, false, &shallow).unwrap_err().error_key(),
+            "json_too_deep"
+        );
     }
 }

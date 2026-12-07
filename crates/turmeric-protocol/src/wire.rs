@@ -182,6 +182,12 @@ pub struct VitalRecord {
     pub loaf_scripts: Vec<LoafScript>,
     /// Reference to a JS self-profile, or null when none was taken.
     pub profile: Option<String>,
+    /// Page URL where the vital was measured (redacted).
+    #[serde(default)]
+    pub url: String,
+    /// Application release identifier.
+    #[serde(default)]
+    pub release: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

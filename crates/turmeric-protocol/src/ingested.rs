@@ -177,6 +177,10 @@ pub struct IngestedVitalRecord {
     pub attribution: IngestedAttribution,
     pub loaf_scripts: Vec<IngestedLoafScript>,
     pub profile: Option<String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub release: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

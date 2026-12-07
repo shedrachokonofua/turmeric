@@ -334,11 +334,19 @@ export interface VitalRecord {
    */
   profile?: string | null;
   rating?: VitalRating | null;
+  /**
+   * Application release identifier.
+   */
+  release?: string;
   session_id: string;
   /**
    * RFC 3339 UTC with milliseconds, from the client clock at capture time.
    */
   ts: string;
+  /**
+   * Page URL where the vital was measured (redacted).
+   */
+  url?: string;
   /**
    * UUID of the record, unique within the project.
    */

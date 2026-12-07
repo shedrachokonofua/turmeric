@@ -927,12 +927,22 @@
             }
           ]
         },
+        "release": {
+          "description": "Application release identifier.",
+          "type": "string",
+          "default": ""
+        },
         "session_id": {
           "type": "string"
         },
         "ts": {
           "description": "RFC 3339 UTC with milliseconds, from the client clock at capture time.",
           "type": "string"
+        },
+        "url": {
+          "description": "Page URL where the vital was measured (redacted).",
+          "type": "string",
+          "default": ""
         },
         "uuid": {
           "description": "UUID of the record, unique within the project.",

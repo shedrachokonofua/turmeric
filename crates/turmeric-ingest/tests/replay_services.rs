@@ -164,6 +164,7 @@ fn state(
                 max_raw_bytes: 1024,
                 max_decompressed_bytes: 4096,
                 asset_min_bytes: 256,
+                max_json_depth: turmeric_ingest::replay::DEFAULT_MAX_JSON_DEPTH,
             },
             active: Kek {
                 kid: "rk1".into(),
@@ -619,6 +620,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         max_raw_bytes: 4096,
         max_decompressed_bytes: 4096,
         asset_min_bytes: 256,
+        max_json_depth: turmeric_ingest::replay::DEFAULT_MAX_JSON_DEPTH,
     };
     let keys = |kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec());
     let accept = |session: &str, id, css: &str| {
@@ -1030,6 +1032,7 @@ async fn concurrent_publication_after_eviction_is_serialized() {
         max_raw_bytes: 4096,
         max_decompressed_bytes: 4096,
         asset_min_bytes: 256,
+        max_json_depth: turmeric_ingest::replay::DEFAULT_MAX_JSON_DEPTH,
     };
     let id = Uuid::new_v4();
     let css = "z".repeat(300);
@@ -1219,6 +1222,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         max_raw_bytes: 64 * 1024,
         max_decompressed_bytes: 256 * 1024,
         asset_min_bytes: 1024,
+        max_json_depth: turmeric_ingest::replay::DEFAULT_MAX_JSON_DEPTH,
     };
     let css = "x".repeat(1200);
     // The fingerprint covers the logical chunk and its client timestamps. One

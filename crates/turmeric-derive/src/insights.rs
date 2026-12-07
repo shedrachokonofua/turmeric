@@ -102,16 +102,88 @@ fn event_path(ev: &DebugEvent) -> String {
     extract_path(event_url(ev))
 }
 
-fn event_selector(ev: &DebugEvent) -> &str {
-    prop_str(
+fn format_element_selector(el: &serde_json::Value) -> String {
+    let tag = el.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    if tag.is_empty() {
+        return String::new();
+    }
+    let mut out = tag.to_string();
+    if let Some(id) = el
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        out.push('#');
+        out.push_str(id);
+    }
+    if let Some(classes) = el.get("classes").and_then(|v| v.as_array()) {
+        for class in classes
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .take(3)
+        {
+            out.push('.');
+            out.push_str(class);
+        }
+    }
+    out
+}
+
+fn event_selector(ev: &DebugEvent) -> String {
+    let explicit = prop_str(
         ev,
         &[
             "$element_selector",
+            "$selector",
             "selector",
             "$el_selector",
             "element_selector",
         ],
-    )
+    );
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if let Some(first) = ev
+        .properties
+        .get("$elements")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    {
+        let derived = format_element_selector(first);
+        if !derived.is_empty() {
+            return derived;
+        }
+    }
+    prop_str(ev, &["$el_name"]).to_string()
+}
+
+fn enclosing_form_selector(ev: &DebugEvent) -> Option<String> {
+    let elements = ev.properties.get("$elements")?.as_array()?;
+    for el in elements {
+        if el.get("tag").and_then(|v| v.as_str()) == Some("form") {
+            let sel = format_element_selector(el);
+            if !sel.is_empty() {
+                return Some(sel);
+            }
+        }
+    }
+    None
+}
+
+fn has_form_or_field_element(ev: &DebugEvent) -> bool {
+    let Some(elements) = ev.properties.get("$elements").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let target_is_field = elements
+        .first()
+        .and_then(|el| el.get("tag"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|tag| matches!(tag, "form" | "input" | "select" | "textarea"));
+    target_is_field
+        || elements
+            .iter()
+            .any(|el| el.get("tag").and_then(|v| v.as_str()) == Some("form"))
 }
 
 fn extract_host(url: &str) -> Option<String> {
@@ -171,24 +243,32 @@ fn compute_form_analytics(events: &[DebugEvent], errors: &[DebugError]) -> Vec<F
     let mut forms: BTreeMap<(String, String), FormAcc> = BTreeMap::new();
     for ev in events {
         let name = ev.event.as_str();
+        let event_type = prop_str(ev, &["$event_type"]);
         let selector_raw = event_selector(ev);
-        let is_submit = name == "$form_submit" || name == "submit";
+        let form_sel = enclosing_form_selector(ev);
+        let is_submit = name == "$form_submit"
+            || name == "submit"
+            || (name == "$autocapture" && event_type == "submit");
         let is_field = name == "$input"
             || name == "$change"
             || name == "$focus"
             || name == "$form_start"
             || (name == "$autocapture"
-                && (selector_raw.contains("form")
+                && (event_type == "change"
+                    || has_form_or_field_element(ev)
+                    || selector_raw.contains("form")
                     || selector_raw.contains("input")
                     || selector_raw.contains("select")
                     || selector_raw.contains("textarea")));
         if !is_submit && !is_field {
             continue;
         }
-        let selector = if selector_raw.is_empty() {
+        let selector = if let Some(form) = form_sel {
+            form
+        } else if selector_raw.is_empty() {
             "form".to_string()
         } else {
-            selector_raw.to_string()
+            selector_raw
         };
         let path = event_path(ev);
         let entry = forms.entry((selector, path)).or_insert_with(|| FormAcc {
@@ -334,21 +414,28 @@ fn compute_dead_elements(events: &[DebugEvent]) -> Vec<DeadElementDiagnostic> {
     for ev in events {
         let is_frustrated = matches!(
             ev.event.as_str(),
-            "$rageclick" | "$deadclick" | "$errorclick"
+            "$rageclick"
+                | "$dead_click"
+                | "$deadclick"
+                | "$error_click"
+                | "$errorclick"
+                | "$api_error_click"
+                | "$slow_click"
         );
-        let is_click = is_frustrated || ev.event == "$autocapture" || ev.event == "$click";
+        let event_type = prop_str(ev, &["$event_type"]);
+        let is_click = is_frustrated
+            || ev.event == "$click"
+            || (ev.event == "$autocapture" && matches!(event_type, "" | "click"));
         let selector = event_selector(ev);
         if !is_click || selector.is_empty() {
             continue;
         }
         let path = event_path(ev);
-        let acc = by_elem
-            .entry((selector.to_string(), path))
-            .or_insert_with(|| ElemAcc {
-                total_clicks: 0,
-                frustrated: 0,
-                sessions: BTreeSet::new(),
-            });
+        let acc = by_elem.entry((selector, path)).or_insert_with(|| ElemAcc {
+            total_clicks: 0,
+            frustrated: 0,
+            sessions: BTreeSet::new(),
+        });
         acc.total_clicks += 1;
         if is_frustrated {
             acc.frustrated += 1;
@@ -584,5 +671,129 @@ mod tests {
 
         assert_eq!(report.hydration_mismatches.len(), 1);
         assert_eq!(report.hydration_mismatches[0].route, "/settings");
+    }
+
+    #[test]
+    fn analyzes_browser_sdk_elements_forms_and_frustration_events() {
+        let now = Utc::now();
+        let composer_elements = json!([
+            { "tag": "button", "id": null, "classes": ["send", "svelte-ucw0c8"], "attributes": { "aria-label": "Send", "type": "submit" } },
+            { "tag": "form", "id": null, "classes": ["composer", "svelte-ucw0c8"], "attributes": {} },
+            { "tag": "body", "id": null, "classes": [], "attributes": {} }
+        ]);
+        let textarea_elements = json!([
+            { "tag": "textarea", "id": null, "classes": ["svelte-ucw0c8"], "attributes": {} },
+            { "tag": "form", "id": null, "classes": ["composer", "svelte-ucw0c8"], "attributes": {} }
+        ]);
+        let form_elements = json!([
+            { "tag": "form", "id": null, "classes": ["composer", "svelte-ucw0c8"], "attributes": {} }
+        ]);
+        let events = vec![
+            DebugEvent {
+                uuid: Uuid::from_u128(10),
+                event: "$autocapture".into(),
+                distinct_id: "u1".into(),
+                session_id: "s1".into(),
+                ts: now,
+                properties: json!({
+                    "$current_url": "https://home.shdr.ch/threads/1",
+                    "$pathname": "/threads/1",
+                    "$event_type": "change",
+                    "$el_name": "Reply",
+                    "$elements": textarea_elements
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+            DebugEvent {
+                uuid: Uuid::from_u128(11),
+                event: "$autocapture".into(),
+                distinct_id: "u1".into(),
+                session_id: "s1".into(),
+                ts: now,
+                properties: json!({
+                    "$current_url": "https://home.shdr.ch/threads/1",
+                    "$pathname": "/threads/1",
+                    "$event_type": "submit",
+                    "$elements": form_elements
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+            DebugEvent {
+                uuid: Uuid::from_u128(12),
+                event: "$autocapture".into(),
+                distinct_id: "u2".into(),
+                session_id: "s2".into(),
+                ts: now,
+                properties: json!({
+                    "$current_url": "https://home.shdr.ch/threads/1",
+                    "$pathname": "/threads/1",
+                    "$event_type": "click",
+                    "$el_name": "Send",
+                    "$elements": composer_elements
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+            DebugEvent {
+                uuid: Uuid::from_u128(13),
+                event: "$api_error_click".into(),
+                distinct_id: "u2".into(),
+                session_id: "s2".into(),
+                ts: now,
+                properties: json!({
+                    "$current_url": "https://home.shdr.ch/threads/1",
+                    "$pathname": "/threads/1",
+                    "$el_name": "Send",
+                    "$elements": composer_elements
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+            DebugEvent {
+                uuid: Uuid::from_u128(14),
+                event: "$dead_click".into(),
+                distinct_id: "u2".into(),
+                session_id: "s2".into(),
+                ts: now,
+                properties: json!({
+                    "$current_url": "https://home.shdr.ch/threads/1",
+                    "$pathname": "/threads/1",
+                    "$el_name": "Broken",
+                    "$elements": [{ "tag": "p", "id": null, "classes": [] }]
+                }),
+                release: String::new(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            },
+        ];
+
+        let report = analyze_ux_diagnostics(&events, &[], &[], &[]);
+        assert_eq!(report.forms.len(), 1);
+        assert_eq!(report.forms[0].form_selector, "form.composer.svelte-ucw0c8");
+        assert_eq!(report.forms[0].sessions_started, 2);
+        assert_eq!(report.forms[0].sessions_submitted, 1);
+        assert_eq!(report.forms[0].completion_rate, 0.5);
+
+        assert_eq!(report.dead_or_frustrating_elements.len(), 2);
+        let send = report
+            .dead_or_frustrating_elements
+            .iter()
+            .find(|e| e.selector == "button.send.svelte-ucw0c8")
+            .expect("send button diagnosed");
+        assert_eq!(send.total_clicks, 2);
+        assert_eq!(send.frustrated_clicks, 1);
+        assert_eq!(send.frustration_rate, 0.5);
+        let dead_p = report
+            .dead_or_frustrating_elements
+            .iter()
+            .find(|e| e.selector == "p")
+            .expect("dead_click p diagnosed");
+        assert_eq!(dead_p.frustrated_clicks, 1);
     }
 }

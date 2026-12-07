@@ -71,7 +71,7 @@ stores one object and one index row.
 | --- | --- | --- |
 | Raw body | `[replay] max_raw_bytes`, defaulting to `[ingest] max_raw_bytes` (512 KiB) | `413 body_too_large` |
 | Decompressed JSON | `[replay] max_decompressed_bytes` (8 MiB) | `413 body_too_large` |
-| JSON depth | `[ingest] max_json_depth` (32) | `413 json_too_deep` |
+| JSON depth | `[replay] max_json_depth` (120) | `413 json_too_deep` |
 | Body read | `[ingest] body_timeout_ms` (10 s) | `408` |
 
 The batch route's process-wide eight-request lifecycle gate does not apply to

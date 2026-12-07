@@ -45,6 +45,7 @@ capture_row!(ErrorRow {
 capture_row!(VitalRow {
     name: &'a str, value: f64, rating: &'a str, navigation_type: &'a str,
     attribution: String, loaf_scripts: String, profile_ref: &'a str,
+    url: &'a str, release: &'a str,
 });
 
 fn expiry(ts: DateTime<Utc>, days: u32) -> Result<DateTime<Utc>> {
@@ -164,6 +165,8 @@ fn vital_row<'a>(
         attribution: serde_json::to_string(&r.attribution)?,
         loaf_scripts: serde_json::to_string(&r.loaf_scripts)?,
         profile_ref: r.profile.as_deref().unwrap_or_default(),
+        url: &r.url,
+        release: &r.release,
     })
 }
 
@@ -427,10 +430,16 @@ mod tests {
         let row = vital_row(&batch, &batch.records[0], 365).unwrap();
         assert_eq!(row.value, 2500.0);
         assert_eq!(row.profile_ref, "profiles/session/1");
+        assert_eq!(row.url, "https://app.test/home");
+        assert_eq!(row.release, "1.2.3");
         assert_eq!(
             serde_json::from_str::<Value>(&row.attribution).unwrap()["element"],
             "#hero"
         );
+        // Older NATS messages without url/release default cleanly to empty strings.
+        let legacy = vital_row(&batch, &batch.records[2], 365).unwrap();
+        assert_eq!(legacy.url, "");
+        assert_eq!(legacy.release, "");
     }
 
     #[test]

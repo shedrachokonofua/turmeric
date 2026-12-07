@@ -170,6 +170,7 @@ fn accepted(
             max_raw_bytes: 4096,
             max_decompressed_bytes: 4096,
             asset_min_bytes: 256,
+            max_json_depth: replay::DEFAULT_MAX_JSON_DEPTH,
         },
         &|kid| (kid == "k1").then(|| SIGNING_KEY.to_vec()),
         ChunkRequest {

@@ -220,6 +220,8 @@ fn vitals(project: &str, day: NaiveDate) -> IngestedVitals {
             },
             loaf_scripts: vec![],
             profile: None,
+            url: String::new(),
+            release: String::new(),
         }],
     }
 }
