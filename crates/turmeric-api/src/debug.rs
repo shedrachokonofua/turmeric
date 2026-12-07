@@ -1589,13 +1589,13 @@ async fn list_people(
     Ok(Json(json!({ "people": people })))
 }
 
-async fn get_person(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    path: Result<Path<(Uuid, String)>, PathRejection>,
-) -> Result<Json<Value>, Problem> {
-    let (project_id, distinct_id) = parse_uuid_str(path)?;
-    let (project, reader) = resolve_unrestricted_reader(&state, &principal, project_id).await?;
+pub(crate) async fn query_person(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+    distinct_id: &str,
+) -> Result<Value, Problem> {
+    let (project, reader) = resolve_unrestricted_reader(state, principal, project_id).await?;
 
     let row: Option<PersonRow> = reader
         .client()
@@ -1612,21 +1612,21 @@ async fn get_person(
              GROUP BY distinct_id LIMIT 1",
         )
         .bind(&project.ch_project_id)
-        .bind(&distinct_id)
+        .bind(distinct_id)
         .fetch_optional()
         .await
         .map_err(|e| map_ch_err("get_person", e))?;
     let Some(r) = row else {
         return Err(Problem::not_found());
     };
-    state.revalidate_read(&project, &principal, &reader).await?;
+    state.revalidate_read(&project, principal, &reader).await?;
 
     let sessions = query_sessions(
-        &state,
-        &principal,
+        state,
+        principal,
         project_id,
         &SessionsFilter {
-            distinct_id: Some(distinct_id.clone()),
+            distinct_id: Some(distinct_id.to_owned()),
             since: Some((Utc::now() - Duration::days(30)).to_rfc3339()),
             limit: Some(25),
             ..Default::default()
@@ -1643,7 +1643,17 @@ async fn get_person(
         first_seen: DateTime::from_timestamp_millis(r.first_seen_ms).unwrap_or(now),
         last_seen: DateTime::from_timestamp_millis(r.last_seen_ms).unwrap_or(now),
     };
-    Ok(Json(json!({ "person": person, "sessions": sessions })))
+    Ok(json!({ "person": person, "sessions": sessions }))
+}
+
+async fn get_person(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(Uuid, String)>, PathRejection>,
+) -> Result<Json<Value>, Problem> {
+    let (project_id, distinct_id) = parse_uuid_str(path)?;
+    let payload = query_person(&state, &principal, project_id, &distinct_id).await?;
+    Ok(Json(payload))
 }
 
 // ============================================================================

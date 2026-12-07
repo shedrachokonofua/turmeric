@@ -58,6 +58,41 @@ asset_min_bytes = {{ .Values.config.replay.assetMinBytes | int }}
 
 [api]
 listen = "0.0.0.0:8082"
+{{- if and .Values.config.api .Values.config.api.jwtIssuers }}
+{{- range .Values.config.api.jwtIssuers }}
+
+[[api.jwt_issuers]]
+issuer = {{ required "config.api.jwtIssuers[].issuer is required" .issuer | toJson }}
+audience = {{ required "config.api.jwtIssuers[].audience is required" .audience | toJson }}
+kind = {{ required "config.api.jwtIssuers[].kind is required" .kind | toJson }}
+{{- with .clients }}
+clients = {{ . | toJson }}
+{{- end }}
+{{- with .catalogServiceAccounts }}
+catalog_service_accounts = {{ . | toJson }}
+{{- end }}
+{{- with .orgs }}
+orgs = {{ . | toJson }}
+{{- end }}
+{{- with .defaultRole }}
+default_role = {{ . | toJson }}
+{{- end }}
+{{- with .defaultScopes }}
+default_scopes = {{ . | toJson }}
+{{- end }}
+{{- range $agent, $grant := .agentGrants }}
+
+[api.jwt_issuers.agent_grants.{{ $agent | toJson }}]
+role = {{ required "config.api.jwtIssuers[].agentGrants[].role is required" $grant.role | toJson }}
+{{- with $grant.scopes }}
+scopes = {{ . | toJson }}
+{{- end }}
+{{- with $grant.orgs }}
+orgs = {{ . | toJson }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{- define "turmeric.container" -}}

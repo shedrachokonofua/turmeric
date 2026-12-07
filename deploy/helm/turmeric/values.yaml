@@ -50,6 +50,8 @@ config:
   clickhouse:
     url: ""
     user: default
+  api:
+    jwtIssuers: []
   ingest:
     # Downgrade fence (spec §7 step 4). Turn off to let an older release run
     # after the claims of probing replicas have expired.

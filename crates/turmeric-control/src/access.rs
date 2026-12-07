@@ -486,19 +486,14 @@ impl Control {
         project: Uuid,
     ) -> Result<EffectiveAccess> {
         crate::require_project(principal, project)?;
-        let subject = principal
-            .actor
-            .access_subject()
-            .ok_or(Error::Unauthorized)?;
 
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
         let org = project_org_read(&mut tx, project).await?;
-        if principal.org != org {
-            return Err(Error::NotFound("project"));
-        }
+        let scoped = principal.for_org(org).ok_or(Error::NotFound("project"))?;
+        let subject = scoped.actor.access_subject().ok_or(Error::Unauthorized)?;
         let access = resolve_subject_in_snapshot(&mut tx, project, org, subject).await?;
         tx.commit().await?;
         Ok(access)

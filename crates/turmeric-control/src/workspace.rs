@@ -996,13 +996,7 @@ impl Control {
         } else {
             Scope::ALL.to_vec()
         };
-        Ok(Principal {
-            org,
-            actor,
-            role,
-            scopes,
-            project: None,
-        })
+        Ok(Principal::single_org(org, actor, role, scopes, None))
     }
 
     pub async fn delete_oidc_session(&self, raw_token: &str) -> Result<()> {

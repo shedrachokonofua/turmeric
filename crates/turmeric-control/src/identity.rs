@@ -156,6 +156,10 @@ pub enum Actor {
     Member(Uuid),
     /// A service account; its tokens cap at member.
     ServiceAccount(Uuid),
+    /// An external authenticated workload (e.g. a Daimyo agent or Meridian
+    /// discovery client) verified via OIDC/JWKS. Carries no DB access-policy
+    /// binding and never bypasses org isolation.
+    Workload(String),
     /// The operator bootstrap, which has no member row.
     Platform,
 }
@@ -166,6 +170,7 @@ impl Actor {
         match self {
             Self::Member(_) => "member",
             Self::ServiceAccount(_) => "service_account",
+            Self::Workload(_) => "workload",
             Self::Platform => "platform",
         }
     }
@@ -174,19 +179,29 @@ impl Actor {
     pub fn id(&self) -> String {
         match self {
             Self::Member(id) | Self::ServiceAccount(id) => id.to_string(),
+            Self::Workload(subject) => subject.clone(),
             Self::Platform => "bootstrap".to_owned(),
         }
     }
 
     /// The member row or service account an access policy can bind to.
-    /// `Platform` has neither, so it cannot carry an assignment.
+    /// `Platform` and `Workload` have neither, so they cannot carry an assignment.
     pub fn access_subject(&self) -> Option<AccessSubject> {
         match self {
             Self::Member(id) => Some(AccessSubject::Member(*id)),
             Self::ServiceAccount(id) => Some(AccessSubject::ServiceAccount(*id)),
-            Self::Platform => None,
+            Self::Workload(_) | Self::Platform => None,
         }
     }
+}
+
+/// An org-scoped authorization grant carried by a multi-org JWT principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrgGrant {
+    pub org_id: Uuid,
+    pub actor: Actor,
+    pub role: Role,
+    pub scopes: Vec<Scope>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,11 +213,113 @@ pub struct Principal {
     pub scopes: Vec<Scope>,
     /// `None` means the token reaches every project in the org.
     pub project: Option<Uuid>,
+    /// Multi-org grants for OIDC/workload Bearer JWTs. `None` for legacy
+    /// single-org DB API tokens and browser OIDC cookies.
+    pub org_grants: Option<Vec<OrgGrant>>,
+    /// True only for Meridian's `meridian-exchange` service account discovery
+    /// token: allowed on MCP `initialize`/`ping`/`tools/list`, denied (`403`)
+    /// on all `tools/call` and REST routes.
+    pub catalog_only: bool,
+    /// Verified JWT `sub` claim, when authenticated via Bearer JWT.
+    pub jwt_subject: Option<String>,
+    /// Verified JWT `azp` / `client_id` claim, when authenticated via Bearer JWT.
+    pub client_id: Option<String>,
+    /// Root `sub` of an RFC 8693 `act` chain (the human an agent acts for).
+    pub on_behalf_of: Option<String>,
+}
+
+impl Principal {
+    /// Constructs a legacy single-org principal (DB API token or OIDC cookie).
+    pub fn single_org(
+        org: Uuid,
+        actor: Actor,
+        role: Role,
+        scopes: Vec<Scope>,
+        project: Option<Uuid>,
+    ) -> Self {
+        Self {
+            org,
+            actor,
+            role,
+            scopes,
+            project,
+            org_grants: None,
+            catalog_only: false,
+            jwt_subject: None,
+            client_id: None,
+            on_behalf_of: None,
+        }
+    }
+
+    /// Returns a single-org view of this principal for `org_id`, resolving the
+    /// matching `OrgGrant` when multi-org JWT grants are present.
+    pub fn for_org(&self, org_id: Uuid) -> Option<Principal> {
+        if self.catalog_only {
+            return None;
+        }
+        if let Some(grants) = &self.org_grants {
+            let grant = grants.iter().find(|g| g.org_id == org_id)?;
+            return Some(Principal {
+                org: grant.org_id,
+                actor: grant.actor.clone(),
+                role: grant.role,
+                scopes: grant.scopes.clone(),
+                project: self.project,
+                org_grants: None,
+                catalog_only: false,
+                jwt_subject: self.jwt_subject.clone(),
+                client_id: self.client_id.clone(),
+                on_behalf_of: self.on_behalf_of.clone(),
+            });
+        }
+        if self.org == org_id || self.actor == Actor::Platform {
+            Some(self.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Whether this principal can reach `org_id` at all.
+    pub fn has_org(&self, org_id: Uuid) -> bool {
+        self.for_org(org_id).is_some()
+    }
+
+    /// The actor to record on audit rows for `org_id`.
+    pub fn actor_for_org(&self, org_id: Uuid) -> Actor {
+        self.for_org(org_id)
+            .map(|p| p.actor)
+            .unwrap_or_else(|| self.actor.clone())
+    }
+
+    /// The effective role in `org_id`, if any.
+    pub fn role_for_org(&self, org_id: Uuid) -> Option<Role> {
+        self.for_org(org_id).map(|p| p.role)
+    }
 }
 
 /// The single org-level authorization check routes call. Cross-org access,
 /// missing scopes, insufficient roles and viewer writes are all denied.
 pub fn require(principal: &Principal, min_role: Role, scope: Scope, org: Uuid) -> Result<()> {
+    if principal.catalog_only {
+        return Err(Error::Unauthorized);
+    }
+    if let Some(grants) = &principal.org_grants {
+        let Some(grant) = grants.iter().find(|g| g.org_id == org) else {
+            return Err(Error::Unauthorized);
+        };
+        let role = match grant.actor {
+            Actor::ServiceAccount(_) => grant.role.min(Role::Member),
+            _ => grant.role,
+        };
+        let allowed = role >= min_role
+            && grant.scopes.contains(&scope)
+            && !(scope.is_write() && role == Role::Viewer);
+        return if allowed {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        };
+    }
     let role = match principal.actor {
         Actor::ServiceAccount(_) => principal.role.min(Role::Member),
         _ => principal.role,
@@ -610,13 +727,14 @@ fn mint_token() -> (String, String, Vec<u8>) {
 /// HTTP issuance attenuates: a child cannot broaden its issuer's role, scopes,
 /// project pin, or become a platform actor.
 fn attenuate(new: &NewApiToken, issuer: &Principal) -> Result<()> {
-    if new.min_role > issuer.role
+    let scoped = issuer.for_org(new.org).ok_or(Error::Unauthorized)?;
+    if new.min_role > scoped.role
         || new
             .scopes
             .iter()
-            .any(|scope| !issuer.scopes.contains(scope))
-        || (issuer.actor != Actor::Platform && new.actor == Actor::Platform)
-        || issuer.project.is_some_and(|pin| new.project != Some(pin))
+            .any(|scope| !scoped.scopes.contains(scope))
+        || (scoped.actor != Actor::Platform && new.actor == Actor::Platform)
+        || scoped.project.is_some_and(|pin| new.project != Some(pin))
     {
         return Err(Error::Unauthorized);
     }
@@ -1305,6 +1423,11 @@ impl Control {
             Actor::Member(id) => (Some(id), None),
             Actor::ServiceAccount(id) => (None, Some(id)),
             Actor::Platform => (None, None),
+            Actor::Workload(_) => {
+                return Err(Error::Invalid(
+                    "api tokens cannot be minted for external workloads".to_owned(),
+                ));
+            }
         };
         let mut tx = self.pool.begin().await?;
         // Removal holds the org lock, so a token cannot be minted for a member removed
@@ -1414,6 +1537,11 @@ impl Control {
                 Actor::Member(member) => (Some(*member), None),
                 Actor::ServiceAccount(account) => (None, Some(*account)),
                 Actor::Platform => (None, None),
+                Actor::Workload(_) => {
+                    return Err(Error::Invalid(
+                        "api tokens cannot be minted for external workloads".to_owned(),
+                    ));
+                }
             };
             let owner = managed_by.clone().flatten();
             sqlx::query(
@@ -1578,13 +1706,13 @@ impl Control {
                 .iter()
                 .map(|scope| scope.parse())
                 .collect::<Result<Vec<_>>>()?;
-            return Ok(Principal {
-                org: row.get("org_id"),
+            return Ok(Principal::single_org(
+                row.get("org_id"),
                 actor,
-                role: live_role.min(ceiling),
+                live_role.min(ceiling),
                 scopes,
-                project: row.get("project_id"),
-            });
+                row.get("project_id"),
+            ));
         }
         Err(Error::Unauthorized)
     }
@@ -1631,13 +1759,82 @@ impl Control {
             }
             _ => return Err(Error::NotFound("principal")),
         };
-        Ok(Principal {
+        Ok(Principal::single_org(
             org,
             actor,
             role,
-            scopes: Scope::ALL.to_vec(),
-            project: None,
-        })
+            Scope::ALL.to_vec(),
+            None,
+        ))
+    }
+
+    /// Resolves all live org memberships for a verified OIDC human principal.
+    /// Matches by `sub`, `preferred_username`, or case-insensitive `email`.
+    /// Never synthesizes `Actor::Platform` — returns an empty `Vec` if unmapped.
+    pub async fn resolve_oidc_memberships(
+        &self,
+        sub: &str,
+        preferred_username: &str,
+        email: &str,
+    ) -> Result<Vec<OrgGrant>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, role FROM members
+             WHERE deleted_at IS NULL
+               AND (user_id = $1
+                    OR ($2 != '' AND user_id = $2)
+                    OR ($3 != '' AND lower(email) = lower($3)))
+             ORDER BY org_id, id",
+        )
+        .bind(sub)
+        .bind(preferred_username)
+        .bind(email)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut grants = Vec::with_capacity(rows.len());
+        let mut seen_orgs = std::collections::HashSet::new();
+        for row in rows {
+            let org_id: Uuid = row.get("org_id");
+            if !seen_orgs.insert(org_id) {
+                continue;
+            }
+            let member_id: Uuid = row.get("id");
+            let role: Role = row.get::<String, _>("role").parse()?;
+            let scopes = if role == Role::Viewer {
+                Scope::ALL.into_iter().filter(|s| !s.is_write()).collect()
+            } else {
+                Scope::ALL.to_vec()
+            };
+            grants.push(OrgGrant {
+                org_id,
+                actor: Actor::Member(member_id),
+                role,
+                scopes,
+            });
+        }
+        Ok(grants)
+    }
+
+    /// Resolves organizations matching a list of slugs (or `"*"` for all orgs).
+    pub async fn resolve_orgs_by_slugs(&self, slugs: &[String]) -> Result<Vec<crate::Org>> {
+        if slugs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = if slugs.iter().any(|s| s == "*") {
+            sqlx::query(
+                "SELECT id, slug, name, version, managed_by, created_at FROM orgs ORDER BY id",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, slug, name, version, managed_by, created_at FROM orgs
+                 WHERE slug = ANY($1) ORDER BY id",
+            )
+            .bind(slugs)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows.into_iter().map(crate::orgs::org_row).collect())
     }
 
     /// Revokes a token. Revoking a revoked token is a no-op: no version bump and

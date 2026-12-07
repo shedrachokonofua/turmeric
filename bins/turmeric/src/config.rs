@@ -118,6 +118,8 @@ pub struct ApiConfig {
     /// Off-peak window for event deletes, minutes from UTC midnight, the end
     /// exclusive. `None` uses the API's 02:00–06:00 default.
     pub erasure_window: Option<(u16, u16)>,
+    /// Trusted OIDC / workload Bearer JWT issuers (`[[api.jwt_issuers]]`).
+    pub jwt_issuers: Vec<turmeric_api::jwt::JwtIssuerConfig>,
 }
 
 /// The deployment ClickHouse endpoint.
@@ -338,6 +340,8 @@ struct RawApi {
     listen: Option<SocketAddr>,
     /// `"HH:MM-HH:MM"` in UTC. Absent uses the default window.
     erasure_window: Option<String>,
+    #[serde(default)]
+    jwt_issuers: Vec<turmeric_api::jwt::JwtIssuerConfig>,
 }
 
 #[derive(Deserialize, Default)]
@@ -681,6 +685,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 impl ApiConfig {
     fn validate(raw: RawApi) -> Result<Self, ConfigError> {
+        for issuer in &raw.jwt_issuers {
+            issuer.validate().map_err(invalid)?;
+        }
         Ok(Self {
             listen: raw.listen.unwrap_or_else(|| {
                 DEFAULT_API_LISTEN
@@ -691,6 +698,7 @@ impl ApiConfig {
                 .erasure_window
                 .map(|window| parse_window(&window))
                 .transpose()?,
+            jwt_issuers: raw.jwt_issuers,
         })
     }
 }
@@ -1332,5 +1340,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.replay.unwrap().active_kid, kid);
+    }
+
+    #[test]
+    fn jwt_issuers_and_agent_grants_parse_and_validate() {
+        let toml = r#"
+[control]
+database_url = "postgres://localhost/db"
+
+[api]
+listen = "0.0.0.0:8082"
+
+[[api.jwt_issuers]]
+issuer = "https://auth.shdr.ch/realms/aether"
+audience = "turmeric"
+kind = "oidc_user"
+clients = ["meridian-exchange", "turmeric"]
+catalog_service_accounts = ["service-account-meridian-exchange"]
+
+[[api.jwt_issuers]]
+issuer = "https://daimyo.home.shdr.ch/orgs/personal"
+audience = "turmeric"
+kind = "workload"
+orgs = ["*"]
+default_role = "viewer"
+default_scopes = ["projects:read", "events:read", "replay:read"]
+
+[api.jwt_issuers.agent_grants."orion-molecule"]
+role = "member"
+scopes = ["projects:read", "events:read", "query:write"]
+"#;
+        let config = Config::load_with_env(toml, &|_| None).expect("valid jwt_issuers config");
+        assert_eq!(config.api.jwt_issuers.len(), 2);
+        assert_eq!(
+            config.api.jwt_issuers[0].catalog_service_accounts,
+            vec!["service-account-meridian-exchange"]
+        );
+        let orion = &config.api.jwt_issuers[1].agent_grants["orion-molecule"];
+        assert_eq!(orion.role, "member");
+        assert_eq!(
+            orion.scopes,
+            vec!["projects:read", "events:read", "query:write"]
+        );
+
+        // Invalid scope is rejected at startup.
+        let bad_scope = r#"
+[control]
+database_url = "postgres://localhost/db"
+[[api.jwt_issuers]]
+issuer = "https://daimyo.home.shdr.ch/orgs/personal"
+audience = "turmeric"
+kind = "workload"
+default_scopes = ["bogus:scope"]
+"#;
+        assert!(Config::load_with_env(bad_scope, &|_| None).is_err());
     }
 }

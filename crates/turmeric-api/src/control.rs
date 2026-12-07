@@ -72,7 +72,7 @@ impl From<Error> for Problem {
     }
 }
 fn org_access(p: &Principal, org: Uuid, role: Role, scope: Scope) -> Result<(), Problem> {
-    if p.org != org && p.actor != Actor::Platform {
+    if !p.has_org(org) {
         return Err(Problem::not_found());
     }
     require(p, role, scope, org)?;
@@ -213,7 +213,7 @@ fn project_json(p: &Project) -> Value {
     json!({"id":p.id,"org_id":p.org_id,"slug":p.slug,"name":p.name,"ch_project_id":p.ch_project_id,"version":p.version,"managed_by":p.managed_by,"created_at":p.created_at})
 }
 /// A project's full read: the project, its origins, settings and active key.
-fn project_document(d: &ProjectDetails) -> Value {
+pub(crate) fn project_document(d: &ProjectDetails) -> Value {
     json!({"project":project_json(&d.project),"origins":d.origins,"settings":d.settings,"signing_key":key_json(&d.signing_key)})
 }
 fn member_json(m: &Member) -> Value {
@@ -467,7 +467,8 @@ async fn put_member(
     }
     let pre = precondition(&headers)?;
     // A target promoted to owner after the check above is refused under the write lock.
-    let owner_only = !(p.role == Role::Owner || p.actor == Actor::Platform);
+    let owner_only = !(p.role_for_org(org) == Some(Role::Owner) || p.actor == Actor::Platform);
+    let actor = p.actor_for_org(org);
     let outcome = db(&s)
         .put_member(
             org,
@@ -480,7 +481,7 @@ async fn put_member(
             },
             &pre,
             owner_only,
-            &p.actor,
+            &actor,
         )
         .await?;
     let created = outcome.created();
@@ -515,9 +516,10 @@ async fn update_member(
         require(&p, Role::Owner, Scope::MembersWrite, org)?;
     }
     let pre = precondition(&headers)?;
-    let owner_only = !(p.role == Role::Owner || p.actor == Actor::Platform);
+    let owner_only = !(p.role_for_org(org) == Some(Role::Owner) || p.actor == Actor::Platform);
+    let actor = p.actor_for_org(org);
     db(&s)
-        .change_member_role(org, current.id, role, &pre, owner_only, &p.actor)
+        .change_member_role(org, current.id, role, &pre, owner_only, &actor)
         .await?;
     let member = db(&s)
         .member_by_reference(org, &Reference::by_id(current.id))
@@ -540,9 +542,10 @@ async fn delete_member(
         require(&p, Role::Owner, Scope::MembersWrite, org)?;
     }
     let pre = precondition(&headers)?;
-    let owner_only = !(p.role == Role::Owner || p.actor == Actor::Platform);
+    let owner_only = !(p.role_for_org(org) == Some(Role::Owner) || p.actor == Actor::Platform);
+    let actor = p.actor_for_org(org);
     db(&s)
-        .remove_member(org, current.id, &pre, owner_only, &p.actor)
+        .remove_member(org, current.id, &pre, owner_only, &actor)
         .await?;
     Ok(empty())
 }
@@ -1172,6 +1175,90 @@ struct UsageQuery {
 /// counters from `usage_daily` and exact sessions from `usage_session_daily`.
 /// Replay is `bytes_stored` (ciphertext plus assets first created by that
 /// chunk). Days with neither channel usage nor sessions are omitted.
+pub(crate) async fn query_project_usage(
+    s: &AppState,
+    p: &Principal,
+    project_id: Uuid,
+    from: &str,
+    to: &str,
+) -> Result<Value, Problem> {
+    let project = db(s)
+        .resolve_project(project_id, p, Role::Viewer, Scope::MeteringRead)
+        .await?;
+    let range = usage_range(from, to)?;
+    let reader = s.project_reader(&project.ch_project_id)?;
+    let days = turmeric_store::usage::read_daily(reader.client(), &project.ch_project_id, range)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "api: usage query failed");
+            Problem::internal()
+        })?;
+    Ok(json!({
+        "from": range.start.to_string(),
+        "to": range.end.to_string(),
+        "days": days.into_iter().map(|day| json!({
+            "day": day.day.to_string(),
+            "events": day.events,
+            "network_records": day.network_records,
+            "network_body_bytes": day.network_body_bytes,
+            "errors": day.errors,
+            "console_records": day.console_records,
+            "vitals": day.vitals,
+            "replay_bytes_stored": day.replay_bytes_stored,
+            "sessions": day.sessions,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+pub(crate) async fn query_audit(
+    s: &AppState,
+    p: &Principal,
+    org_ref: &str,
+    project: Option<Uuid>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: usize,
+) -> Result<Value, Problem> {
+    let org = tenant_org(s, p, org_ref, Role::Admin, Scope::AuditRead).await?;
+    if let Some(project_id) = project {
+        db(s)
+            .resolve_project(project_id, p, Role::Admin, Scope::AuditRead)
+            .await?
+            .org_id
+            .eq(&org)
+            .then_some(())
+            .ok_or_else(Problem::not_found)?;
+    }
+    let rows = db(s)
+        .list_audit(&AuditFilter {
+            org: Some(org),
+            project: p.project.or(project),
+            actor: None,
+            since,
+            until,
+        })
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .take(limit.clamp(1, 500))
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "at": r.at,
+                "org": r.org,
+                "project": r.project,
+                "actor_type": r.actor_type,
+                "actor_id": r.actor_id,
+                "action": r.action,
+                "resource_type": r.resource_type,
+                "resource_id": r.resource_id,
+                "details": r.details,
+            })
+        })
+        .collect();
+    Ok(json!({ "org_id": org, "audit": items }))
+}
+
 async fn usage(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

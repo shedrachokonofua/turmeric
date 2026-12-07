@@ -106,6 +106,117 @@ pub struct EventsPage {
     next_cursor: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct EventsFilter {
+    pub event: Option<String>,
+    pub session_id: Option<String>,
+    pub distinct_id: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+pub(crate) async fn query_events(
+    state: &AppState,
+    principal: &Principal,
+    project_id: uuid::Uuid,
+    params: &EventsFilter,
+) -> Result<EventsPage, Problem> {
+    let project = state
+        .control
+        .resolve_project(
+            project_id,
+            principal,
+            turmeric_control::Role::Viewer,
+            turmeric_control::Scope::EventsRead,
+        )
+        .await?;
+    let reader = state.read_capability(&project, principal).await?;
+    let limit = parse_limit(params.limit)?;
+    let cursor = params.cursor.as_deref().map(Cursor::decode).transpose()?;
+    let since = params.since.as_deref().map(parse_time).transpose()?;
+    let until = params.until.as_deref().map(parse_time).transpose()?;
+
+    let mut filters = vec!["project_id = ?"];
+    if params.event.is_some() {
+        filters.push("event = ?");
+    }
+    if params.session_id.is_some() {
+        filters.push("session_id = ?");
+    }
+    if params.distinct_id.is_some() {
+        filters.push("distinct_id = ?");
+    }
+    if since.is_some() {
+        filters.push("ts >= fromUnixTimestamp64Milli(?)");
+    }
+    if until.is_some() {
+        filters.push("ts <= fromUnixTimestamp64Milli(?)");
+    }
+    if cursor.is_some() {
+        filters.push("(toUnixTimestamp64Milli(ts), uuid) < (?, ?)");
+    }
+
+    let sql = format!(
+        "SELECT uuid, event, distinct_id, session_id, ts, client_ts, received_at, \
+         properties, groups, release, trace_id, span_id \
+         FROM {} WHERE {} ORDER BY ts DESC, uuid DESC LIMIT {}",
+        reader.sources().events,
+        filters.join(" AND "),
+        limit + 1,
+    );
+    let mut query = reader
+        .client()
+        .query(&sql)
+        .bind(project.ch_project_id.as_str());
+    if let Some(event) = &params.event {
+        query = query.bind(event.as_str());
+    }
+    if let Some(session_id) = &params.session_id {
+        query = query.bind(session_id.as_str());
+    }
+    if let Some(distinct_id) = &params.distinct_id {
+        query = query.bind(distinct_id.as_str());
+    }
+    if let Some(since) = since {
+        query = query.bind(since.timestamp_millis());
+    }
+    if let Some(until) = until {
+        query = query.bind(until.timestamp_millis());
+    }
+    if let Some(cursor) = cursor {
+        query = query.bind(cursor.ts_millis).bind(cursor.uuid);
+    }
+    state.revalidate_read(&project, principal, &reader).await?;
+    let mut rows: Vec<EventRow> = query.fetch_all().await.map_err(|err| {
+        tracing::error!(error = %err, "api: events query failed");
+        Problem::internal()
+    })?;
+
+    let next_cursor = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last().map(|row| {
+            Cursor {
+                ts_millis: row.ts.timestamp_millis(),
+                uuid: row.uuid,
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+    let events = rows
+        .into_iter()
+        .map(EventView::from_row)
+        .collect::<Result<_, _>>()?;
+    state.revalidate_read(&project, principal, &reader).await?;
+    Ok(EventsPage {
+        events,
+        next_cursor,
+    })
+}
+
 pub async fn list(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,

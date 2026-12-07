@@ -238,13 +238,13 @@ async fn resolution_and_issuance_preserve_boundaries() {
         )
         .await
         .unwrap();
-    let mut principal = Principal {
-        org: Uuid::new_v4(),
-        actor: Actor::Member(Uuid::new_v4()),
-        role: Role::Owner,
-        scopes: Scope::ALL.to_vec(),
-        project: None,
-    };
+    let mut principal = Principal::single_org(
+        Uuid::new_v4(),
+        Actor::Member(Uuid::new_v4()),
+        Role::Owner,
+        Scope::ALL.to_vec(),
+        None,
+    );
     assert!(matches!(
         c.resolve_project(p.project.id, &principal, Role::Viewer, Scope::ProjectsRead)
             .await,

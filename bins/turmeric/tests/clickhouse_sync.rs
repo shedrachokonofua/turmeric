@@ -577,14 +577,15 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         erasure_start: 0,
         erasure_end: 24 * 60,
         query_cache: turmeric_api::query_cache::Cache::new(),
+        jwt_verifier: None,
     };
-    let principal = Principal {
-        org: org.id,
-        actor: Actor::Member(member.id),
-        role: Role::Member,
-        scopes: vec![Scope::EventsRead],
-        project: Some(project_a.id),
-    };
+    let principal = Principal::single_org(
+        org.id,
+        Actor::Member(member.id),
+        Role::Member,
+        vec![Scope::EventsRead],
+        Some(project_a.id),
+    );
     let api_capability = state
         .read_capability(&project_a, &principal)
         .await

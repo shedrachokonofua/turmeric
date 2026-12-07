@@ -21,6 +21,27 @@ impl Control {
     }
 
     pub async fn list_orgs(&self, principal: &Principal) -> Result<Vec<Org>> {
+        if principal.catalog_only {
+            return Err(Error::Unauthorized);
+        }
+        if let Some(grants) = &principal.org_grants {
+            let org_ids: Vec<Uuid> = grants
+                .iter()
+                .filter(|g| require(principal, Role::Viewer, Scope::ProjectsRead, g.org_id).is_ok())
+                .map(|g| g.org_id)
+                .collect();
+            if org_ids.is_empty() {
+                return Err(Error::Unauthorized);
+            }
+            let rows = sqlx::query(
+                "SELECT id, slug, name, version, managed_by, created_at FROM orgs
+                 WHERE id = ANY($1) ORDER BY id",
+            )
+            .bind(&org_ids)
+            .fetch_all(&self.pool)
+            .await?;
+            return Ok(rows.into_iter().map(org_row).collect());
+        }
         require(principal, Role::Viewer, Scope::ProjectsRead, principal.org)?;
         let rows = sqlx::query(
             "SELECT id, slug, name, version, managed_by, created_at FROM orgs
@@ -31,6 +52,43 @@ impl Control {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(org_row).collect())
+    }
+
+    /// Lists all projects across every org the principal can read, paired with
+    /// their org metadata. Optionally filters to a single org by UUID or slug.
+    pub async fn list_accessible_projects(
+        &self,
+        principal: &Principal,
+        org_filter: Option<&str>,
+    ) -> Result<Vec<(Project, Org)>> {
+        let mut orgs = self.list_orgs(principal).await?;
+        if let Some(filter) = org_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let filter_uuid = Uuid::parse_str(filter).ok();
+            orgs.retain(|o| o.slug == filter || filter_uuid == Some(o.id));
+        }
+        if orgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let org_ids: Vec<Uuid> = orgs.iter().map(|o| o.id).collect();
+        let org_by_id: std::collections::HashMap<Uuid, Org> =
+            orgs.into_iter().map(|o| (o.id, o)).collect();
+        let rows = sqlx::query(
+            "SELECT id, org_id, slug, name, ch_project_id, version, managed_by, created_at
+             FROM projects WHERE org_id = ANY($1) AND ($2::uuid IS NULL OR id = $2)
+             ORDER BY org_id, id",
+        )
+        .bind(&org_ids)
+        .bind(principal.project)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let project = project_row(row);
+            if let Some(org) = org_by_id.get(&project.org_id) {
+                out.push((project, org.clone()));
+            }
+        }
+        Ok(out)
     }
 
     /// Every project in every org, ordered by id. Operator provisioning
@@ -103,9 +161,7 @@ fn authorize_project(
     role: Role,
     scope: Scope,
 ) -> Result<Project> {
-    if (principal.org != project.org_id && principal.actor != Actor::Platform)
-        || require_project(principal, project.id).is_err()
-    {
+    if !principal.has_org(project.org_id) || require_project(principal, project.id).is_err() {
         return Err(Error::NotFound("project"));
     }
     require(principal, role, scope, project.org_id)?;

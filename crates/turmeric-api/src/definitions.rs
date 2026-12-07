@@ -133,6 +133,93 @@ async fn put(
         representation(&definition)?,
     ))
 }
+pub(crate) struct PutDefinitionMcp {
+    pub project_id: Uuid,
+    pub kind: DefinitionKind,
+    pub name: String,
+    pub input: DefinitionInput,
+    pub if_match: Option<String>,
+    pub dry_run: bool,
+}
+
+pub(crate) async fn put_definition_mcp(
+    state: &AppState,
+    principal: &Principal,
+    req: PutDefinitionMcp,
+) -> Result<Value, Problem> {
+    let project = state
+        .control
+        .resolve_project(
+            req.project_id,
+            principal,
+            Role::Member,
+            Scope::DefinitionWrite,
+        )
+        .await?;
+    req.input
+        .validate(req.kind.as_str())
+        .map_err(Problem::bad_request)?;
+    let definition =
+        serde_json::to_value(&req.input.definition).expect("definition documents serialize");
+    let rows: BTreeMap<String, Value> = req
+        .input
+        .rows
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key,
+                serde_json::to_value(value).expect("filter values serialize"),
+            )
+        })
+        .collect();
+    if req.dry_run {
+        return Ok(serde_json::json!({
+            "dry_run": true,
+            "valid": true,
+            "project_id": project.id,
+            "kind": req.kind.as_str(),
+            "name": req.name,
+            "definition": definition,
+            "row_count": rows.len(),
+        }));
+    }
+    let mut headers = HeaderMap::new();
+    if let Some(etag) = req
+        .if_match
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(val) = axum::http::HeaderValue::from_str(etag)
+    {
+        headers.insert(axum::http::header::IF_MATCH, val);
+    }
+    let pre = precondition(&headers)?;
+    let reference = Reference::parse(&req.name);
+    let actor = principal.actor_for_org(project.org_id);
+    let written = state
+        .control
+        .put_definition(
+            project.id,
+            req.kind,
+            &reference,
+            DefinitionPut {
+                definition,
+                rows,
+                managed_by: req.input.managed_by,
+            },
+            &pre,
+            &actor,
+        )
+        .await?;
+    let created = written.created();
+    let stored = written.into_inner();
+    Ok(serde_json::json!({
+        "created": created,
+        "etag": format!("\"{}\"", stored.version),
+        "definition": representation(&stored)?,
+    }))
+}
+
 /// Tombstones a definition by name. Needs `If-Match`.
 async fn remove(
     State(s): State<AppState>,

@@ -10,6 +10,7 @@ pub mod erasure;
 mod erasures_http;
 pub mod events;
 mod iac;
+pub mod jwt;
 pub mod mcp;
 pub mod openapi;
 mod queries;
@@ -71,9 +72,32 @@ pub struct AppState {
     /// tests set a window that is already open.
     pub erasure_start: u16,
     pub erasure_end: u16,
+    /// Optional OIDC / workload Bearer JWT verifier (Keycloak, Daimyo, etc.).
+    pub jwt_verifier: Option<std::sync::Arc<jwt::JwtVerifier>>,
 }
 
 impl AppState {
+    /// Authenticates a `Bearer` token: verifies as an OIDC/workload JWT when
+    /// it has 3 dot-separated segments and a [`jwt::JwtVerifier`] is configured,
+    /// otherwise authenticates against the Postgres `api_tokens` table.
+    pub async fn authenticate_bearer(
+        &self,
+        token: &str,
+    ) -> Result<turmeric_control::Principal, Problem> {
+        if jwt::looks_like_jwt(token) {
+            if let Some(verifier) = &self.jwt_verifier {
+                return verifier.verify(&self.control, token).await;
+            }
+            return Err(Problem::unauthorized());
+        }
+        self.control
+            .authenticate(token)
+            .await
+            .map_err(|err| match err {
+                turmeric_control::Error::Unauthorized => Problem::unauthorized(),
+                _ => Problem::internal(),
+            })
+    }
     /// The trusted reader capability for one authenticated project.
     ///
     /// A platform token cannot carry an access-policy binding (decision 22),
@@ -92,7 +116,10 @@ impl AppState {
             tracing::error!("api: project-reader credentials are not configured");
             return Err(Problem::internal());
         };
-        if principal.actor.access_subject().is_none() {
+        let scoped = principal
+            .for_org(project.org_id)
+            .ok_or_else(Problem::not_found)?;
+        if scoped.actor.access_subject().is_none() {
             return readers
                 .project_capability(&project.ch_project_id)
                 .map_err(|error| {
@@ -102,7 +129,7 @@ impl AppState {
         }
         let access = match self
             .control
-            .resolve_effective_access(principal, project.id)
+            .resolve_effective_access(&scoped, project.id)
             .await
         {
             Ok(access) => access,
@@ -160,7 +187,10 @@ impl AppState {
         principal: &turmeric_control::Principal,
         reader: &turmeric_chaccess::ReadCapability,
     ) -> Result<(), Problem> {
-        if principal.actor.access_subject().is_none() {
+        let scoped = principal
+            .for_org(project.org_id)
+            .ok_or_else(Problem::not_found)?;
+        if scoped.actor.access_subject().is_none() {
             return reader.check_current().map_err(|error| {
                 tracing::warn!(error = %error, "api: project read credential no longer current");
                 Problem::read_credential_changed()
@@ -168,7 +198,7 @@ impl AppState {
         }
         let access = match self
             .control
-            .resolve_effective_access(principal, project.id)
+            .resolve_effective_access(&scoped, project.id)
             .await
         {
             Ok(access) => access,
@@ -219,6 +249,8 @@ pub struct ServeSettings {
     /// Off-peak window for event deletes, minutes from UTC midnight,
     /// `erasure_end` exclusive. `None` uses 02:00–06:00.
     pub erasure_window: Option<(u16, u16)>,
+    /// Trusted OIDC and workload JWT issuers (`[[api.jwt_issuers]]`).
+    pub jwt_issuers: Vec<jwt::JwtIssuerConfig>,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -234,6 +266,13 @@ pub async fn serve(
         .connect(&settings.nats_url)
         .await
         .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
+    let jwt_verifier = if settings.jwt_issuers.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(
+            jwt::JwtVerifier::new(settings.jwt_issuers).context("initializing JWT verifier")?,
+        ))
+    };
     let state = AppState {
         control: settings.control.clone(),
         sdk: settings.sdk,
@@ -252,6 +291,7 @@ pub async fn serve(
             .erasure_window
             .map(|(_, end)| end)
             .unwrap_or(6 * 60),
+        jwt_verifier,
     };
     let jobs = settings.readers.clone().map(|readers| {
         let runner = runner::Runner::new(
@@ -388,7 +428,8 @@ async fn healthz() -> StatusCode {
     StatusCode::OK
 }
 
-/// Authenticate database API tokens and attach their current principal.
+/// Authenticate database API tokens, OIDC/workload Bearer JWTs, or OIDC
+/// browser session cookies, and attach the verified principal.
 async fn require_bearer(
     axum::extract::State(state): axum::extract::State<AppState>,
     mut request: Request,
@@ -400,13 +441,15 @@ async fn require_bearer(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     if let Some(token) = presented {
-        return match state.control.authenticate(token).await {
+        return match state.authenticate_bearer(token).await {
             Ok(principal) => {
+                if principal.catalog_only && request.uri().path() != "/mcp" {
+                    return Problem::forbidden().into_response();
+                }
                 request.extensions_mut().insert(principal);
                 next.run(request).await
             }
-            Err(turmeric_control::Error::Unauthorized) => Problem::unauthorized().into_response(),
-            Err(_) => Problem::internal().into_response(),
+            Err(problem) => problem.into_response(),
         };
     }
     if let Some(cookie) = workspace_http::extract_session_cookie(request.headers()) {

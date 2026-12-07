@@ -147,6 +147,54 @@ pub async fn put(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(crate) async fn query_sourcemaps(
+    state: &AppState,
+    principal: &Principal,
+    project_id: uuid::Uuid,
+    release: &str,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<serde_json::Value, Problem> {
+    let project = state
+        .control
+        .resolve_project(project_id, principal, Role::Viewer, Scope::ProjectsRead)
+        .await?;
+    let limit = parse_limit(limit)?;
+    let cursor = cursor.map(Cursor::decode).transpose()?;
+    let key = key(&project.ch_project_id, release, "_")?;
+    let prefix = &key[..key.len() - 1];
+    if let Some(cursor) = &cursor
+        && cursor.prefix_digest != prefix_digest(prefix)
+    {
+        return Err(Problem::not_found_detail(
+            "cursor is not valid for this release",
+        ));
+    }
+    let page = storage(state)?
+        .list_page(
+            prefix,
+            limit,
+            cursor.as_ref().map(|cursor| cursor.token.as_str()),
+        )
+        .await
+        .map_err(storage_error)?;
+    let maps: Vec<MapEntry> = page
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            entry.key.strip_prefix(prefix).map(|path| MapEntry {
+                path: path.to_owned(),
+                size: entry.size,
+            })
+        })
+        .collect();
+    let next_cursor = page
+        .next_continuation
+        .as_deref()
+        .map(|token| Cursor::encode(prefix, token));
+    Ok(serde_json::to_value(MapsPage { maps, next_cursor }).unwrap_or_default())
+}
+
 pub async fn list(
     State(state): State<AppState>,
     principal: Option<Extension<Principal>>,

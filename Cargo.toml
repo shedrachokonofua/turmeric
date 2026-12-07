@@ -68,6 +68,7 @@ flate2 = "1.1.10"
 futures-util = "0.3.34"
 hmac = "0.13.0"
 http-body-util = "0.1.5"
+jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
 opentelemetry = "0.32.0"
 opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
 opentelemetry_sdk = "0.32.0"

@@ -321,6 +321,7 @@ fn run_api(config: &Config) -> Result<()> {
                 nats_url: config.nats.url.clone(),
                 nats_options: config.nats.options.clone(),
                 erasure_window: config.api.erasure_window,
+                jwt_issuers: config.api.jwt_issuers.clone(),
             };
             turmeric_api::serve(settings, shutdown_signal()).await
         })

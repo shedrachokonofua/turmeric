@@ -404,26 +404,38 @@ fn extract_credential(headers: &HeaderMap) -> Option<ReplayCredential> {
     crate::workspace_http::extract_session_cookie(headers).map(ReplayCredential::OidcCookie)
 }
 
-/// Re-authenticates the request credential (bearer token or OIDC session cookie)
-/// and preserves a closed 404 for a deleted/revoked actor.
+/// Re-authenticates the request credential (bearer token, JWT, or OIDC session
+/// cookie) and preserves a closed 404 for a deleted/revoked actor.
 async fn authenticate(
     state: &AppState,
     credential: &ReplayCredential,
 ) -> Result<Principal, Problem> {
-    let result = match credential {
-        ReplayCredential::Bearer(token) => state.control.authenticate(token).await,
-        ReplayCredential::OidcCookie(cookie) => {
-            state.control.authenticate_oidc_cookie(cookie).await
+    match credential {
+        ReplayCredential::Bearer(token) => {
+            state.authenticate_bearer(token).await.map_err(|problem| {
+                if matches!(
+                    problem.status_code(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) {
+                    missing()
+                } else {
+                    problem
+                }
+            })
         }
-    };
-    result.map_err(|error| {
-        if matches!(error, turmeric_control::Error::Unauthorized) {
-            missing()
-        } else {
-            tracing::error!(error = %error, "api: replay reauthentication failed");
-            Problem::internal()
-        }
-    })
+        ReplayCredential::OidcCookie(cookie) => state
+            .control
+            .authenticate_oidc_cookie(cookie)
+            .await
+            .map_err(|error| {
+                if matches!(error, turmeric_control::Error::Unauthorized) {
+                    missing()
+                } else {
+                    tracing::error!(error = %error, "api: replay reauthentication failed");
+                    Problem::internal()
+                }
+            }),
+    }
 }
 
 async fn resolve_project(
@@ -485,12 +497,13 @@ async fn resolve_access(
 async fn current_access(
     state: &AppState,
     principal: &Principal,
-    project_id: uuid::Uuid,
+    project: &Project,
 ) -> Result<Option<EffectiveAccess>, Problem> {
-    if principal.actor.access_subject().is_none() {
+    let scoped = principal.for_org(project.org_id).ok_or_else(missing)?;
+    if scoped.actor.access_subject().is_none() {
         return Ok(None);
     }
-    resolve_access(state, principal, project_id).await.map(Some)
+    resolve_access(state, &scoped, project.id).await.map(Some)
 }
 
 /// The reader that is current at a replay boundary.
@@ -512,7 +525,7 @@ async fn current_reader(
 ) -> Result<ReadCapability, Problem> {
     let principal = authenticate(state, credential).await?;
     let resolved = resolve_project(state, project, &principal, project_id).await?;
-    let access = current_access(state, &principal, project_id).await?;
+    let access = current_access(state, &principal, &resolved).await?;
     match &access {
         Some(access) => reader.check(access).map_err(|error| {
             tracing::warn!(error = %error, "api: replay capability is stale");
@@ -856,6 +869,492 @@ fn restore(events: &mut Value, loaded: &[(String, Vec<u8>)]) {
     reinline(events, &lookup);
 }
 
+/// Options for MCP [`inspect_session_replay`].
+#[derive(Debug, Default)]
+pub(crate) struct ReplayInspectParams {
+    pub mode: Option<String>,
+    pub chunk_seq: Option<u64>,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub max_chunks: Option<usize>,
+    pub max_items: Option<usize>,
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DomNodeInfo {
+    tag: String,
+    id: String,
+    classes: String,
+    role: String,
+    href: String,
+    input_type: String,
+    placeholder: String,
+    text: String,
+}
+
+impl DomNodeInfo {
+    fn selector(&self) -> String {
+        let mut out = if self.tag.is_empty() {
+            "node".to_owned()
+        } else {
+            self.tag.clone()
+        };
+        if !self.id.is_empty() {
+            out.push('#');
+            out.push_str(&self.id);
+        }
+        if !self.classes.is_empty() {
+            for cls in self.classes.split_whitespace().take(3) {
+                out.push('.');
+                out.push_str(cls);
+            }
+        }
+        out
+    }
+}
+
+fn collect_dom_nodes(
+    node: &Value,
+    nodes: &mut std::collections::HashMap<i64, DomNodeInfo>,
+    outline: Option<&mut Vec<serde_json::Value>>,
+    outline_budget: &mut usize,
+) -> String {
+    let mut outline = outline;
+    let node_type = node.get("type").and_then(Value::as_i64).unwrap_or(0);
+    let node_id = node.get("id").and_then(Value::as_i64);
+    if node_type == 3 {
+        let raw = node
+            .get("textContent")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        return trimmed.chars().take(120).collect();
+    }
+
+    let tag = node
+        .get("tagName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        tag.as_str(),
+        "script" | "style" | "noscript" | "svg" | "path"
+    ) {
+        return String::new();
+    }
+
+    let attrs = node.get("attributes").and_then(Value::as_object);
+    let attr = |k: &str| -> String {
+        attrs
+            .and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(80)
+            .collect()
+    };
+    let mut info = DomNodeInfo {
+        tag: tag.clone(),
+        id: attr("id"),
+        classes: attr("class"),
+        role: attr("role"),
+        href: attr("href"),
+        input_type: attr("type"),
+        placeholder: attr("placeholder"),
+        text: String::new(),
+    };
+
+    let mut child_texts = Vec::new();
+    if let Some(children) = node.get("childNodes").and_then(Value::as_array) {
+        for child in children {
+            let t = collect_dom_nodes(child, nodes, outline.as_deref_mut(), outline_budget);
+            if !t.is_empty() && child_texts.len() < 6 {
+                child_texts.push(t);
+            }
+        }
+    }
+    let combined_text = child_texts.join(" ");
+    let (scrubbed_text, _) = crate::workspace_http::scrub_pii(&combined_text);
+    info.text = scrubbed_text.chars().take(140).collect();
+
+    let is_semantic = matches!(
+        tag.as_str(),
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "button"
+            | "a"
+            | "input"
+            | "textarea"
+            | "select"
+            | "form"
+            | "nav"
+            | "main"
+            | "dialog"
+    ) || matches!(
+        info.role.as_str(),
+        "alert" | "status" | "dialog" | "button" | "tab" | "tabpanel" | "navigation" | "banner"
+    );
+
+    if is_semantic
+        && let Some(ref mut out) = outline
+        && *outline_budget > 0
+        && (!info.text.is_empty()
+            || !info.placeholder.is_empty()
+            || !info.id.is_empty()
+            || !info.href.is_empty())
+    {
+        let mut item = serde_json::Map::new();
+        item.insert("selector".to_owned(), Value::String(info.selector()));
+        if !info.role.is_empty() {
+            item.insert("role".to_owned(), Value::String(info.role.clone()));
+        }
+        if !info.text.is_empty() {
+            item.insert("text".to_owned(), Value::String(info.text.clone()));
+        }
+        if !info.href.is_empty() {
+            let (clean_href, _) = crate::workspace_http::scrub_pii(&info.href);
+            item.insert("href".to_owned(), Value::String(clean_href));
+        }
+        if !info.input_type.is_empty() {
+            item.insert(
+                "input_type".to_owned(),
+                Value::String(info.input_type.clone()),
+            );
+        }
+        if !info.placeholder.is_empty() {
+            let (clean_ph, _) = crate::workspace_http::scrub_pii(&info.placeholder);
+            item.insert("placeholder".to_owned(), Value::String(clean_ph));
+        }
+        let val = Value::Object(item);
+        let cost = val.to_string().len() + 2;
+        if cost <= *outline_budget {
+            *outline_budget = outline_budget.saturating_sub(cost);
+            out.push(val);
+        } else {
+            *outline_budget = 0;
+        }
+    }
+
+    let ret = info.text.clone();
+    if let Some(id) = node_id
+        && (!info.tag.is_empty() || !info.text.is_empty())
+    {
+        nodes.insert(id, info);
+    }
+    ret
+}
+
+/// Decrypts and inspects a session's encrypted rrweb replay chunks through
+/// [`ReadCapability`] (refusing hidden session IDs and revalidating access
+/// before returning), producing a compact PII-scrubbed `summary`, `timeline`,
+/// or `dom_snapshot` suitable for AI agents.
+pub(crate) async fn inspect_session_replay(
+    state: &AppState,
+    principal: &Principal,
+    project_id: uuid::Uuid,
+    session_id: &str,
+    params: &ReplayInspectParams,
+) -> Result<Value, Problem> {
+    let mode = params.mode.as_deref().unwrap_or("summary");
+    if !matches!(mode, "summary" | "timeline" | "dom_snapshot") {
+        return Err(Problem::bad_request(
+            "mode must be one of: summary, timeline, dom_snapshot",
+        ));
+    }
+    let project = state
+        .control
+        .resolve_project(project_id, principal, Role::Viewer, Scope::ReplayRead)
+        .await?;
+    let reader = state.read_capability(&project, principal).await?;
+    refuse_hidden_session(&reader)?;
+
+    let all_rows = load_index(&reader, &project.ch_project_id, session_id, None).await?;
+    if all_rows.is_empty() {
+        return Err(missing());
+    }
+    let gaps = load_gaps(&reader, &project.ch_project_id, session_id).await?;
+    let total_chunks_indexed = all_rows.len();
+    let max_chunks = params.max_chunks.unwrap_or(8).clamp(1, 24);
+    let max_items = params.max_items.unwrap_or(100).clamp(1, 300);
+    let max_bytes = params
+        .max_bytes
+        .unwrap_or(32 * 1024)
+        .clamp(1024, 128 * 1024);
+
+    let selected_rows: Vec<IndexRow> = if let Some(target_seq) = params.chunk_seq {
+        all_rows
+            .into_iter()
+            .filter(|r| r.seq == target_seq)
+            .collect()
+    } else {
+        all_rows.into_iter().take(max_chunks).collect()
+    };
+    if selected_rows.is_empty() {
+        return Err(Problem::not_found_detail(
+            "requested replay chunk_seq not found",
+        ));
+    }
+
+    let mut nodes: std::collections::HashMap<i64, DomNodeInfo> = std::collections::HashMap::new();
+    let mut urls: Vec<String> = Vec::new();
+    let mut viewport: Option<(u64, u64)> = None;
+    let mut first_ts: Option<i64> = None;
+    let mut last_ts: Option<i64> = None;
+    let mut total_rrweb_events: usize = 0;
+    let mut full_snapshots: usize = 0;
+    let mut clicks: usize = 0;
+    let mut inputs: usize = 0;
+    let mut scrolls: usize = 0;
+    let mut mutations: usize = 0;
+    let mut custom_events: usize = 0;
+    let mut timeline: Vec<Value> = Vec::new();
+    let mut timeline_bytes: usize = 0;
+    let mut timeline_truncated = false;
+    let mut latest_snapshot_ts: Option<i64> = None;
+    let mut latest_outline: Vec<Value> = Vec::new();
+    let mut chunks_inspected = Vec::new();
+
+    for row in &selected_rows {
+        let events = decrypt(state, &project.ch_project_id, session_id, &chunk_ref(row)).await?;
+        chunks_inspected.push(row.seq);
+        for ev in events {
+            total_rrweb_events += 1;
+            let ts = ev.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+            if ts > 0 {
+                first_ts = Some(first_ts.map_or(ts, |prev| prev.min(ts)));
+                last_ts = Some(last_ts.map_or(ts, |prev| prev.max(ts)));
+            }
+            let in_window =
+                params.since_ms.is_none_or(|s| ts >= s) && params.until_ms.is_none_or(|u| ts <= u);
+
+            let ev_type = ev.get("type").and_then(Value::as_i64).unwrap_or(-1);
+            let data = ev.get("data").unwrap_or(&Value::Null);
+
+            let mut push_timeline = |entry: Value| {
+                if mode != "timeline" || !in_window {
+                    return;
+                }
+                if timeline.len() >= max_items {
+                    timeline_truncated = true;
+                    return;
+                }
+                let size = entry.to_string().len() + 2;
+                if timeline_bytes + size > max_bytes {
+                    timeline_truncated = true;
+                    return;
+                }
+                timeline_bytes += size;
+                timeline.push(entry);
+            };
+
+            match ev_type {
+                4 => {
+                    // Meta
+                    let href = data.get("href").and_then(Value::as_str).unwrap_or("");
+                    let w = data.get("width").and_then(Value::as_u64).unwrap_or(0);
+                    let h = data.get("height").and_then(Value::as_u64).unwrap_or(0);
+                    if w > 0 && h > 0 {
+                        viewport = Some((w, h));
+                    }
+                    if !href.is_empty() {
+                        let (clean_href, _) = crate::workspace_http::scrub_pii(href);
+                        if urls.last().map(String::as_str) != Some(clean_href.as_str()) {
+                            urls.push(clean_href.clone());
+                        }
+                        push_timeline(serde_json::json!({
+                            "ts": ts,
+                            "kind": "meta",
+                            "href": clean_href,
+                            "viewport": { "width": w, "height": h },
+                        }));
+                    }
+                }
+                2 => {
+                    // FullSnapshot
+                    full_snapshots += 1;
+                    if let Some(root) = data.get("node") {
+                        let mut outline = Vec::new();
+                        let mut budget = max_bytes;
+                        collect_dom_nodes(
+                            root,
+                            &mut nodes,
+                            (mode == "dom_snapshot").then_some(&mut outline),
+                            &mut budget,
+                        );
+                        if mode == "dom_snapshot" {
+                            latest_snapshot_ts = Some(ts);
+                            latest_outline = outline;
+                        }
+                    }
+                    push_timeline(serde_json::json!({
+                        "ts": ts,
+                        "kind": "full_snapshot",
+                        "nodes_indexed": nodes.len(),
+                    }));
+                }
+                3 => {
+                    // IncrementalSnapshot
+                    let source = data.get("source").and_then(Value::as_i64).unwrap_or(-1);
+                    match source {
+                        0 => {
+                            mutations += 1;
+                            if let Some(adds) = data.get("adds").and_then(Value::as_array) {
+                                let mut sink_budget = 0;
+                                for add in adds {
+                                    if let Some(n) = add.get("node") {
+                                        collect_dom_nodes(n, &mut nodes, None, &mut sink_budget);
+                                    }
+                                }
+                            }
+                            if let Some(texts) = data.get("texts").and_then(Value::as_array) {
+                                for t in texts.iter().take(4) {
+                                    let id = t.get("id").and_then(Value::as_i64).unwrap_or(0);
+                                    let val = t.get("value").and_then(Value::as_str).unwrap_or("");
+                                    let trimmed = val.trim();
+                                    if !trimmed.is_empty() {
+                                        let (clean, _) = crate::workspace_http::scrub_pii(trimmed);
+                                        let snippet: String = clean.chars().take(120).collect();
+                                        if let Some(info) = nodes.get_mut(&id) {
+                                            info.text = snippet.clone();
+                                        }
+                                        push_timeline(serde_json::json!({
+                                            "ts": ts,
+                                            "kind": "dom_text",
+                                            "node_id": id,
+                                            "text": snippet,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                        2 => {
+                            // MouseInteraction
+                            let interaction =
+                                data.get("type").and_then(Value::as_i64).unwrap_or(-1);
+                            let action = match interaction {
+                                2 => Some("click"),
+                                3 => Some("context_menu"),
+                                4 => Some("dblclick"),
+                                5 => Some("focus"),
+                                6 => Some("blur"),
+                                _ => None,
+                            };
+                            if let Some(action) = action {
+                                if matches!(action, "click" | "dblclick" | "context_menu") {
+                                    clicks += 1;
+                                }
+                                let id = data.get("id").and_then(Value::as_i64).unwrap_or(0);
+                                let target = nodes.get(&id);
+                                push_timeline(serde_json::json!({
+                                    "ts": ts,
+                                    "kind": action,
+                                    "node_id": id,
+                                    "selector": target.map(DomNodeInfo::selector),
+                                    "text": target.map(|t| t.text.as_str()).filter(|s| !s.is_empty()),
+                                    "x": data.get("x").and_then(Value::as_i64),
+                                    "y": data.get("y").and_then(Value::as_i64),
+                                }));
+                            }
+                        }
+                        3 => {
+                            scrolls += 1;
+                            let id = data.get("id").and_then(Value::as_i64).unwrap_or(0);
+                            push_timeline(serde_json::json!({
+                                "ts": ts,
+                                "kind": "scroll",
+                                "node_id": id,
+                                "x": data.get("x").and_then(Value::as_i64),
+                                "y": data.get("y").and_then(Value::as_i64),
+                            }));
+                        }
+                        4 => {
+                            let w = data.get("width").and_then(Value::as_u64).unwrap_or(0);
+                            let h = data.get("height").and_then(Value::as_u64).unwrap_or(0);
+                            if w > 0 && h > 0 {
+                                viewport = Some((w, h));
+                            }
+                            push_timeline(serde_json::json!({
+                                "ts": ts,
+                                "kind": "viewport_resize",
+                                "width": w,
+                                "height": h,
+                            }));
+                        }
+                        5 => {
+                            inputs += 1;
+                            let id = data.get("id").and_then(Value::as_i64).unwrap_or(0);
+                            let target = nodes.get(&id);
+                            let text_len = data
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(str::len)
+                                .unwrap_or(0);
+                            push_timeline(serde_json::json!({
+                                "ts": ts,
+                                "kind": "input",
+                                "node_id": id,
+                                "selector": target.map(DomNodeInfo::selector),
+                                "is_checked": data.get("isChecked").and_then(Value::as_bool),
+                                "text_length": text_len,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                5 => {
+                    custom_events += 1;
+                    let tag = data.get("tag").and_then(Value::as_str).unwrap_or("");
+                    let (clean_tag, _) = crate::workspace_http::scrub_pii(tag);
+                    push_timeline(serde_json::json!({
+                        "ts": ts,
+                        "kind": "custom",
+                        "tag": clean_tag,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Revalidate read capability before delivering decrypted replay insights.
+    state.revalidate_read(&project, principal, &reader).await?;
+
+    let mut out = serde_json::json!({
+        "session_id": session_id,
+        "mode": mode,
+        "chunks_indexed": total_chunks_indexed,
+        "chunks_inspected": chunks_inspected,
+        "gaps": gaps.runs.iter().map(|(a, b)| serde_json::json!([a, b])).collect::<Vec<_>>(),
+        "gaps_truncated": gaps.truncated,
+        "first_ts_ms": first_ts,
+        "last_ts_ms": last_ts,
+        "viewport": viewport.map(|(w, h)| serde_json::json!({ "width": w, "height": h })),
+        "urls": urls,
+        "counts": {
+            "rrweb_events": total_rrweb_events,
+            "full_snapshots": full_snapshots,
+            "clicks": clicks,
+            "inputs": inputs,
+            "scrolls": scrolls,
+            "mutations": mutations,
+            "custom": custom_events,
+        },
+    });
+
+    if mode == "timeline" {
+        out["timeline"] = Value::Array(timeline);
+        out["truncated"] = Value::Bool(timeline_truncated);
+    } else if mode == "dom_snapshot" {
+        out["snapshot_ts_ms"] = serde_json::json!(latest_snapshot_ts);
+        out["dom_elements"] = Value::Array(latest_outline);
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,5 +1387,42 @@ mod tests {
         }]);
         let allowed = BTreeSet::from([key.clone(), inner.clone()]);
         assert_eq!(allowed_keys(&events, &allowed), vec![key, inner]);
+    }
+
+    #[test]
+    fn collect_dom_nodes_builds_selectors_and_scrubs_pii() {
+        let root = serde_json::json!({
+            "type": 2,
+            "id": 1,
+            "tagName": "main",
+            "attributes": { "id": "app" },
+            "childNodes": [
+                {
+                    "type": 2,
+                    "id": 2,
+                    "tagName": "button",
+                    "attributes": { "id": "submit", "class": "btn primary" },
+                    "childNodes": [
+                        { "type": 3, "id": 3, "textContent": "Email alice@example.com now" }
+                    ]
+                }
+            ]
+        });
+        let mut nodes = std::collections::HashMap::new();
+        let mut outline = Vec::new();
+        let mut budget = 4096;
+        collect_dom_nodes(&root, &mut nodes, Some(&mut outline), &mut budget);
+        let btn = nodes.get(&2).expect("button node indexed");
+        assert_eq!(btn.selector(), "button#submit.btn.primary");
+        assert!(
+            !btn.text.contains("alice@example.com"),
+            "PII leaked: {}",
+            btn.text
+        );
+        assert!(
+            outline
+                .iter()
+                .any(|item| item["selector"] == "button#submit.btn.primary")
+        );
     }
 }

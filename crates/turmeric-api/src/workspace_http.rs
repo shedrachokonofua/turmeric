@@ -179,11 +179,21 @@ fn parse_uuid_pair(
         .map_err(|error| Problem::bad_request(error.body_text()))
 }
 
-fn actor_label(principal: &Principal) -> String {
-    match principal.actor {
+pub(crate) fn actor_label_for_org(principal: &Principal, org_id: Uuid) -> String {
+    match principal.actor_for_org(org_id) {
         turmeric_control::Actor::Platform => "platform".to_owned(),
         turmeric_control::Actor::Member(id) => format!("member:{id}"),
         turmeric_control::Actor::ServiceAccount(id) => format!("service-account:{id}"),
+        turmeric_control::Actor::Workload(subject) => format!("workload:{subject}"),
+    }
+}
+
+fn actor_label(principal: &Principal) -> String {
+    match &principal.actor {
+        turmeric_control::Actor::Platform => "platform".to_owned(),
+        turmeric_control::Actor::Member(id) => format!("member:{id}"),
+        turmeric_control::Actor::ServiceAccount(id) => format!("service-account:{id}"),
+        turmeric_control::Actor::Workload(subject) => format!("workload:{subject}"),
     }
 }
 
@@ -660,15 +670,15 @@ async fn list_alert_events(
     Ok(Json(json!({ "events": events })))
 }
 
-async fn simulate_alert(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
-) -> Result<Json<Value>, Problem> {
-    let (project_id, id) = parse_uuid_pair(path)?;
+pub(crate) async fn run_simulate_alert(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+    id: Uuid,
+) -> Result<Value, Problem> {
     let project = state
         .control
-        .resolve_project(project_id, &principal, Role::Viewer, Scope::QueryRead)
+        .resolve_project(project_id, principal, Role::Viewer, Scope::QueryRead)
         .await?;
     let alert = state.control.get_alert(project.id, id).await?;
     let threshold = alert
@@ -680,8 +690,8 @@ async fn simulate_alert(
     let (observed, would_fire, detail) = match alert.kind.as_str() {
         "error_spike" => {
             let errors = debug::query_errors(
-                &state,
-                &principal,
+                state,
+                principal,
                 project.id,
                 &debug::ErrorsFilter {
                     limit: Some(50),
@@ -701,8 +711,8 @@ async fn simulate_alert(
         }
         "frustration_spike" => {
             let sessions = debug::query_sessions(
-                &state,
-                &principal,
+                state,
+                principal,
                 project.id,
                 &debug::SessionsFilter {
                     min_frustration: Some(threshold as u64),
@@ -722,8 +732,8 @@ async fn simulate_alert(
         }
         _ => {
             let cmp = debug::query_release_compare(
-                &state,
-                &principal,
+                state,
+                principal,
                 project.id,
                 &debug::ReleaseCompareQuery::default(),
             )
@@ -741,7 +751,7 @@ async fn simulate_alert(
         }
     };
 
-    Ok(Json(json!({
+    Ok(json!({
         "alert_id": alert.id,
         "name": alert.name,
         "kind": alert.kind,
@@ -749,7 +759,18 @@ async fn simulate_alert(
         "observed": observed,
         "would_fire": would_fire,
         "detail": detail,
-    })))
+    }))
+}
+
+async fn simulate_alert(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Result<Json<Value>, Problem> {
+    let (project_id, id) = parse_uuid_pair(path)?;
+    Ok(Json(
+        run_simulate_alert(&state, &principal, project_id, id).await?,
+    ))
 }
 
 // ============================================================================
@@ -891,29 +912,29 @@ async fn call_llm_chat(
         .map(str::to_owned)
 }
 
-async fn run_scanner(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
-    body: Option<Json<RunScannerBody>>,
-) -> Result<Json<Value>, Problem> {
-    let (project_id, scanner_id) = parse_uuid_pair(path)?;
+pub(crate) async fn execute_scanner(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+    scanner_id: Uuid,
+    session_id: Option<&str>,
+    limit: Option<u64>,
+) -> Result<Value, Problem> {
     let project = state
         .control
-        .resolve_project(project_id, &principal, Role::Member, Scope::QueryWrite)
+        .resolve_project(project_id, principal, Role::Member, Scope::QueryWrite)
         .await?;
     let scanner = state.control.get_scanner(project.id, scanner_id).await?;
-    let opts = body.map(|Json(b)| b).unwrap_or_default();
 
-    let session_ids: Vec<String> = if let Some(sid) = opts.session_id.filter(|s| !s.is_empty()) {
-        vec![sid]
+    let session_ids: Vec<String> = if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        vec![sid.to_owned()]
     } else {
         let sessions = debug::query_sessions(
-            &state,
-            &principal,
+            state,
+            principal,
             project.id,
             &debug::SessionsFilter {
-                limit: Some(opts.limit.unwrap_or(5).clamp(1, 20)),
+                limit: Some(limit.unwrap_or(5).clamp(1, 20)),
                 ..Default::default()
             },
         )
@@ -928,7 +949,7 @@ async fn run_scanner(
         if scanner.max_budget_cents > 0 && spent_cents >= scanner.max_budget_cents {
             break;
         }
-        let Ok(bundle) = debug::load_session_bundle(&state, &principal, project.id, &sid).await
+        let Ok(bundle) = debug::load_session_bundle(state, principal, project.id, &sid).await
         else {
             continue;
         };
@@ -962,7 +983,6 @@ async fn run_scanner(
             };
             (first_line, llm_text, score, sev, 1)
         } else {
-            // Deterministic fallback using turmeric-derive root-cause & dossier
             let score = (bundle.summary.notability as f64) / 100.0;
             let (title, summary, sev) = if let Some(top) = root_cause.findings.first() {
                 (
@@ -1037,8 +1057,27 @@ async fn run_scanner(
         results.push(stored);
     }
 
+    Ok(json!({ "results": results, "spent_cents": spent_cents }))
+}
+
+async fn run_scanner(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    body: Option<Json<RunScannerBody>>,
+) -> Result<Json<Value>, Problem> {
+    let (project_id, scanner_id) = parse_uuid_pair(path)?;
+    let opts = body.map(|Json(b)| b).unwrap_or_default();
     Ok(Json(
-        json!({ "results": results, "spent_cents": spent_cents }),
+        execute_scanner(
+            &state,
+            &principal,
+            project_id,
+            scanner_id,
+            opts.session_id.as_deref(),
+            opts.limit,
+        )
+        .await?,
     ))
 }
 
@@ -1079,16 +1118,14 @@ async fn rate_scanner_result(
     Ok(Json(json!(updated)))
 }
 
-/// "What to watch" prioritized feed combining notable sessions, top errors, and scanner results.
-async fn ai_watch_feed(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    path: Result<Path<Uuid>, PathRejection>,
-) -> Result<Json<Value>, Problem> {
-    let project_id = parse_uuid(path)?;
+pub(crate) async fn build_ai_watch_feed(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+) -> Result<Value, Problem> {
     let sessions = debug::query_sessions(
-        &state,
-        &principal,
+        state,
+        principal,
         project_id,
         &debug::SessionsFilter {
             min_notability: Some(15),
@@ -1098,8 +1135,8 @@ async fn ai_watch_feed(
     )
     .await?;
     let errors = debug::query_errors(
-        &state,
-        &principal,
+        state,
+        principal,
         project_id,
         &debug::ErrorsFilter {
             limit: Some(10),
@@ -1112,11 +1149,23 @@ async fn ai_watch_feed(
         .list_scanner_results(project_id, 20)
         .await
         .unwrap_or_default();
-    Ok(Json(json!({
+    Ok(json!({
         "notable_sessions": sessions,
         "top_errors": errors,
         "scanner_findings": scanner_results,
-    })))
+    }))
+}
+
+/// "What to watch" prioritized feed combining notable sessions, top errors, and scanner results.
+async fn ai_watch_feed(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<Value>, Problem> {
+    let project_id = parse_uuid(path)?;
+    Ok(Json(
+        build_ai_watch_feed(&state, &principal, project_id).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1125,22 +1174,26 @@ struct InvestigateBody {
     session_id: Option<String>,
 }
 
-async fn ai_investigate(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    path: Result<Path<Uuid>, PathRejection>,
-    Json(body): Json<InvestigateBody>,
-) -> Result<Json<Value>, Problem> {
-    let project_id = parse_uuid(path)?;
-    if body.question.trim().is_empty() {
+pub(crate) async fn run_ai_investigate(
+    state: &AppState,
+    principal: &Principal,
+    project_id: Uuid,
+    question: &str,
+    session_id: Option<&str>,
+) -> Result<Value, Problem> {
+    if question.trim().is_empty() {
         return Err(Problem::bad_request("question is required"));
     }
+    state
+        .control
+        .resolve_project(project_id, principal, Role::Viewer, Scope::EventsRead)
+        .await?;
 
     let mut context_blocks = Vec::new();
     let mut citations = Vec::new();
 
-    if let Some(sid) = body.session_id.as_deref().filter(|s| !s.is_empty())
-        && let Ok(bundle) = debug::load_session_bundle(&state, &principal, project_id, sid).await
+    if let Some(sid) = session_id.filter(|s| !s.is_empty())
+        && let Ok(bundle) = debug::load_session_bundle(state, principal, project_id, sid).await
     {
         let dossier = build_dossier(&bundle);
         let rc = analyze_root_cause(&bundle);
@@ -1153,8 +1206,8 @@ async fn ai_investigate(
     }
 
     let recent_errors = debug::query_errors(
-        &state,
-        &principal,
+        state,
+        principal,
         project_id,
         &debug::ErrorsFilter {
             limit: Some(10),
@@ -1176,8 +1229,8 @@ async fn ai_investigate(
     }
 
     let recent_sessions = debug::query_sessions(
-        &state,
-        &principal,
+        state,
+        principal,
         project_id,
         &debug::SessionsFilter {
             limit: Some(10),
@@ -1195,10 +1248,7 @@ async fn ai_investigate(
 
     let context = context_blocks.join("\n\n");
     let system_prompt = "You are Turmeric's Frontend Debugging Investigator. Answer the engineer's question directly using ONLY the telemetry evidence below. Cite session_ids, error fingerprints, HTTP status codes, and trace_ids. Keep it actionable.";
-    let user_prompt = format!(
-        "Question: {}\n\nTelemetry Evidence:\n{}",
-        body.question, context
-    );
+    let user_prompt = format!("Question: {question}\n\nTelemetry Evidence:\n{context}");
 
     let (answer, mode) = if let Some(llm_reply) =
         call_llm_chat(system_prompt, &user_prompt, "").await
@@ -1208,7 +1258,7 @@ async fn ai_investigate(
     } else {
         let mut lines = vec![format!(
             "Deterministic investigation for: \"{}\"",
-            body.question.trim()
+            question.trim()
         )];
         lines.push(format!(
             "- Analyzed {} recent sessions and {} fingerprinted error groups.",
@@ -1239,11 +1289,30 @@ async fn ai_investigate(
         (lines.join("\n"), "deterministic")
     };
 
-    Ok(Json(json!({
+    Ok(json!({
         "answer": answer,
         "mode": mode,
         "citations": citations,
-    })))
+    }))
+}
+
+async fn ai_investigate(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Uuid>, PathRejection>,
+    Json(body): Json<InvestigateBody>,
+) -> Result<Json<Value>, Problem> {
+    let project_id = parse_uuid(path)?;
+    Ok(Json(
+        run_ai_investigate(
+            &state,
+            &principal,
+            project_id,
+            &body.question,
+            body.session_id.as_deref(),
+        )
+        .await?,
+    ))
 }
 
 // ============================================================================

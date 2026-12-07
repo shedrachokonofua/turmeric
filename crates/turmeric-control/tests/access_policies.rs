@@ -296,13 +296,13 @@ async fn empty_assignments_are_unrestricted_only_within_authorized_projects() {
     assert!(!service_restricted.is_unrestricted());
     assert_eq!(service_restricted.policies[0].version, 1);
 
-    let platform = Principal {
-        org: f.org,
-        actor: Actor::Platform,
-        role: Role::Owner,
-        scopes: vec![Scope::EventsRead],
-        project: None,
-    };
+    let platform = Principal::single_org(
+        f.org,
+        Actor::Platform,
+        Role::Owner,
+        vec![Scope::EventsRead],
+        None,
+    );
     assert!(matches!(
         f.control
             .resolve_effective_access(&platform, f.project)
@@ -1322,13 +1322,13 @@ async fn removing_a_member_keeps_history_but_cannot_resolve_it() {
     assert_eq!(bindings.len(), 1);
     assert!(bindings[0].active);
 
-    let orphan = Principal {
-        org: f.org,
-        actor: Actor::Member(f.second_member),
-        role: Role::Member,
-        scopes: vec![Scope::EventsRead],
-        project: None,
-    };
+    let orphan = Principal::single_org(
+        f.org,
+        Actor::Member(f.second_member),
+        Role::Member,
+        vec![Scope::EventsRead],
+        None,
+    );
     assert!(matches!(
         f.control.resolve_effective_access(&orphan, f.project).await,
         Err(Error::NotFound("member"))

@@ -379,13 +379,8 @@ fn authorization_matrix_denies_writes_and_cross_org() {
             };
             for min_role in [Role::Viewer, Role::Member, Role::Admin, Role::Owner] {
                 for (scope, writes) in scopes {
-                    let principal = Principal {
-                        org,
-                        actor: actor.clone(),
-                        role,
-                        scopes: vec![scope],
-                        project: Some(pinned),
-                    };
+                    let principal =
+                        Principal::single_org(org, actor.clone(), role, vec![scope], Some(pinned));
                     let allowed = effective >= min_role && !(writes && effective == Role::Viewer);
                     assert_eq!(
                         require(&principal, min_role, scope, org).is_ok(),
@@ -399,13 +394,8 @@ fn authorization_matrix_denies_writes_and_cross_org() {
                     );
                 }
             }
-            let principal = Principal {
-                org,
-                actor: actor.clone(),
-                role,
-                scopes: Scope::ALL.to_vec(),
-                project: Some(pinned),
-            };
+            let principal =
+                Principal::single_org(org, actor.clone(), role, Scope::ALL.to_vec(), Some(pinned));
             require_project(&principal, pinned).expect("pinned project");
             assert!(require_project(&principal, other).is_err());
             let org_wide = Principal {
@@ -415,6 +405,78 @@ fn authorization_matrix_denies_writes_and_cross_org() {
             require_project(&org_wide, other).expect("org-wide token");
         }
     }
+}
+
+#[test]
+fn multi_org_grants_and_catalog_only_are_enforced_strictly() {
+    let org_a = Uuid::new_v4();
+    let org_b = Uuid::new_v4();
+    let org_c = Uuid::new_v4();
+    let member_a = Uuid::new_v4();
+    let member_b = Uuid::new_v4();
+
+    let multi = Principal {
+        org: org_a,
+        actor: Actor::Member(member_a),
+        role: Role::Owner,
+        scopes: Scope::ALL.to_vec(),
+        project: None,
+        org_grants: Some(vec![
+            turmeric_control::OrgGrant {
+                org_id: org_a,
+                actor: Actor::Member(member_a),
+                role: Role::Owner,
+                scopes: Scope::ALL.to_vec(),
+            },
+            turmeric_control::OrgGrant {
+                org_id: org_b,
+                actor: Actor::Member(member_b),
+                role: Role::Viewer,
+                scopes: vec![Scope::ProjectsRead, Scope::EventsRead],
+            },
+        ]),
+        catalog_only: false,
+        jwt_subject: Some("sub-1".into()),
+        client_id: Some("meridian-exchange".into()),
+        on_behalf_of: None,
+    };
+
+    assert!(require(&multi, Role::Owner, Scope::AuditRead, org_a).is_ok());
+    assert!(require(&multi, Role::Viewer, Scope::EventsRead, org_b).is_ok());
+    assert!(require(&multi, Role::Member, Scope::QueryWrite, org_b).is_err());
+    assert!(require(&multi, Role::Viewer, Scope::ProjectsRead, org_c).is_err());
+    assert_eq!(multi.actor_for_org(org_a), Actor::Member(member_a));
+    assert_eq!(multi.actor_for_org(org_b), Actor::Member(member_b));
+    assert!(multi.for_org(org_c).is_none());
+
+    // Workload actor never acts as Platform.
+    let workload = Principal {
+        org: org_a,
+        actor: Actor::Workload("agent:personal/personal/dev".into()),
+        role: Role::Viewer,
+        scopes: vec![Scope::ProjectsRead],
+        project: None,
+        org_grants: Some(vec![turmeric_control::OrgGrant {
+            org_id: org_a,
+            actor: Actor::Workload("agent:personal/personal/dev".into()),
+            role: Role::Viewer,
+            scopes: vec![Scope::ProjectsRead],
+        }]),
+        catalog_only: false,
+        jwt_subject: Some("agent:personal/personal/dev".into()),
+        client_id: None,
+        on_behalf_of: Some("user-1".into()),
+    };
+    assert!(require(&workload, Role::Viewer, Scope::ProjectsRead, org_a).is_ok());
+    assert!(require(&workload, Role::Viewer, Scope::ProjectsRead, org_b).is_err());
+
+    // Catalog-only discovery principal is denied on every org/scope.
+    let catalog = Principal {
+        catalog_only: true,
+        ..multi
+    };
+    assert!(require(&catalog, Role::Viewer, Scope::ProjectsRead, org_a).is_err());
+    assert!(catalog.for_org(org_a).is_none());
 }
 
 #[test]
