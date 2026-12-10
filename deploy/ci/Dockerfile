@@ -37,11 +37,14 @@
 
 FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
-RUN apt-get update \
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,id=apt-cache-turmeric-ci,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-turmeric-ci,target=/var/lib/apt,sharing=locked \
+    apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
-    && rm -rf /var/lib/apt/lists/*
+        curl
 
 # initdb and postgres refuse to run as root. When GitLab runs the image as
 # root, deploy/ci/postgres.sh drops to the postgres user; the Cicada sandbox
@@ -92,7 +95,9 @@ COPY --from=docker.io/alpine/helm:4.3.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3
 
 ENV PATH=/usr/lib/postgresql/17/bin:/usr/local/go/bin:$PATH \
     GOBIN=/usr/local/bin
-RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
+RUN --mount=type=cache,id=go-mod-turmeric-ci,target=/go/pkg/mod \
+    --mount=type=cache,id=go-build-turmeric-ci,target=/root/.cache/go-build \
+    go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
 
 ARG TARGETARCH
 ARG BUN_VERSION=1.3.14
@@ -123,7 +128,10 @@ RUN set -eux; \
     helm version
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN bunx playwright@1.50.1 install --with-deps chromium
+RUN --mount=type=cache,id=apt-cache-turmeric-ci,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-turmeric-ci,target=/var/lib/apt,sharing=locked \
+    --mount=type=cache,id=bun-turmeric-ci,target=/root/.bun/install/cache \
+    bunx playwright@1.50.1 install --with-deps chromium
 
 # The toolchain rust-toolchain.toml selects must be provisioned at image build
 # time. The base image installs the minimal profile (rustc, cargo, rust-std):

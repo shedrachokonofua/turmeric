@@ -6,11 +6,10 @@
 #   check   — Rust fmt/clippy/build, Go fmt/vet/test, and xcaddy build/adapt.
 #   test    — cargo test --workspace with Postgres, NATS, ClickHouse and MinIO
 #             started inside the job from the CI image (.services).
-#   images  — buildah build of the turmeric image, on main and tags.
+#   images  — rootless mTLS BuildKit build of the turmeric image, on main and tags.
 #
-# The runner tags, the .buildah template, registry login, image naming and
-# the in-job NATS start are taken from daimyo's .gitlab-ci.yml, which proves
-# them on this fleet. Every merge request runs a pipeline (Cicada gates review
+# Container builds use the shared rootless mTLS BuildKit StatefulSet. Every
+# merge request runs a pipeline (Cicada gates review
 # and landing on its head's result), but only the jobs its changes can affect:
 # see the .on-* rules. Main and tag pipelines run every job.
 #
@@ -27,9 +26,6 @@ stages:
 variables:
   CARGO_TERM_COLOR: "always"
   RUST_BACKTRACE: "1"
-  # Nested Buildah on the k8s runners: keep vfs until the substrate changes.
-  STORAGE_DRIVER: "vfs"
-  BUILDAH_FORMAT: "docker"
 
 # Cancel superseded pipelines before they compete for runners.
 workflow:
@@ -55,14 +51,25 @@ default:
     when:
       - runner_system_failure
 
-.buildah:
-  image: quay.io/buildah/stable:latest
-  tags:
-    - buildah
+.buildkit:
+  image:
+    name: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+    entrypoint: [""]
   cache: []
+  variables:
+    DOCKER_CONFIG: /tmp/docker-config
   before_script:
-    - buildah --version
-    - echo "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - mkdir -p "$DOCKER_CONFIG"
+    - |
+      AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$AUTH" > "$DOCKER_CONFIG/config.json"
+    - |
+      buildctl \
+        --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        debug workers
 
 # Path filters, merge-request pipelines only: a job runs when the MR changes
 # something it reads (the lists include cross-directory test inputs: Rust
@@ -166,7 +173,7 @@ default:
 ci:retag:
   stage: prepare
   image:
-    name: gcr.io/go-containerregistry/crane:debug
+    name: quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
     entrypoint: [""]
   cache: []
   needs: []
@@ -185,13 +192,13 @@ ci:retag:
   script:
     - INPUTS=$( (sha256sum rust-toolchain.toml; find deploy/ci -type f | sort | xargs sha256sum) | sha256sum | cut -c1-16)
     - echo "CI_INPUTS=$INPUTS" > ci-image.env
-    - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - echo "$CI_REGISTRY_PASSWORD" | skopeo login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
     - |
-      if crane digest "$IMAGE:inputs-$INPUTS" >/dev/null 2>&1; then
-        crane tag "$IMAGE:inputs-$INPUTS" "$CI_COMMIT_SHA"
-        if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then crane tag "$IMAGE:inputs-$INPUTS" latest; fi
+      if skopeo inspect --raw "docker://$IMAGE:inputs-$INPUTS" >/dev/null 2>&1; then
+        skopeo copy --all "docker://$IMAGE:inputs-$INPUTS" "docker://$IMAGE:$CI_COMMIT_SHA"
+        if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then skopeo copy --all "docker://$IMAGE:inputs-$INPUTS" "docker://$IMAGE:latest"; fi
         echo "CI_IMAGE_READY=1" >> ci-image.env
-        echo "ci:$CI_COMMIT_SHA -> ci:inputs-$INPUTS ($(crane digest "$IMAGE:$CI_COMMIT_SHA"))"
+        echo "ci:$CI_COMMIT_SHA -> ci:inputs-$INPUTS"
       else
         echo "CI_IMAGE_READY=0" >> ci-image.env
         echo "no ci:inputs-$INPUTS yet: build:ci builds it"
@@ -201,7 +208,7 @@ ci:retag:
       dotenv: ci-image.env
 
 build:ci:
-  extends: .buildah
+  extends: .buildkit
   stage: prepare
   needs:
     - job: ci:retag
@@ -215,13 +222,25 @@ build:ci:
         exit 0
       fi
     - CACHE_IMAGE="$IMAGE/cache"
-    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f deploy/ci/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" -t "$IMAGE:inputs-$CI_INPUTS" -t "$IMAGE:latest" .
-    - buildah push "$IMAGE:$CI_COMMIT_SHA"
-    - buildah push "$IMAGE:inputs-$CI_INPUTS"
     - |
-      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
-        buildah push "$IMAGE:latest"
+      PUSH_NAMES="$IMAGE:$CI_COMMIT_SHA"
+      PUSH_NAMES="$PUSH_NAMES,$IMAGE:inputs-$CI_INPUTS"
+      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
+        PUSH_NAMES="$PUSH_NAMES,$IMAGE:latest"
       fi
+      buildctl \
+        --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        build \
+        --frontend=dockerfile.v0 \
+        --local context=. \
+        --local dockerfile=deploy/ci \
+        --opt platform=linux/amd64 \
+        --import-cache "type=registry,ref=$CACHE_IMAGE" \
+        --export-cache "type=registry,ref=$CACHE_IMAGE,mode=max" \
+        --output "type=image,\"name=$PUSH_NAMES\",push=true"
 
 # Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
 # pipeline whose dependencies did not change reuses the previous compile.
@@ -499,7 +518,7 @@ runtime-budget:
       - e2e/benchmark-results/runtime
 
 build:turmeric:
-  extends: .buildah
+  extends: .buildkit
   stage: images
   # Images build per commit without waiting for check/test; the quality gate
   # still fails the pipeline.
@@ -511,18 +530,27 @@ build:turmeric:
     IMAGE: $CI_REGISTRY_IMAGE/turmeric
   script:
     - CACHE_IMAGE="$IMAGE/cache"
-    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" .
-    - buildah push "$IMAGE:$CI_COMMIT_SHA"
     - |
-      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
-        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:main"
-        buildah push "$IMAGE:main"
+      PUSH_NAMES="$IMAGE:$CI_COMMIT_SHA"
+      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
+        PUSH_NAMES="$PUSH_NAMES,$IMAGE:main"
       fi
-    - |
-      if [ -n "$CI_COMMIT_TAG" ]; then
-        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:$CI_COMMIT_TAG"
-        buildah push "$IMAGE:$CI_COMMIT_TAG"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        PUSH_NAMES="$PUSH_NAMES,$IMAGE:$CI_COMMIT_TAG"
       fi
+      buildctl \
+        --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        build \
+        --frontend=dockerfile.v0 \
+        --local context=. \
+        --local dockerfile=. \
+        --opt platform=linux/amd64 \
+        --import-cache "type=registry,ref=$CACHE_IMAGE" \
+        --export-cache "type=registry,ref=$CACHE_IMAGE,mode=max" \
+        --output "type=image,\"name=$PUSH_NAMES\",push=true"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG

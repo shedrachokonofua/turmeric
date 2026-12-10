@@ -44,13 +44,14 @@ describe("UI build integration", () => {
     expect(dockerfile).toContain('echo "${bun_sha}  /tmp/bun.zip" | sha256sum -c -');
     expect(dockerfile).not.toContain("bun.sh/install");
     expect(dockerfile).toContain(
-      "COPY ui ui\nRUN cd ui && bun install --frozen-lockfile && bun run build",
+      "COPY ui ui\nRUN --mount=type=cache,id=bun-turmeric-ui,target=/root/.bun/install/cache \\\n    cd ui && bun install --frozen-lockfile && bun run build",
     );
     expect(dockerfile).toContain(
-      "COPY sdk/browser sdk/browser\nRUN cd sdk/browser && bun install --frozen-lockfile && bun run build",
+      "COPY sdk/browser sdk/browser\nRUN --mount=type=cache,id=bun-turmeric-sdk,target=/root/.bun/install/cache \\\n    cd sdk/browser && bun install --frozen-lockfile && bun run build",
     );
     expect(dockerfile).toContain(
-      "FROM cacher AS builder\nCOPY . .\nCOPY --from=ui /src/ui/build /src/ui/build\nCOPY --from=sdk /src/sdk/browser/dist /src/sdk/browser/dist\nRUN cargo build",
+      "FROM cacher AS builder\nCOPY . .\nCOPY --from=ui /src/ui/build /src/ui/build\nCOPY --from=sdk /src/sdk/browser/dist /src/sdk/browser/dist\nRUN --mount=type=cache,id=cargo-reg-turmeric,target=/usr/local/cargo/registry,sharing=locked",
     );
+    expect(dockerfile).toContain("cargo build --release --locked --bin turmeric");
   });
 });
