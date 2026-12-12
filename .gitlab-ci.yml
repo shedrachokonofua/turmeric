@@ -23,18 +23,33 @@ stages:
   - budget
   - images
 
+include:
+  - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
+  - component: $CI_SERVER_FQDN/so/ci-templates/ci-image@1
+    inputs:
+      job_name: build:ci
+      stage: prepare
+      context: "."
+      dockerfile: deploy/ci/Dockerfile
+      input_paths: "deploy/ci rust-toolchain.toml"
+  - component: $CI_SERVER_FQDN/so/ci-templates/image@1
+    inputs:
+      job_name: build:turmeric
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/turmeric"
+      branch_tag: main
+      rules:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+        - if: $CI_COMMIT_TAG
+  - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
+    inputs:
+      charts: deploy/helm/turmeric
+      check_stage: check
+      publish_stage: images
+
 variables:
   CARGO_TERM_COLOR: "always"
   RUST_BACKTRACE: "1"
-
-# Cancel superseded pipelines before they compete for runners.
-workflow:
-  auto_cancel:
-    on_new_commit: interruptible
-  rules:
-    - if: $CI_COMMIT_TAG
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 # Check/test jobs run in the CI image this pipeline's build:ci produced
 # (deploy/ci): Rust, curl, Postgres, nats-server, clickhouse, minio, bun, Go,
@@ -51,25 +66,14 @@ default:
     when:
       - runner_system_failure
 
-.buildkit:
-  image:
-    name: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
-    entrypoint: [""]
-  cache: []
-  variables:
-    DOCKER_CONFIG: /tmp/docker-config
-  before_script:
-    - mkdir -p "$DOCKER_CONFIG"
-    - |
-      AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
-      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$AUTH" > "$DOCKER_CONFIG/config.json"
-    - |
-      buildctl \
-        --addr "$BUILDKIT_HOST" \
-        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
-        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
-        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
-        debug workers
+# Never auto-cancelled by a newer push: every main commit's image must publish.
+build:turmeric:
+  interruptible: false
+
+# helm-test already validates deploy/helm/turmeric with values-example.yaml + render-test.sh.
+chart:check:
+  rules:
+    - when: never
 
 # Path filters, merge-request pipelines only: a job runs when the MR changes
 # something it reads (the lists include cross-directory test inputs: Rust
@@ -160,87 +164,8 @@ default:
         - Taskfile.yml
         - .gitlab-ci.yml
 
-# The CI image publishes on every pipeline: ci:<full commit sha> always (the
-# digest of that tag is what Cicada picks for the writer/acceptance sandbox),
-# and :latest only on the default branch (never from an MR pipeline).
-#
-# Its content depends only on deploy/ci/ and rust-toolchain.toml, so it is
-# keyed on a hash of those files: ci:inputs-<hash>. ci:retag points the new
-# tags at that image registry-side (no layer pull or push, as daimyo's
-# tag-unchanged does); build:ci builds only when no image exists for the hash.
-# Rebuilding an unchanged image took 8 min median and up to 31 (vfs pulls of
-# every base image even on full cache hits).
-ci:retag:
-  stage: prepare
-  image:
-    name: quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
-    entrypoint: [""]
-  cache: []
-  needs: []
-  # This job runs before any test can assert the runner is healthy. The k8s
-  # runner drops prepare pods the same way it drops e2e pods (empty log,
-  # pipeline 11769), and the default retry covers runner_system_failure only,
-  # so retry the other infrastructure classes like .on-system does.
-  retry:
-    max: 2
-    when:
-      - runner_system_failure
-      - unknown_failure
-      - stuck_or_timeout_failure
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/ci
-  script:
-    - INPUTS=$( (sha256sum rust-toolchain.toml; find deploy/ci -type f | sort | xargs sha256sum) | sha256sum | cut -c1-16)
-    - echo "CI_INPUTS=$INPUTS" > ci-image.env
-    - echo "$CI_REGISTRY_PASSWORD" | skopeo login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - |
-      if skopeo inspect --raw "docker://$IMAGE:inputs-$INPUTS" >/dev/null 2>&1; then
-        skopeo copy --all "docker://$IMAGE:inputs-$INPUTS" "docker://$IMAGE:$CI_COMMIT_SHA"
-        if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then skopeo copy --all "docker://$IMAGE:inputs-$INPUTS" "docker://$IMAGE:latest"; fi
-        echo "CI_IMAGE_READY=1" >> ci-image.env
-        echo "ci:$CI_COMMIT_SHA -> ci:inputs-$INPUTS"
-      else
-        echo "CI_IMAGE_READY=0" >> ci-image.env
-        echo "no ci:inputs-$INPUTS yet: build:ci builds it"
-      fi
-  artifacts:
-    reports:
-      dotenv: ci-image.env
-
-build:ci:
-  extends: .buildkit
-  stage: prepare
-  needs:
-    - job: ci:retag
-      artifacts: true
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/ci
-  script:
-    - |
-      if [ "$CI_IMAGE_READY" = "1" ]; then
-        echo "ci:$CI_COMMIT_SHA already tagged from ci:inputs-$CI_INPUTS"
-        exit 0
-      fi
-    - CACHE_IMAGE="$IMAGE/cache"
-    - |
-      PUSH_NAMES="$IMAGE:$CI_COMMIT_SHA"
-      PUSH_NAMES="$PUSH_NAMES,$IMAGE:inputs-$CI_INPUTS"
-      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
-        PUSH_NAMES="$PUSH_NAMES,$IMAGE:latest"
-      fi
-      buildctl \
-        --addr "$BUILDKIT_HOST" \
-        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
-        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
-        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
-        build \
-        --frontend=dockerfile.v0 \
-        --local context=. \
-        --local dockerfile=deploy/ci \
-        --opt platform=linux/amd64 \
-        --import-cache "type=registry,ref=$CACHE_IMAGE" \
-        --export-cache "type=registry,ref=$CACHE_IMAGE,mode=max" \
-        --output "type=image,\"name=$PUSH_NAMES\",push=true"
+# CI image provisioning (`build:ci`) is provided by `so/ci-templates/ci-image@1`
+# above (single-pod content-addressed skopeo retag on hit, BuildKit on miss).
 
 # Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
 # pipeline whose dependencies did not change reuses the previous compile.
@@ -516,60 +441,3 @@ runtime-budget:
     when: always
     paths:
       - e2e/benchmark-results/runtime
-
-build:turmeric:
-  extends: .buildkit
-  stage: images
-  # Images build per commit without waiting for check/test; the quality gate
-  # still fails the pipeline.
-  needs: []
-  # Never auto-cancelled by a newer push: every main commit's image must
-  # publish, or a busy main never yields an image to deploy.
-  interruptible: false
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/turmeric
-  script:
-    - CACHE_IMAGE="$IMAGE/cache"
-    - |
-      PUSH_NAMES="$IMAGE:$CI_COMMIT_SHA"
-      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
-        PUSH_NAMES="$PUSH_NAMES,$IMAGE:main"
-      fi
-      if [ -n "${CI_COMMIT_TAG:-}" ]; then
-        PUSH_NAMES="$PUSH_NAMES,$IMAGE:$CI_COMMIT_TAG"
-      fi
-      buildctl \
-        --addr "$BUILDKIT_HOST" \
-        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
-        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
-        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
-        build \
-        --frontend=dockerfile.v0 \
-        --local context=. \
-        --local dockerfile=. \
-        --opt platform=linux/amd64 \
-        --import-cache "type=registry,ref=$CACHE_IMAGE" \
-        --export-cache "type=registry,ref=$CACHE_IMAGE,mode=max" \
-        --output "type=image,\"name=$PUSH_NAMES\",push=true"
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-    - if: $CI_COMMIT_TAG
-
-# Publish the Turmeric Helm chart as an OCI artifact pinned to the main commit SHA
-# so aether k8s-apps can pull it remotely without a local sibling checkout.
-chart-publish:
-  stage: images
-  image:
-    name: alpine/helm:3.17.3
-    entrypoint: [""]
-  needs: []
-  cache: []
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  script:
-    - helm lint deploy/helm/turmeric
-    - export CHART_VERSION="0.1.0-g${CI_COMMIT_SHA}"
-    - printf "%s" "$CI_REGISTRY_PASSWORD" | helm registry login "$CI_REGISTRY" --username "$CI_REGISTRY_USER" --password-stdin
-    - mkdir -p chart-dist
-    - helm package deploy/helm/turmeric --destination chart-dist --version "$CHART_VERSION" --app-version "$CI_COMMIT_SHA"
-    - helm push "chart-dist/turmeric-${CHART_VERSION}.tgz" "oci://${CI_REGISTRY_IMAGE}/charts"

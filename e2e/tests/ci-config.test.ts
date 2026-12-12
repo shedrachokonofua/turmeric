@@ -108,15 +108,18 @@ test("CI image provisions the toolchain rust-toolchain.toml selects, offline", (
   expect(docker).toContain('grep -F "rustc $channel ("');
   expect(docker).toContain("&& cargo fmt --version");
   expect(docker).toContain("&& cargo clippy --version");
-  // The image is keyed on its inputs (ci:inputs-<hash>), so a pin change
-  // gets a new image and cannot leave a sandbox on a stale toolchain.
-  const retag = ci["ci:retag"].script.join("\n");
-  expect(retag).toContain("rust-toolchain.toml");
-  expect(retag).toContain("find deploy/ci -type f");
+  // The image is keyed on its inputs via so/ci-templates/ci-image@1, so a pin
+  // change gets a new image and cannot leave a sandbox on a stale toolchain.
+  const ciImage = (ci.include as Array<Record<string, any>>).find(
+    (entry) => typeof entry?.component === "string" && entry.component.includes("/so/ci-templates/ci-image@"),
+  );
+  expect(ciImage).toBeDefined();
+  expect(ciImage?.inputs?.job_name).toBe("build:ci");
+  expect(ciImage?.inputs?.input_paths).toContain("deploy/ci");
+  expect(ciImage?.inputs?.input_paths).toContain("rust-toolchain.toml");
   // build:ci tags the image by commit: jobs must consume that image, not
   // main's last :latest (which never has an MR's Dockerfile changes).
   expect(ci.default.image).toBe("$CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA");
-  expect(ci["build:ci"].script.join("\n")).toContain('"$IMAGE:$CI_COMMIT_SHA"');
 });
 
 test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
