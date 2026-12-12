@@ -554,3 +554,22 @@ build:turmeric:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
+
+# Publish the Turmeric Helm chart as an OCI artifact pinned to the main commit SHA
+# so aether k8s-apps can pull it remotely without a local sibling checkout.
+chart-publish:
+  stage: images
+  image:
+    name: alpine/helm:3.17.3
+    entrypoint: [""]
+  needs: []
+  cache: []
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - helm lint deploy/helm/turmeric
+    - export CHART_VERSION="0.1.0-g${CI_COMMIT_SHA}"
+    - printf "%s" "$CI_REGISTRY_PASSWORD" | helm registry login "$CI_REGISTRY" --username "$CI_REGISTRY_USER" --password-stdin
+    - mkdir -p chart-dist
+    - helm package deploy/helm/turmeric --destination chart-dist --version "$CHART_VERSION" --app-version "$CI_COMMIT_SHA"
+    - helm push "chart-dist/turmeric-${CHART_VERSION}.tgz" "oci://${CI_REGISTRY_IMAGE}/charts"
