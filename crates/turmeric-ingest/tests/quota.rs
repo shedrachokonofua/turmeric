@@ -69,6 +69,7 @@ impl Source for Data {
                 self.entered.notify_one();
                 self.gate.acquire().await.unwrap().forget();
             }
+            let candidates: std::collections::HashSet<_> = candidates.iter().collect();
             Ok(Evidence {
                 usage: Usage {
                     events: usage,
@@ -77,13 +78,18 @@ impl Source for Data {
                 visible: visible
                     .into_iter()
                     .filter(|(identity, _)| candidates.contains(identity))
-                    .map(|(contribution, events)| VisibleContribution {
-                        contribution,
-                        day: range.start,
-                        usage: Usage {
-                            events,
-                            ..Usage::default()
-                        },
+                    .map(|(contribution, amount)| {
+                        let mut usage = Usage::default();
+                        if matches!(contribution, Contribution::Replay(_)) {
+                            usage.replay_bytes_stored = amount;
+                        } else {
+                            usage.events = amount;
+                        }
+                        VisibleContribution {
+                            contribution,
+                            day: range.start,
+                            usage,
+                        }
                     })
                     .collect(),
             })
@@ -713,8 +719,8 @@ async fn retention_bounds_memory_and_is_the_documented_retry_scope() {
     );
     // Past the window the ledger forgets the request and the batch identity
     // and re-charges that old day on top of its durable total. A batch that old
-    // is dropped by normalization before admission and replay identities are
-    // never dropped, so only a manual re-admission can observe this bound.
+    // is dropped by normalization before admission, so only a manual
+    // re-admission can observe this bound.
     fixture.clock.advance(Duration::hours(26));
     fixture.set_evidence(1, vec![(a.identity.clone(), 1)]).await;
     fixture.refresh().await;
@@ -916,5 +922,145 @@ async fn moved_retry_keeps_independent_day_reservations() {
             .await
             .unwrap(),
         Decision::Rejected
+    );
+}
+
+#[tokio::test]
+async fn large_snapshot_reconciles_duplicate_amounts_and_reordered_retries() {
+    let f = fixture(DAY, Some(50_000));
+    let mut charges: Vec<_> = (0..25_000).map(|_| events(&f, 2)).collect();
+    let id = request();
+    assert_eq!(
+        f.admit(id.clone(), b"large", charges.clone())
+            .await
+            .unwrap(),
+        Decision::Accepted
+    );
+    let visible = charges
+        .iter()
+        .flat_map(|c| [(c.identity.clone(), 1), (c.identity.clone(), 1)])
+        .collect();
+    f.set_evidence(50_000, visible).await;
+    f.refresh().await;
+    assert_eq!(
+        f.evaluator
+            .projected(f.project, "p")
+            .await
+            .unwrap()
+            .1
+            .events,
+        50_000
+    );
+    charges.reverse();
+    assert_eq!(
+        f.admit(id, b"large", charges).await.unwrap(),
+        Decision::Accepted
+    );
+    assert_eq!(
+        f.admit(request(), b"extra", vec![events(&f, 1)])
+            .await
+            .unwrap(),
+        Decision::Rejected
+    );
+}
+
+#[tokio::test]
+async fn replay_retirement_requires_evidence_and_a_full_retry_window() {
+    let f = fixture(DAY, None);
+    let charge = |key: &str| {
+        Charge::at(
+            Contribution::Replay(key.to_owned()),
+            Fingerprint::of(key.as_bytes()),
+            f.clock.now(),
+            Counters {
+                replay_bytes: 100,
+                ..Counters::default()
+            },
+        )
+    };
+    let complete = charge("complete");
+    let partial = charge("partial");
+    let retry = charge("retry");
+    let lost = charge("lost-ack");
+    let retry_id = RequestId::Replay(Uuid::new_v4());
+    for c in [&complete, &partial, &retry, &lost] {
+        let id = if c == &retry {
+            retry_id.clone()
+        } else {
+            RequestId::Replay(Uuid::new_v4())
+        };
+        f.admit(id, b"chunk", vec![c.clone()]).await.unwrap();
+        let outcome = if c == &lost {
+            Outcome::Ambiguous
+        } else {
+            Outcome::Published
+        };
+        f.evaluator
+            .finish(f.project, "p", &c.identity, c.day, outcome)
+            .await
+            .unwrap();
+    }
+    f.set_evidence(
+        0,
+        vec![
+            (complete.identity.clone(), 100),
+            (partial.identity.clone(), 99),
+            (retry.identity.clone(), 100),
+            (lost.identity.clone(), 100),
+        ],
+    )
+    .await;
+    f.clock.advance(Duration::hours(47));
+    f.refresh().await;
+    assert!(
+        f.evaluator
+            .publishable(f.project, "p", &complete.identity, complete.day)
+            .await
+    );
+    f.admit(retry_id, b"chunk", vec![retry.clone()])
+        .await
+        .unwrap();
+    f.clock.advance(Duration::hours(1));
+    f.refresh().await;
+    for c in [&complete, &lost] {
+        assert!(
+            !f.evaluator
+                .publishable(f.project, "p", &c.identity, c.day)
+                .await
+        );
+    }
+    for c in [&partial, &retry] {
+        assert!(
+            f.evaluator
+                .publishable(f.project, "p", &c.identity, c.day)
+                .await
+        );
+    }
+    f.clock.advance(Duration::days(3));
+    f.refresh().await;
+    assert!(
+        !f.evaluator
+            .publishable(f.project, "p", &retry.identity, retry.day)
+            .await
+    );
+    assert!(
+        f.evaluator
+            .publishable(f.project, "p", &partial.identity, partial.day)
+            .await
+    );
+    f.set_evidence(0, vec![(partial.identity.clone(), 100)])
+        .await;
+    f.refresh().await;
+    assert!(
+        !f.evaluator
+            .publishable(f.project, "p", &partial.identity, partial.day)
+            .await
+    );
+    // A removed reservation must also leave the secondary index.
+    assert_eq!(
+        f.admit(request(), b"new", vec![charge("complete")])
+            .await
+            .unwrap(),
+        Decision::Accepted
     );
 }

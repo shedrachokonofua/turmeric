@@ -30,9 +30,13 @@ use uuid::Uuid;
 pub const CACHE_TTL: Duration = Duration::seconds(60);
 
 /// Request variant decisions are retained for 48 hours. Batch identity/day
-/// reservations survive through charge day + 2; replay reservations survive
-/// for the process lifetime.
+/// reservations survive through charge day + 2. Settled replay reservations
+/// survive at least as long as the last admission that could reuse them.
 pub const RETENTION: Duration = Duration::hours(48);
+
+// Backpressure for a stuck writer. This limits only unresolved replay
+// charges per project, not the number of chunks in the retry window.
+const MAX_PENDING_REPLAYS: usize = 65_536;
 
 /// The only time source. Tests inject it; production uses [`UtcClock`].
 pub trait Clock: Send + Sync {
@@ -268,12 +272,25 @@ pub enum Outcome {
 
 struct Reservation {
     charge: Charge,
+    // An adapter eviction can start a fresh 48-hour retry window even for
+    // an old charge. Receipt time, not charge day, protects that window.
+    last_admission: DateTime<Utc>,
     /// `max(amount - visible, 0)`; zero for a definite failure.
     residual: Counters,
     outcome: Option<Outcome>,
     /// Refresh only installs results for generations it froze, so a
     /// reservation accepted during that refresh keeps its full residual.
     generation: u64,
+}
+
+impl Reservation {
+    fn replay_complete(&self) -> bool {
+        self.residual == Counters::default()
+            && (matches!(self.outcome, Some(Outcome::Published | Outcome::DefiniteFailure))
+                // A lost PubAck can still be proved by the entire charge
+                // appearing in ClickHouse. A zero-byte charge proves nothing.
+                || (self.outcome == Some(Outcome::Ambiguous) && self.charge.amount.replay_bytes > 0))
+    }
 }
 
 struct Request {
@@ -298,6 +315,9 @@ struct State {
     /// so admission does not scan the retained set.
     reserved: HashMap<NaiveDate, Counters>,
     requests: HashMap<RequestId, Request>,
+    batch_pruned_on: Option<NaiveDate>,
+    // Unsettled as of the last refresh plus admissions since that read.
+    pending_replays: usize,
     generation: u64,
 }
 
@@ -364,35 +384,30 @@ impl Evaluator {
         // Read the three-day late-record window, the days this admission
         // needs and the days of retained reservations. Never every cached day:
         // that would grow with process lifetime.
-        let mut days: HashSet<NaiveDate> = (0..=2)
-            .filter_map(|days_ago| started.date_naive().checked_sub_days(Days::new(days_ago)))
-            .collect();
-        days.extend(extra_days.iter().copied());
+        let mut days = HashMap::<NaiveDate, Vec<Contribution>>::new();
+        for day in (0..=2)
+            .filter_map(|ago| started.date_naive().checked_sub_days(Days::new(ago)))
+            .chain(extra_days.iter().copied())
+        {
+            days.entry(day).or_default();
+        }
         let frozen = {
             let state = project.state.lock().await;
-            // Freeze identities and generations before the reads: results for
-            // a reservation accepted meanwhile must not be installed.
-            let frozen = state
+            state
                 .reservations
                 .iter()
-                .map(|(key, reservation)| Frozen {
-                    key: key.clone(),
-                    day: reservation.charge.day,
-                    generation: reservation.generation,
-                })
-                .collect::<Vec<_>>();
-            days.extend(frozen.iter().map(|frozen| frozen.day));
-            frozen
+                .map(|(key, reservation)| (key.clone(), reservation.generation))
+                .collect::<Vec<_>>()
         };
-        let days = days.into_iter().collect::<Vec<_>>();
+        for ((identity, day), _) in &frozen {
+            days.entry(*day).or_default().push(identity.clone());
+        }
         let quota = self.source.settings(id).await?;
-        let mut snapshots = Vec::with_capacity(days.len());
-        for day in days {
-            let candidates = frozen
-                .iter()
-                .filter(|frozen| frozen.day == day)
-                .map(|frozen| frozen.key.0.clone())
-                .collect::<Vec<_>>();
+        let mut baseline = HashMap::with_capacity(days.len());
+        // Build the index before taking the decision lock. Fail the whole
+        // refresh on an overflow, leaving the installed snapshot intact.
+        let mut visible = HashMap::<(Contribution, NaiveDate), Counters>::new();
+        for (day, candidates) in days {
             let end = day
                 .succ_opt()
                 .ok_or_else(|| anyhow::anyhow!("day range overflow"))?;
@@ -400,46 +415,36 @@ impl Evaluator {
                 .source
                 .evidence(ch_project, DayRange { start: day, end }, &candidates)
                 .await?;
-            snapshots.push((day, evidence));
-        }
-        let loaded = snapshots.iter().map(|(day, _)| *day).collect();
-        let mut state = project.state.lock().await;
-        for (day, evidence) in snapshots {
-            state
-                .baseline
-                .insert(day, Counters::from_usage(&evidence.usage));
-            for frozen in frozen.iter().filter(|frozen| frozen.day == day) {
-                let Some(reservation) = state.reservations.get_mut(&frozen.key) else {
-                    continue;
-                };
-                // A reservation accepted after the freeze already holds its
-                // full residual; this snapshot cannot retire it.
-                if reservation.generation != frozen.generation {
-                    continue;
+            baseline.insert(day, Counters::from_usage(&evidence.usage));
+            for row in evidence.visible {
+                if row.day == day {
+                    let total = visible.entry((row.contribution, day)).or_default();
+                    *total = total.add(Counters::from_usage(&row.usage))?;
                 }
-                // A contribution is only subtracted where it was charged;
-                // evidence for another day leaves the reservation intact.
-                let visible = evidence
-                    .visible
-                    .iter()
-                    .filter(|visible| visible.day == day && visible.contribution == frozen.key.0)
-                    .map(|visible| Counters::from_usage(&visible.usage))
-                    .try_fold(Counters::default(), |total, amount| total.add(amount));
-                let Ok(visible) = visible else {
-                    continue;
-                };
-                let (previous, next) = {
-                    let previous = reservation.residual;
-                    reservation.residual = if reservation.outcome == Some(Outcome::DefiniteFailure)
-                    {
-                        Counters::default()
-                    } else {
-                        reservation.charge.amount.residual(visible)
-                    };
-                    (previous, reservation.residual)
-                };
-                state.retotal(frozen.key.1, previous, next);
             }
+        }
+        let loaded = baseline.keys().copied().collect();
+        let mut state = project.state.lock().await;
+        state.baseline.extend(baseline);
+        for (key, generation) in frozen {
+            let Some(reservation) = state.reservations.get_mut(&key) else {
+                continue;
+            };
+            // A generation changed during the read keeps its residual.
+            if reservation.generation != generation {
+                continue;
+            }
+            let visible = visible.get(&key).copied().unwrap_or_default();
+            let (previous, next) = {
+                let previous = reservation.residual;
+                reservation.residual = if reservation.outcome == Some(Outcome::DefiniteFailure) {
+                    Counters::default()
+                } else {
+                    reservation.charge.amount.residual(visible)
+                };
+                (previous, reservation.residual)
+            };
+            state.retotal(key.1, previous, next);
         }
         state.quota = quota;
         state.loaded = Some(started);
@@ -465,26 +470,8 @@ impl Evaluator {
         loop {
             let mut state = project.state.lock().await;
             let now = self.clock.now();
-            state
-                .requests
-                .retain(|_, request| now.signed_duration_since(request.seen_at) < RETENTION);
-            if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
-                let removed = state
-                    .reservations
-                    .extract_if(|identity, reservation| {
-                        !(matches!(identity.0, Contribution::Replay(_))
-                            || reservation.charge.day >= cutoff)
-                    })
-                    .collect::<Vec<_>>();
-                for (key, reservation) in removed {
-                    state.forget_reservation(&key);
-                    state.retotal(
-                        reservation.charge.day,
-                        reservation.residual,
-                        Counters::default(),
-                    );
-                }
-            }
+            state.expire_request(&request, now);
+            state.prune_batches(now.date_naive());
             if let Some(known) = state.requests.get(&request) {
                 ensure!(
                     known.payload == payload,
@@ -494,11 +481,12 @@ impl Evaluator {
                 // won by another chunk shrinks a charge that storage has not
                 // settled yet. Growth stays a conflict, and the reservation
                 // keeps the upper bound until storage settles exact ownership.
+                let originals: HashMap<_, _> =
+                    known.charges.iter().map(|c| (&c.identity, c)).collect();
                 ensure!(
-                    charges.iter().all(|charge| known
-                        .charges
-                        .iter()
-                        .any(|original| charge.projection_of(original)
+                    charges.iter().all(|charge| originals
+                        .get(&charge.identity)
+                        .is_some_and(|original| charge.projection_of(original)
                             || charge.replay_recovery_of(original))),
                     "a retry must not add or change logical contributions"
                 );
@@ -507,20 +495,28 @@ impl Evaluator {
                     .iter()
                     .find(|(variant, _)| *variant == charges)
                 {
-                    return Ok(*decision);
+                    let decision = *decision;
+                    if decision == Decision::Accepted {
+                        state.touch_replays(&charges, now);
+                    }
+                    return Ok(decision);
                 }
                 if let Some((accepted, _)) = known
                     .decisions
                     .iter()
                     .find(|(_, decision)| *decision == Decision::Accepted)
                 {
+                    let accepted: HashMap<_, _> =
+                        accepted.iter().map(|c| (&c.identity, c)).collect();
                     ensure!(
                         accepted.len() == charges.len()
-                            && charges.iter().all(|charge| accepted.iter().any(|old| {
-                                charge.same_record(old)
-                                    && (charge.amount == old.amount
-                                        || charge.replay_recovery_of(old))
-                            })),
+                            && charges.iter().all(|charge| accepted
+                                .get(&charge.identity)
+                                .is_some_and(|old| {
+                                    charge.same_record(old)
+                                        && (charge.amount == old.amount
+                                            || charge.replay_recovery_of(old))
+                                })),
                         "accepted request retried with different contributions"
                     );
                 }
@@ -570,6 +566,7 @@ impl Evaluator {
                 let total = totals.entry(*day).or_default();
                 *total = total.add(*residual)?;
             }
+            let mut new_replays = 0;
             let mut affected = HashSet::new();
             for charge in &charges {
                 if !state
@@ -579,6 +576,7 @@ impl Evaluator {
                     let total = totals.entry(charge.day).or_default();
                     *total = total.add(charge.amount)?;
                     affected.insert(charge.day);
+                    new_replays += usize::from(matches!(charge.identity, Contribution::Replay(_)));
                 }
             }
             let decision = if affected.iter().all(|day| {
@@ -593,6 +591,14 @@ impl Evaluator {
                 Decision::Rejected
             };
             if decision == Decision::Accepted {
+                if new_replays > 0 {
+                    ensure!(
+                        new_replays <= MAX_PENDING_REPLAYS.saturating_sub(state.pending_replays),
+                        "replay accounting backlog full"
+                    );
+                    state.pending_replays += new_replays;
+                }
+                state.touch_replays(&charges, now);
                 for charge in &charges {
                     if state
                         .reservations
@@ -614,6 +620,7 @@ impl Evaluator {
                         (charge.identity.clone(), charge.day),
                         Reservation {
                             charge: charge.clone(),
+                            last_admission: now,
                             residual: charge.amount,
                             outcome: None,
                             generation,
@@ -787,8 +794,7 @@ impl Evaluator {
 
     /// Drops a reservation that provably never published, so a shredded
     /// first attempt does not pin a replay identity until restart. Replay
-    /// reservations are otherwise never pruned; `DefiniteFailure` zeroed the
-    /// residual but left the entry.
+    /// reservations normally retain even a terminal decision for retries.
     pub(crate) async fn release(
         &self,
         id: Uuid,
@@ -931,9 +937,7 @@ impl Evaluator {
         let project = self.project(id, ch_project).await;
         let mut state = project.state.lock().await;
         let now = self.clock.now();
-        state
-            .requests
-            .retain(|_, known| now.signed_duration_since(known.seen_at) < RETENTION);
+        state.expire_request(request, now);
         let known = state.requests.get(request)?;
         if known.payload != payload {
             return None;
@@ -980,13 +984,30 @@ impl Evaluator {
     }
 }
 
-struct Frozen {
-    key: (Contribution, NaiveDate),
-    day: NaiveDate,
-    generation: u64,
-}
-
 impl State {
+    // Full sweeps belong on refresh, not on the path of every incoming batch.
+    fn expire_request(&mut self, id: &RequestId, now: DateTime<Utc>) {
+        if self
+            .requests
+            .get(id)
+            .is_some_and(|r| now.signed_duration_since(r.seen_at) >= RETENTION)
+        {
+            self.requests.remove(id);
+        }
+    }
+
+    fn touch_replays(&mut self, charges: &[Charge], now: DateTime<Utc>) {
+        for charge in charges {
+            if matches!(charge.identity, Contribution::Replay(_))
+                && let Some(r) = self
+                    .reservations
+                    .get_mut(&(charge.identity.clone(), charge.day))
+            {
+                r.last_admission = r.last_admission.max(now);
+            }
+        }
+    }
+
     /// Keeps [`State::reservation_days`] exact whenever a reservation is
     /// dropped. Removing an identity's last day removes the identity.
     fn forget_reservation(&mut self, key: &(Contribution, NaiveDate)) {
@@ -1007,31 +1028,49 @@ impl State {
             .is_some_and(|loaded| now >= loaded && now.signed_duration_since(loaded) < CACHE_TTL)
     }
 
-    /// Bounds memory on a long-lived process. A request decision is kept for
-    /// [`RETENTION`], twice the SDK's outbox lifetime. A batch contribution
-    /// identity is kept for the day it charges plus two, past the 25 h ts
-    /// horizon in which any batch carrying that record can still be admitted.
-    /// Replay `first_ts` is clamped to that same horizon, but a retained replay
-    /// reservation still outlives it, so replay identities are never dropped.
-    fn prune(&mut self, now: DateTime<Utc>, loaded: &HashSet<NaiveDate>) {
-        let expired = |seen_at: DateTime<Utc>| now.signed_duration_since(seen_at) >= RETENTION;
-        self.requests.retain(|_, request| !expired(request.seen_at));
-        if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
+    fn prune_batches(&mut self, today: NaiveDate) {
+        if self.batch_pruned_on == Some(today) {
+            return;
+        }
+        self.batch_pruned_on = Some(today);
+        if let Some(cutoff) = today.checked_sub_days(Days::new(2)) {
             let removed = self
                 .reservations
-                .extract_if(|identity, reservation| {
-                    !(matches!(identity.0, Contribution::Replay(_))
-                        || reservation.charge.day >= cutoff)
+                .extract_if(|(identity, day), _| {
+                    !matches!(identity, Contribution::Replay(_)) && *day < cutoff
                 })
                 .collect::<Vec<_>>();
             for (key, reservation) in removed {
                 self.forget_reservation(&key);
-                self.retotal(
-                    reservation.charge.day,
-                    reservation.residual,
-                    Counters::default(),
-                );
+                self.retotal(key.1, reservation.residual, Counters::default());
             }
+        }
+    }
+
+    fn prune(&mut self, now: DateTime<Utc>, loaded: &HashSet<NaiveDate>) {
+        self.requests
+            .retain(|_, request| now.signed_duration_since(request.seen_at) < RETENTION);
+        self.prune_batches(now.date_naive());
+        // Only retire completed replay charges after reconciliation and the
+        // full retry window. Missing/partial evidence cannot release quota.
+        let mut pending = 0;
+        let retired = self
+            .reservations
+            .extract_if(|(identity, _), r| {
+                if !matches!(identity, Contribution::Replay(_)) {
+                    return false;
+                }
+                if !r.replay_complete() {
+                    pending += 1;
+                    return false;
+                }
+                now.signed_duration_since(r.last_admission) >= RETENTION
+            })
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        self.pending_replays = pending;
+        for key in retired {
+            self.forget_reservation(&key);
         }
         // A day stays cached while a retained request or reservation still
         // refers to it, so an old replay day is read once, not per admission.
@@ -1085,4 +1124,76 @@ fn final_rejection(charges: &[Charge]) -> bool {
     charges
         .iter()
         .all(|charge| charge.amount.network_bytes == 0 && charge.amount.console == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replay_backlog_blocks_only_new_replays_until_refresh() {
+        let evaluator = Evaluator::new(Arc::new(Unlimited), Arc::new(UtcClock));
+        let id = Uuid::new_v4();
+        let payload = Fingerprint::of(b"chunk");
+        let charge = |name: &str| {
+            Charge::at(
+                Contribution::Replay(name.into()),
+                payload,
+                Utc::now(),
+                Counters {
+                    replay_bytes: 1,
+                    ..Counters::default()
+                },
+            )
+        };
+        let first = RequestId::Replay(Uuid::new_v4());
+        let next = RequestId::Replay(Uuid::new_v4());
+        evaluator
+            .admit(id, "p", first.clone(), payload, vec![charge("first")])
+            .await
+            .unwrap();
+        let project = evaluator.project(id, "p").await;
+        project.state.lock().await.pending_replays = MAX_PENDING_REPLAYS;
+        let result = evaluator
+            .admit(id, "p", next.clone(), payload, vec![charge("next")])
+            .await;
+        assert!(result.unwrap_err().to_string().contains("backlog full"));
+        assert_eq!(
+            evaluator
+                .admit(id, "p", first, payload, vec![charge("first")])
+                .await
+                .unwrap(),
+            Decision::Accepted
+        );
+        let event = Charge::at(
+            Contribution::Event(Uuid::new_v4()),
+            payload,
+            Utc::now(),
+            Counters {
+                events: 1,
+                ..Counters::default()
+            },
+        );
+        assert_eq!(
+            evaluator
+                .admit(
+                    id,
+                    "p",
+                    RequestId::Batch("batch".into()),
+                    payload,
+                    vec![event]
+                )
+                .await
+                .unwrap(),
+            Decision::Accepted
+        );
+        evaluator.refresh(id, "p").await.unwrap();
+        assert_eq!(
+            evaluator
+                .admit(id, "p", next, payload, vec![charge("next")])
+                .await
+                .unwrap(),
+            Decision::Accepted
+        );
+    }
 }

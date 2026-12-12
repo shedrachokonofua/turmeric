@@ -64,6 +64,25 @@ async fn durable_evidence_tracks_only_included_contributions() {
     assert_eq!(partial.visible[0].contribution, Contribution::Event(local));
     assert_eq!(partial.visible[0].usage.events, 1);
 
+    // The former literal array exceeded even the default ClickHouse SQL
+    // size limit. Constrain it further to catch growth at smaller volumes.
+    let mut many: Vec<_> = (0..25_000)
+        .map(|_| Contribution::Network(Uuid::new_v4()))
+        .collect();
+    many.extend([Contribution::Event(local), Contribution::Event(local)]);
+    let limited = client.clone().with_setting("max_query_size", "4096");
+    let large = usage::read_evidence(&limited, &project, range, &many)
+        .await
+        .unwrap();
+    assert_eq!(large.usage, partial.usage);
+    assert_eq!(large.visible.len(), 1);
+    assert_eq!(large.visible[0].contribution, Contribution::Event(local));
+    let totals = usage::read_evidence(&limited, &project, range, &[])
+        .await
+        .unwrap();
+    assert_eq!(totals.usage, large.usage);
+    assert!(totals.visible.is_empty());
+
     // One chunk owns 10 ciphertext bytes and 20 asset bytes, not just ciphertext.
     client.query("INSERT INTO turmeric.replay_index (project_id, object_key, first_ts, last_ts, bytes, bytes_stored, expire_at) VALUES (?, 'chunk-owner', now64(3), now64(3), 10, 30, now() + INTERVAL 1 DAY)")
         .bind(&project).execute().await.unwrap();

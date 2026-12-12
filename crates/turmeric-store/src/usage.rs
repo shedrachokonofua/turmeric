@@ -4,6 +4,8 @@
 //! [`turmeric_protocol::usage`]. Always sum counters and merge session states;
 //! neither SummingMergeTree nor AggregatingMergeTree requires OPTIMIZE to read.
 
+use std::collections::HashMap;
+
 use anyhow::{Result, ensure};
 use chrono::NaiveDate;
 use clickhouse::Client;
@@ -156,22 +158,30 @@ pub async fn read_evidence(
     candidates: &[Contribution],
 ) -> Result<Evidence> {
     ensure!(range.start < range.end, "usage range must be nonempty");
-    let keys: Vec<String> = candidates.iter().map(Contribution::key).collect();
-    let rows = client.query(
-        "SELECT toString(day) AS day_text, if(has(?, contribution), contribution, '') AS identity, \
+    // Binding the candidate list in SQL used to exceed max_query_size as the
+    // ledger grew. Stream groups in the table's sort key instead. With no
+    // candidates we only need a single total per day.
+    let keys: HashMap<_, _> = candidates.iter().map(|c| (c.key(), c)).collect();
+    let mut rows = client
+        .query(
+            "SELECT toString(day) AS day_text, if(?, contribution, '') AS identity, \
          sum(events) AS events, sum(network_records) AS network_records, \
          sum(network_body_bytes) AS network_body_bytes, sum(errors) AS errors, \
          sum(console_records) AS console_records, sum(vitals) AS vitals, \
          sum(replay_bytes_stored) AS replay_bytes_stored FROM turmeric.usage_daily \
          WHERE project_id = ? AND day >= toDate(?) AND day < toDate(?) \
          GROUP BY day, identity",
-    ).bind(&keys).bind(project).bind(range.start.to_string()).bind(range.end.to_string())
-        .fetch_all::<EvidenceRow>().await?;
+        )
+        .bind(u8::from(!keys.is_empty()))
+        .bind(project)
+        .bind(range.start.to_string())
+        .bind(range.end.to_string())
+        .fetch::<EvidenceRow>()?;
     let mut evidence = Evidence {
         usage: Usage::default(),
         visible: Vec::new(),
     };
-    for row in rows {
+    while let Some(row) = rows.next().await? {
         let usage = Usage {
             events: row.events,
             network_records: row.network_records,
@@ -183,13 +193,9 @@ pub async fn read_evidence(
             sessions: 0,
         };
         evidence.usage.checked_add(&usage)?;
-        if !row.contribution.is_empty() {
-            let index = keys
-                .iter()
-                .position(|key| key == &row.contribution)
-                .ok_or_else(|| anyhow::anyhow!("unexpected contribution"))?;
+        if let Some(&candidate) = keys.get(&row.contribution) {
             evidence.visible.push(VisibleContribution {
-                contribution: candidates[index].clone(),
+                contribution: candidate.clone(),
                 day: row.day.parse()?,
                 usage,
             });

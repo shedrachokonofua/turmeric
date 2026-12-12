@@ -431,9 +431,11 @@ the existing object-key contract. Deploy migration 009 with writers paused:
 it replaces materialized views and does not backfill or infer historical IDs;
 it predates the no-DROP rule in §8.1.
 
-The single table scan groups requested identities by UTC day and all other
-usage anonymously. Totals and visible amounts derive from exactly those same
-rows, including before/after merges. A concurrent insert is therefore included
+The single table scan streams counters grouped by UTC day and contribution.
+With no candidates the query returns only day totals. The SQL size is
+independent of candidate count. The reader matches requested keys locally
+and includes all other rows only in totals. Totals and visible amounts
+derive from exactly those same rows, including before/after merges. A concurrent insert is therefore included
 in both or neither, never evidence from a newer snapshot than the totals.
 Partial publication returns only included record/day amounts, not a batch-wide
 acknowledgement. Duplicate durable inserts remain metered; evidence reports
@@ -531,8 +533,8 @@ Batch lifecycle:
   variant keeps its decision and a changed payload conflicts while they retain
   it. The evaluator's request decisions are pruned after 48 hours; accounting
   reservations are not released by adapter eviction. Batch reservations expire
-  at charge day + 2, and replay reservations last for the evaluator's lifetime
-  except when a shredded first attempt proves no write was attempted. After
+  after charge day + 2. Completed replay reservations expire 48 hours after
+  their last evaluator admission. Unsettled charges remain reserved. After
   the request window the retry is a plain new admission. The budget reports
   its accounted bytes as `turmeric.ingest.quota_retained_bytes`; those bytes
   cover the slot, key copies and charge vectors, not allocator or hash/index
@@ -666,19 +668,25 @@ retain the final ordered projection, its reasons and its timestamps inside the
 byte budget; replay adapters retain the first decision, ordered charges and
 first-admission timestamps inside the same budget. Evicting that retention
 never releases an evaluator reservation. Batch reservations survive through
-charge day + 2; replay reservations survive for the evaluator's lifetime,
-except a shredded first attempt proven unattempted is released. Each replay
-reservation holds a chunk key, fingerprint and counters, never plaintext.
+charge day + 2. A successful refresh retires a replay reservation only
+after 48 hours since its most recent evaluator admission and zero residual.
+This requires publication, a terminal definite failure, or a lost PubAck
+with the full positive charge visible. Partial evidence keeps the reservation.
+A shredded first attempt proven unattempted can still release immediately.
+After retirement, retries pass through fresh admission and durable ownership
+checks. Existing durable usage remains in the baseline.
 A replay retry after its retained adapter entry is evicted is a new admission
 for input timestamps, but it reuses an existing reservation's charge day. A
 restamped `sent_at` that moves `first_ts` across UTC midnight therefore cannot
 reserve the same chunk on a second day. The retry's byte count is admitted only
 when it does not exceed the existing reservation.
-The evaluator's request map is pruned after 48 hours, but neither it nor the
-replay reservations are part of the byte budget: accepted and quota-rejected
-request entries and replay reservations are time-pruned only, so unique
-client-controlled ids are not byte-bounded. A bounded evaluator ledger is
-tracked separately.
+The evaluator prunes request decisions after 48 hours. These entries and
+replay reservations live outside the adapter byte budget. To bound growth
+when a writer stalls, each project allows up to 65,536 unresolved replay
+reservations per evaluator, counted at the last refresh plus new admissions.
+At capacity, new replay reservations return retryable 503 until reconciliation
+frees space. Retries of existing charges and ordinary batches remain eligible.
+This guard does not bound the bytes of all traffic in the active retry window.
 State is in memory: restart loses local decisions, fingerprints and residuals.
 Object metadata recovers replay ownership, not a distributed admission
 decision. Durable usage remains metered after restart.

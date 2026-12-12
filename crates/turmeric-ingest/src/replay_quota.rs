@@ -575,7 +575,7 @@ impl Adapter {
             if matches!(prior, None | Some(Outcome::DefiniteFailure)) {
                 // The tombstone precedes any object write, so this chunk was
                 // never attempted: drop the reservation instead of leaving a
-                // permanent replay entry after `DefiniteFailure`. A retry
+                // retained replay entry after `DefiniteFailure`. A retry
                 // finds no reservation, admits again, sees the tombstone and
                 // releases the new one.
                 self.release(project, prepared).await?;
@@ -1267,7 +1267,7 @@ mod tests {
         assert_eq!(retention.retained_bytes(), 0);
     }
     /// The shred path released the residual with `DefiniteFailure` but kept
-    /// the reservation, and replay reservations are never pruned. Releasing
+    /// the reservation until the retry window ends. Releasing
     /// the entry itself must leave no trace, whether it was still ambiguous
     /// or already proven failed.
     #[tokio::test]
