@@ -28,7 +28,10 @@ impl Config {
             .arg(&self.0)
             .args(args)
             .env_remove("TURMERIC_DATABASE_URL")
-            .env_remove("TURMERIC_NATS_URL");
+            .env_remove("TURMERIC_NATS_URL")
+            .env_remove("TURMERIC_NATS_CA_FILE")
+            .env_remove("TURMERIC_NATS_CLIENT_CERT_FILE")
+            .env_remove("TURMERIC_NATS_CLIENT_KEY_FILE");
         for (name, value) in envs {
             command.env(name, value);
         }

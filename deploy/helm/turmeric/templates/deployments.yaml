@@ -51,4 +51,12 @@ spec:
               - key: credentials.json
                 path: credentials.json
         {{- end }}
+        {{- $natsTls := $.Values.turmeric.nats.tls | default dict }}
+        {{- $natsTlsSecrets := $natsTls.secrets | default dict }}
+        {{- $natsTlsSecret := index $natsTlsSecrets $role | default "" }}
+        {{- if $natsTlsSecret }}
+        - name: nats-tls
+          secret:
+            secretName: {{ $natsTlsSecret | quote }}
+        {{- end }}
 {{- end }}

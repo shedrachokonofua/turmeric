@@ -135,6 +135,17 @@ orgs = {{ . | toJson }}
         secretKeyRef:
           name: {{ $natsSecret | quote }}
           key: {{ $natsKey | quote }}
+  {{- $natsTls := .root.Values.turmeric.nats.tls | default dict }}
+  {{- $natsTlsSecrets := $natsTls.secrets | default dict }}
+  {{- $natsTlsSecret := index $natsTlsSecrets .role | default "" }}
+  {{- if $natsTlsSecret }}
+    - name: TURMERIC_NATS_CA_FILE
+      value: {{ printf "/etc/turmeric/nats-tls/%s" ($natsTls.caKey | default "ca.crt") | quote }}
+    - name: TURMERIC_NATS_CLIENT_CERT_FILE
+      value: {{ printf "/etc/turmeric/nats-tls/%s" ($natsTls.certKey | default "tls.crt") | quote }}
+    - name: TURMERIC_NATS_CLIENT_KEY_FILE
+      value: {{ printf "/etc/turmeric/nats-tls/%s" ($natsTls.keyKey | default "tls.key") | quote }}
+  {{- end }}
   {{- end }}
   {{- if eq .role "api" }}
   {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}
@@ -169,6 +180,16 @@ orgs = {{ . | toJson }}
     - name: project-readers
       mountPath: /etc/turmeric/readers
       readOnly: true
+  {{- end }}
+  {{- if ne .role "migrate" }}
+  {{- $natsTls := .root.Values.turmeric.nats.tls | default dict }}
+  {{- $natsTlsSecrets := $natsTls.secrets | default dict }}
+  {{- $natsTlsSecret := index $natsTlsSecrets .role | default "" }}
+  {{- if $natsTlsSecret }}
+    - name: nats-tls
+      mountPath: /etc/turmeric/nats-tls
+      readOnly: true
+  {{- end }}
   {{- end }}
   {{- if or (eq .role "ingest") (eq .role "api") }}
   {{- $port := ternary 8081 8082 (eq .role "ingest") }}

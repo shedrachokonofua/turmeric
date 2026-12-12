@@ -383,6 +383,38 @@ else
         fi
     done
 fi
+if ! tls_deploy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.tls.secrets.ingest=turmeric-ingest-nats-tls \
+    --set-string turmeric.nats.tls.secrets.worker=turmeric-worker-nats-tls \
+    --set-string turmeric.nats.tls.secrets.api=turmeric-api-nats-tls \
+    --show-only templates/deployments.yaml); then
+    printf '%s\n' 'FAIL: rendering per-role NATS mTLS Secret mounts' >&2
+    failures=$((failures + 1))
+else
+    for secret in turmeric-ingest-nats-tls turmeric-worker-nats-tls turmeric-api-nats-tls; do
+        if ! printf '%s\n' "$tls_deploy" | grep -q "secretName: \"$secret\""; then
+            printf '%s\n' "FAIL: missing NATS TLS secret mount $secret" >&2
+            failures=$((failures + 1))
+        fi
+    done
+    for env in TURMERIC_NATS_CA_FILE TURMERIC_NATS_CLIENT_CERT_FILE TURMERIC_NATS_CLIENT_KEY_FILE; do
+        if [ "$(printf '%s\n' "$tls_deploy" | grep -c "name: $env")" -ne 3 ]; then
+            printf '%s\n' "FAIL: ingest, worker and api must set $env" >&2
+            failures=$((failures + 1))
+        fi
+    done
+fi
+if ! tls_migrate=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.tls.secrets.ingest=turmeric-ingest-nats-tls \
+    --set-string turmeric.nats.tls.secrets.worker=turmeric-worker-nats-tls \
+    --set-string turmeric.nats.tls.secrets.api=turmeric-api-nats-tls \
+    --show-only templates/migrate-job.yaml); then
+    printf '%s\n' 'FAIL: rendering migrate job with NATS mTLS configured' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$tls_migrate" | grep -q 'TURMERIC_NATS_'; then
+    printf '%s\n' 'FAIL: migrate job must not receive NATS TLS env vars' >&2
+    failures=$((failures + 1))
+fi
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi

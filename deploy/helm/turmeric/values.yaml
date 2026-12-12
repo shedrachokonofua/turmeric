@@ -83,6 +83,17 @@ turmeric:
     cutover: ""
     cutoverUrl: ""
     streamReplicas: 3
+    # Optional per-role TLS/mTLS Secret mounts (for example cert-manager
+    # StepIssuer Secrets containing ca.crt, tls.crt, tls.key). Empty leaves TLS
+    # mounts and TURMERIC_NATS_*_FILE env vars unset.
+    tls:
+      secrets:
+        ingest: ""
+        worker: ""
+        api: ""
+      caKey: ca.crt
+      certKey: tls.crt
+      keyKey: tls.key
   ingest:
     replicas: 2
     resources: {}

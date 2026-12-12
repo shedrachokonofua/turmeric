@@ -250,6 +250,7 @@ struct SigningKeyRotateArgs {
 }
 
 fn main() -> Result<()> {
+    turmeric_objects::ensure_crypto_provider();
     let cli = Cli::parse();
     match cli.command {
         Command::Token {

@@ -15,6 +15,9 @@ use turmeric_token::decode_key;
 use url::Url;
 
 const NATS_URL_ENV: &str = "TURMERIC_NATS_URL";
+const NATS_CA_FILE_ENV: &str = "TURMERIC_NATS_CA_FILE";
+const NATS_CLIENT_CERT_FILE_ENV: &str = "TURMERIC_NATS_CLIENT_CERT_FILE";
+const NATS_CLIENT_KEY_FILE_ENV: &str = "TURMERIC_NATS_CLIENT_KEY_FILE";
 const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
 const DEFAULT_STREAM_REPLICAS: usize = 3;
 const DEFAULT_DUPLICATE_WINDOW_SECS: u64 = 86_400;
@@ -359,6 +362,9 @@ struct RawClickhouse {
 #[derive(Deserialize, Default)]
 struct RawNats {
     url: Option<String>,
+    ca_file: Option<PathBuf>,
+    client_cert_file: Option<PathBuf>,
+    client_key_file: Option<PathBuf>,
     stream_replicas: Option<usize>,
     duplicate_window_secs: Option<u64>,
     max_age_secs: Option<u64>,
@@ -443,6 +449,15 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
     ] {
         if let Some(value) = env(name) {
             *url = Some(value);
+        }
+    }
+    for (name, path) in [
+        (NATS_CA_FILE_ENV, &mut config.nats.ca_file),
+        (NATS_CLIENT_CERT_FILE_ENV, &mut config.nats.client_cert_file),
+        (NATS_CLIENT_KEY_FILE_ENV, &mut config.nats.client_key_file),
+    ] {
+        if let Some(value) = env(name) {
+            *path = Some(PathBuf::from(value));
         }
     }
     if let Some(user) = env(CLICKHOUSE_USER_ENV) {
@@ -576,8 +591,26 @@ impl ObjectStorageConfig {
 
 impl NatsConfig {
     fn validate(raw: RawNats) -> Result<Self, ConfigError> {
-        let (url, options) =
+        let (url, mut options) =
             Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned()))?;
+        let ca_file = Self::validate_tls_path("nats.ca_file", raw.ca_file)?;
+        let client_cert_file =
+            Self::validate_tls_path("nats.client_cert_file", raw.client_cert_file)?;
+        let client_key_file = Self::validate_tls_path("nats.client_key_file", raw.client_key_file)?;
+        if client_cert_file.is_some() != client_key_file.is_some() {
+            return Err(invalid(
+                "nats.client_cert_file and nats.client_key_file must be set together".into(),
+            ));
+        }
+        if ca_file.is_some() || client_cert_file.is_some() {
+            options = options.require_tls(true);
+        }
+        if let Some(ca_file) = ca_file {
+            options = options.add_root_certificates(ca_file);
+        }
+        if let (Some(cert_file), Some(key_file)) = (client_cert_file, client_key_file) {
+            options = options.add_client_certificate(cert_file, key_file);
+        }
         let stream_replicas = raw.stream_replicas.unwrap_or(DEFAULT_STREAM_REPLICAS);
         if stream_replicas < 1 {
             return Err(invalid("nats.stream_replicas must be at least 1".into()));
@@ -601,6 +634,19 @@ impl NatsConfig {
             duplicate_window_secs,
             max_age_secs,
         })
+    }
+
+    fn validate_tls_path(
+        field: &str,
+        value: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, ConfigError> {
+        match value {
+            None => Ok(None),
+            Some(path) if path.as_os_str().is_empty() => {
+                Err(invalid(format!("{field} must not be empty")))
+            }
+            Some(path) => Ok(Some(path)),
+        }
     }
 
     fn validate_url(url: String) -> Result<(String, async_nats::ConnectOptions), ConfigError> {
@@ -1261,6 +1307,54 @@ mod tests {
         )
         .unwrap();
         assert!(format!("{:?}", plain.nats.options).contains("\"tls_required\": false"));
+    }
+
+    #[test]
+    fn nats_mtls_paths_require_tls_and_validate_pairing() {
+        let from_toml = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n\
+             [nats]\n\
+             url = 'nats://nats.example.test:4222'\n\
+             ca_file = '/etc/turmeric/nats-tls/ca.crt'\n\
+             client_cert_file = '/etc/turmeric/nats-tls/tls.crt'\n\
+             client_key_file = '/etc/turmeric/nats-tls/tls.key'",
+            &|_| None,
+        )
+        .unwrap();
+        let debug = format!("{:?}", from_toml.nats.options);
+        assert!(debug.contains("\"tls_required\": true"), "{debug}");
+
+        let from_env = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|name| match name {
+                NATS_CA_FILE_ENV => Some("/etc/turmeric/nats-tls/ca.crt".into()),
+                NATS_CLIENT_CERT_FILE_ENV => Some("/etc/turmeric/nats-tls/tls.crt".into()),
+                NATS_CLIENT_KEY_FILE_ENV => Some("/etc/turmeric/nats-tls/tls.key".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        let debug = format!("{:?}", from_env.nats.options);
+        assert!(debug.contains("\"tls_required\": true"), "{debug}");
+
+        for env_only in [NATS_CLIENT_CERT_FILE_ENV, NATS_CLIENT_KEY_FILE_ENV] {
+            let err = Config::load_with_env(
+                "[control]\ndatabase_url = 'postgres://localhost/db'",
+                &|name| (name == env_only).then(|| "/tmp/file.pem".into()),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("must be set together"),
+                "{env_only}: {err}"
+            );
+        }
+
+        let empty = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|name| (name == NATS_CA_FILE_ENV).then(String::new),
+        )
+        .unwrap_err();
+        assert!(empty.to_string().contains("nats.ca_file"), "{empty}");
     }
 
     #[test]
