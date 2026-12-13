@@ -1,8 +1,7 @@
 # Turmeric CI pipeline.
 #
 # Stages:
-#   prepare — the CI base image (deploy/ci): ci:retag reuses the image already
-#             built for the same inputs; build:ci builds only when none exists.
+#   prepare — single-pod content-addressed CI base image (ci-image@1).
 #   check   — Rust fmt/clippy/build, Go fmt/vet/test, and xcaddy build/adapt.
 #   test    — cargo test --workspace with Postgres, NATS, ClickHouse and MinIO
 #             started inside the job from the CI image (.services).
@@ -38,6 +37,7 @@ include:
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/turmeric"
       branch_tag: main
+      needs: [fmt, clippy, build, go, caddy-build, helm-test, rust-test, sdk, ui, e2e]
       rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
         - if: $CI_COMMIT_TAG
@@ -46,6 +46,7 @@ include:
       charts: deploy/helm/turmeric
       check_stage: check
       publish_stage: images
+      publish_needs: [helm-test]
 
 variables:
   CARGO_TERM_COLOR: "always"
