@@ -71,7 +71,7 @@ http-body-util = "0.1.5"
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
 opentelemetry = "0.33.1"
 opentelemetry_sdk = "0.33.1"
-otel-kit = { git = "https://gitlab.home.shdr.ch/so/rust-otel-kit.git", rev = "d119d9994aafcb8659a6ffda9d181e1993e3b8cc", default-features = false, features = ["otlp-http", "json-logs"] }
+otel-kit = { git = "https://gitlab.home.shdr.ch/so/rust-otel-kit.git", rev = "544c9e548d2e09c5ee683defd563240ad547430b", default-features = false, features = ["otlp-http", "json-logs"] }
 otel-kit-axum = { git = "https://gitlab.home.shdr.ch/so/rust-otel-kit.git", rev = "d119d9994aafcb8659a6ffda9d181e1993e3b8cc" }
 otel-kit-nats = { git = "https://gitlab.home.shdr.ch/so/rust-otel-kit.git", rev = "d119d9994aafcb8659a6ffda9d181e1993e3b8cc" }
 regex = "1.13.1"
