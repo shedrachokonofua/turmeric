@@ -178,13 +178,6 @@ impl Config {
         // Strictly single log route: JSON to stderr only, never duplicate via OTLP logs.
         sanitized.insert("OTEL_LOGS_EXPORTER".to_owned(), "none".to_owned());
 
-        // `opentelemetry-otlp` only auto-appends `/v1/traces` and `/v1/metrics`
-        // when reading `OTEL_EXPORTER_OTLP_ENDPOINT` itself; programmatic
-        // `.with_endpoint(...)` (which `otel-kit` uses) treats the URL verbatim.
-        // Expand the generic base endpoint into per-signal HTTP endpoints when
-        // the caller did not set explicit per-signal overrides.
-        expand_http_signal_endpoints(&mut sanitized, self.export_traces, self.export_metrics);
-
         otel_kit::Config::new(&self.service_name)
             .with_service_namespace(DEFAULT_SERVICE_NAMESPACE)
             .with_service_version(&self.version)
@@ -228,8 +221,7 @@ fn effective_env_filter(env_vars: &HashMap<String, String>) -> String {
 }
 
 fn sanitize_resource_attributes(raw: &str) -> String {
-    let pairs: Vec<(String, String)> = raw
-        .split(',')
+    raw.split(',')
         .filter_map(|pair| {
             let pair = pair.trim();
             if pair.is_empty() {
@@ -241,90 +233,10 @@ fn sanitize_resource_attributes(raw: &str) -> String {
             if key.is_empty() || key == "service.name" || key == "service.version" {
                 return None;
             }
-            Some((key.to_owned(), value.to_owned()))
+            Some(format!("{key}={value}"))
         })
-        .collect();
-
-    let has_new_env = pairs
-        .iter()
-        .any(|(k, _)| k == "deployment.environment.name");
-    let mut out = Vec::with_capacity(pairs.len() + 1);
-    for (key, value) in pairs {
-        if !has_new_env && key == "deployment.environment" {
-            out.push(format!("deployment.environment.name={value}"));
-        }
-        out.push(format!("{key}={value}"));
-    }
-    out.join(",")
-}
-
-fn expand_http_signal_endpoints(
-    env: &mut HashMap<String, String>,
-    export_traces: bool,
-    export_metrics: bool,
-) {
-    let Some(base) = env
-        .get(ENDPOINT_ENV)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-
-    let base_is_http = env
-        .get("OTEL_EXPORTER_OTLP_PROTOCOL")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none_or(is_http_protocol);
-
-    let signal_is_http = |env: &HashMap<String, String>, key: &str| {
-        env.get(key)
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or(base_is_http, is_http_protocol)
-    };
-
-    if export_traces
-        && signal_is_http(env, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
-        && env
-            .get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-            .is_none_or(|v| v.trim().is_empty())
-    {
-        env.insert(
-            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT".to_owned(),
-            append_http_signal_path(&base, "/v1/traces"),
-        );
-    }
-
-    if export_metrics
-        && signal_is_http(env, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
-        && env
-            .get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
-            .is_none_or(|v| v.trim().is_empty())
-    {
-        env.insert(
-            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT".to_owned(),
-            append_http_signal_path(&base, "/v1/metrics"),
-        );
-    }
-}
-
-fn is_http_protocol(raw: &str) -> bool {
-    matches!(
-        raw.to_ascii_lowercase().as_str(),
-        "http/protobuf" | "http_protobuf" | "http/json" | "http_json"
-    )
-}
-
-fn append_http_signal_path(base: &str, suffix: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    if trimmed.ends_with(suffix) {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}{suffix}")
-    }
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // ---------------------------------------------------------------------------
@@ -475,8 +387,15 @@ fn init_with_env(config: &Config, env_vars: &HashMap<String, String>) -> Guard {
 /// frame with the user, password or token. EnvFilter field directives can
 /// re-enable the target, so this filter is the hard cap.
 fn allow_async_nats_event(metadata: &tracing::Metadata<'_>) -> bool {
-    !(metadata.target().starts_with("async_nats::connection")
-        && *metadata.level() > tracing::Level::INFO)
+    #[cfg(feature = "nats")]
+    {
+        otel_kit_nats::allow_async_nats_event(metadata)
+    }
+    #[cfg(not(feature = "nats"))]
+    {
+        !(metadata.target().starts_with("async_nats::connection")
+            && *metadata.level() > tracing::Level::INFO)
+    }
 }
 
 // ---------------------------------------------------------------------------

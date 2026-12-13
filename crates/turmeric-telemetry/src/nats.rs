@@ -10,96 +10,15 @@
 //!   producer [`SpanContext`](opentelemetry::trace::SpanContext) via an OTel span
 //!   link.
 
-use std::str::FromStr;
-
-use async_nats::header::{HeaderMap, HeaderName, HeaderValue};
-use opentelemetry::Context;
-use opentelemetry::propagation::{Extractor, Injector};
-use tracing_opentelemetry::OpenTelemetrySpanExt;
-
-struct NatsHeaderInjector<'a>(&'a mut HeaderMap);
-
-impl Injector for NatsHeaderInjector<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        if let (Ok(name), Ok(val)) = (HeaderName::from_str(key), HeaderValue::from_str(&value)) {
-            self.0.insert(name, val);
-        }
-    }
-}
-
-struct NatsHeaderExtractor<'a>(&'a HeaderMap);
-
-impl Extractor for NatsHeaderExtractor<'_> {
-    fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(|value| value.as_str())
-    }
-
-    fn keys(&self) -> Vec<&str> {
-        self.0.iter().map(|(name, _)| name.as_ref()).collect()
-    }
-}
-
-/// Injects the current tracing span's OpenTelemetry W3C context (`traceparent`,
-/// `tracestate`, `baggage`) into `headers`.
-pub fn inject_headers(headers: &mut HeaderMap) {
-    otel_kit::inject_current(&mut NatsHeaderInjector(headers));
-}
-
-/// Injects the current tracing span's W3C trace headers into `headers` only if
-/// their NATS wire framing (`Key: Value\r\n` per header) fits within
-/// `remaining_bytes`.
-///
-/// Returns `true` if headers were injected (or there was no active span to
-/// inject), and `false` if skipped to preserve `max_payload`.
-pub fn inject_headers_bounded(headers: &mut HeaderMap, remaining_bytes: usize) -> bool {
-    let mut staged = HeaderMap::new();
-    inject_headers(&mut staged);
-    let overhead: usize = staged
-        .iter()
-        .flat_map(|(name, values)| {
-            let key_len = <HeaderName as AsRef<str>>::as_ref(name).len();
-            values
-                .iter()
-                .map(move |val| key_len + 2 + val.as_str().len() + 2)
-        })
-        .sum();
-    if overhead == 0 {
-        return true;
-    }
-    if overhead > remaining_bytes {
-        return false;
-    }
-    for (name, values) in staged.iter() {
-        for value in values {
-            headers.insert(name.clone(), value.as_str());
-        }
-    }
-    true
-}
-
-/// Extracts an OpenTelemetry [`Context`] from inbound NATS message headers.
-pub fn extract_context(headers: Option<&HeaderMap>) -> Context {
-    let Some(headers) = headers else {
-        return Context::new();
-    };
-    otel_kit::extract_context(&NatsHeaderExtractor(headers))
-}
+use async_nats::header::HeaderMap;
+pub use otel_kit_nats::{extract_context, inject_headers, inject_headers_bounded};
 
 /// Creates a `PRODUCER` span for publishing a Turmeric ingest message to NATS
 /// JetStream on `channel` (bounded channel name such as `"events"`, `"errors"`,
 /// `"replay_index"`, `"warnings"`).
 pub fn producer_span(channel: &str) -> tracing::Span {
-    let span_name = format!("nats.publish {channel}");
     let destination = format!("turmeric.ingest.{channel}");
-    tracing::info_span!(
-        "nats.publish",
-        otel.name = %span_name,
-        otel.kind = "producer",
-        otel.status_code = tracing::field::Empty,
-        messaging.system = "nats",
-        messaging.operation.type = "publish",
-        messaging.destination.name = %destination,
-    )
+    otel_kit_nats::producer_span(channel, &destination)
 }
 
 /// Creates a `CONSUMER` span for processing a delivered JetStream message on
@@ -111,26 +30,8 @@ pub fn producer_span(channel: &str) -> tracing::Span {
 ///   the originating producer span context as an OpenTelemetry span link so
 ///   retries stay bounded while preserving causality.
 pub fn consumer_span(channel: &str, headers: Option<&HeaderMap>, delivered: i64) -> tracing::Span {
-    let remote_cx = extract_context(headers);
-    let span_name = format!("nats.process {channel}");
     let destination = format!("turmeric.ingest.{channel}");
-    let span = tracing::info_span!(
-        parent: None,
-        "nats.process",
-        otel.name = %span_name,
-        otel.kind = "consumer",
-        otel.status_code = tracing::field::Empty,
-        messaging.system = "nats",
-        messaging.operation.type = "process",
-        messaging.destination.name = %destination,
-        messaging.nats.delivered = delivered,
-    );
-    if delivered <= 1 {
-        let _ = span.set_parent(remote_cx);
-    } else {
-        otel_kit::link_from_context(&span, &remote_cx);
-    }
-    span
+    otel_kit_nats::consumer_span(channel, &destination, headers, delivered)
 }
 
 #[cfg(test)]
