@@ -119,10 +119,13 @@ struct IngestQuery {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let traced = Router::new()
         .route("/_turmeric/e", post(ingest).options(preflight))
         .route("/_turmeric/r", post(replay_chunk).options(preflight))
         .merge(asset_router())
+        .route_layer(otel_kit_axum::trace_layer());
+    Router::new()
+        .merge(traced)
         .route("/healthz", get(healthz))
         .with_state(state)
 }

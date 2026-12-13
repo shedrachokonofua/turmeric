@@ -6,10 +6,19 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+nats = ["dep:async-nats"]
+
 [dependencies]
+async-nats = { workspace = true, optional = true }
 opentelemetry.workspace = true
-opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
+otel-kit.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+serde_json.workspace = true

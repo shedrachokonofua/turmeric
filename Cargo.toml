@@ -69,9 +69,10 @@ futures-util = "0.3.34"
 hmac = "0.13.0"
 http-body-util = "0.1.5"
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
-opentelemetry = "0.32.0"
-opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
-opentelemetry_sdk = "0.32.0"
+opentelemetry = "0.33.1"
+opentelemetry_sdk = "0.33.1"
+otel-kit = { git = "https://gitlab.home.shdr.ch/so/rust-otel-kit.git", rev = "c3a31c270b66acb1e30feb9bfe906d4a6ec80767", default-features = false, features = ["otlp-http", "json-logs"] }
+otel-kit-axum = { git = "https://gitlab.home.shdr.ch/so/rust-otel-kit.git", rev = "c3a31c270b66acb1e30feb9bfe906d4a6ec80767" }
 regex = "1.13.1"
 regex-syntax = "0.8.11"
 rust-embed = { version = "8.13.0", features = ["debug-embed"] }
@@ -80,7 +81,7 @@ rustls = { version = "0.23.46", default-features = false }
 rusty-s3 = { version = "0.10.2", default-features = false }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2 = "0.11.1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "json", "uuid"] }
 sourcemap = "9.3.2"
@@ -90,7 +91,7 @@ tokio = "1.54.0"
 toml = "1.1.8"
 tower = "0.5.3"
 tracing = "0.1.44"
-tracing-opentelemetry = "0.33.0"
+tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 turmeric-chaccess = { path = "crates/turmeric-chaccess" }
 turmeric-control = { path = "crates/turmeric-control" }

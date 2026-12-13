@@ -579,30 +579,53 @@ pub(crate) async fn publish_scoped(
     message: &Outbound,
     max_payload: usize,
 ) -> anyhow::Result<()> {
+    use tracing::Instrument as _;
+
     check_publishable(message.payload.len(), &message.msg_id, max_payload)
         .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
-    let mut headers = async_nats::HeaderMap::new();
-    headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
-    let ack = js
-        .publish_with_headers(subject.clone(), headers, message.payload.clone().into())
-        .await?
-        .await?;
-    if ack.duplicate {
-        // A duplicate ack means some message already holds the id, and this
-        // publish stored nothing. It is this channel only when that message
-        // sits on this subject with this id: a marker claiming the id on the
-        // migration subject proves the data landed elsewhere or not at all,
-        // and reporting success here would answer 200 with no channel data.
-        let stream = js
-            .get_stream(turmeric_protocol::STREAM_NAME)
+    let producer = turmeric_telemetry::nats::producer_span(message.kind.as_str());
+    async move {
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
+        let remaining = max_payload
+            .saturating_sub(message.payload.len())
+            .saturating_sub(msg_id_overhead(&message.msg_id));
+        turmeric_telemetry::nats::inject_headers_bounded(&mut headers, remaining);
+        let ack = match js
+            .publish_with_headers(subject.clone(), headers, message.payload.clone().into())
             .await
-            .context("reading the stream for a duplicate publish")?;
-        anyhow::ensure!(
-            stored_on_subject(&stream, ack.sequence, &subject, &message.msg_id).await?,
-            "duplicate message id does not name this channel"
-        );
+        {
+            Ok(ack_fut) => match ack_fut.await {
+                Ok(ack) => ack,
+                Err(error) => {
+                    tracing::Span::current().record("otel.status_code", "ERROR");
+                    return Err(error.into());
+                }
+            },
+            Err(error) => {
+                tracing::Span::current().record("otel.status_code", "ERROR");
+                return Err(error.into());
+            }
+        };
+        if ack.duplicate {
+            // A duplicate ack means some message already holds the id, and this
+            // publish stored nothing. It is this channel only when that message
+            // sits on this subject with this id: a marker claiming the id on the
+            // migration subject proves the data landed elsewhere or not at all,
+            // and reporting success here would answer 200 with no channel data.
+            let stream = js
+                .get_stream(turmeric_protocol::STREAM_NAME)
+                .await
+                .context("reading the stream for a duplicate publish")?;
+            anyhow::ensure!(
+                stored_on_subject(&stream, ack.sequence, &subject, &message.msg_id).await?,
+                "duplicate message id does not name this channel"
+            );
+        }
+        Ok(())
     }
-    Ok(())
+    .instrument(producer)
+    .await
 }
 
 /// Bytes the `Nats-Msg-Id` header adds to the published message: the

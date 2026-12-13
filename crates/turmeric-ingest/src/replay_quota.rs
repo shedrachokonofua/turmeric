@@ -498,25 +498,39 @@ impl Adapter {
         let published = if payload.len() > max_payload {
             Err(anyhow::anyhow!("replay index too large"))
         } else {
-            let mut headers = async_nats::HeaderMap::new();
-            headers.insert(
-                async_nats::header::NATS_MESSAGE_ID,
-                prepared.chunk.chunk_id.to_string().as_str(),
-            );
-            match js
-                .publish_with_headers(
-                    turmeric_protocol::ingest_subject(
-                        &prepared.chunk.project_id,
-                        turmeric_protocol::SubjectKind::ReplayIndex,
-                    ),
-                    headers,
-                    payload.into(),
-                )
-                .await
-            {
-                Ok(ack) => ack.await.map(|_| ()).map_err(anyhow::Error::from),
-                Err(error) => Err(error.into()),
+            use tracing::Instrument as _;
+
+            let producer = turmeric_telemetry::nats::producer_span("replay_index");
+            async move {
+                let mut headers = async_nats::HeaderMap::new();
+                let msg_id = prepared.chunk.chunk_id.to_string();
+                headers.insert(async_nats::header::NATS_MESSAGE_ID, msg_id.as_str());
+                let msg_id_framing = "NATS/1.0\r\n\r\nNats-Msg-Id: \r\n".len() + msg_id.len();
+                let remaining = max_payload
+                    .saturating_sub(payload.len())
+                    .saturating_sub(msg_id_framing);
+                turmeric_telemetry::nats::inject_headers_bounded(&mut headers, remaining);
+                let result = match js
+                    .publish_with_headers(
+                        turmeric_protocol::ingest_subject(
+                            &prepared.chunk.project_id,
+                            turmeric_protocol::SubjectKind::ReplayIndex,
+                        ),
+                        headers,
+                        payload.into(),
+                    )
+                    .await
+                {
+                    Ok(ack) => ack.await.map(|_| ()).map_err(anyhow::Error::from),
+                    Err(error) => Err(error.into()),
+                };
+                if result.is_err() {
+                    tracing::Span::current().record("otel.status_code", "ERROR");
+                }
+                result
             }
+            .instrument(producer)
+            .await
         };
         if let Err(error) = published {
             return Err(Proven {

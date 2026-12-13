@@ -1,7 +1,8 @@
 //! Turmeric's own telemetry (spec §18): structured logs and spans via
-//! `tracing`, exported as OTLP traces and metrics when configured, following
-//! daimyo's `daimyo-telemetry` pattern. Product events never go through
-//! telemetry (decision 5); this crate only observes Turmeric itself.
+//! `tracing`, backed by [`otel_kit`] for OpenTelemetry SDK lifecycle,
+//! W3C context propagation, bounded shutdown, and single-route stderr JSON
+//! logging with `trace_id`/`span_id` correlation. Product events never go
+//! through telemetry (decision 5); this crate only observes Turmeric itself.
 //!
 //! # Roles and initialisation
 //!
@@ -11,20 +12,24 @@
 //! process-wide [`Metrics`] are obtained from [`metrics`] after `init`, or
 //! constructed with [`Metrics::in_memory`] in tests.
 //!
-//! Logs always go to stderr as one JSON object per line, filtered by
-//! `RUST_LOG` (default `info`). Each signal exports with the standard
-//! OTLP/HTTP batch exporters when `OTEL_EXPORTER_OTLP_ENDPOINT` or its own
-//! `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `..._METRICS_ENDPOINT` is set;
+//! Logs always go to stderr as one JSON object per line (`LogRoute::StderrJson`),
+//! filtered by `RUST_LOG` (default `info`) and hard-capped against `async-nats`
+//! credential traces by `allow_async_nats_event`. Each signal exports with
+//! `otel-kit`'s OTLP/HTTP batch exporters when `OTEL_EXPORTER_OTLP_ENDPOINT` or
+//! its own `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `..._METRICS_ENDPOINT` is set;
 //! otherwise nothing leaves the process and only the stderr logs remain.
-//! The resource is
-//! `service.name = turmeric-<role>` and `service.version` from this crate;
-//! `OTEL_RESOURCE_ATTRIBUTES` adds attributes but cannot rename the service.
-//! `OTEL_TRACES_SAMPLER` is honoured by the SDK.
+//! The resource defaults to `service.name = turmeric-<role>`,
+//! `service.namespace = turmeric`, `deployment.environment.name = home`, and
+//! `service.version` from this crate; `OTEL_RESOURCE_ATTRIBUTES` adds
+//! attributes but cannot rename the service. `OTEL_TRACES_SAMPLER` and
+//! `OTEL_PROPAGATORS` are honoured by `otel-kit`.
 //!
 //! The OTLP exporters stay small (§23: idle RSS under ~100 MiB per role):
-//! `BatchSpanProcessor` (queue 2048, batch 512) and `PeriodicReader` (60s,
-//! the SDK default, overridable with `OTEL_METRIC_EXPORT_INTERVAL`) on the
-//! SDK's own threads — never one task per span or metric.
+//! `otel-kit`'s `BatchSpanProcessor` uses `opentelemetry_sdk`'s bounded
+//! defaults (queue 2048, batch 512, overridable via `OTEL_BSP_MAX_QUEUE_SIZE`
+//! and `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`) and `PeriodicReader` (60s, the SDK
+//! default, overridable with `OTEL_METRIC_EXPORT_INTERVAL`) on the SDK's own
+//! threads — never one task per span or metric.
 //!
 //! # Metrics
 //!
@@ -62,7 +67,10 @@
 //! telemetry crate's own tests) and assert exact counter values, histogram
 //! counts and label sets after driving the real code path.
 
-use std::collections::BTreeMap;
+#[cfg(feature = "nats")]
+pub mod nats;
+
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,23 +78,22 @@ use std::time::Duration;
 use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, ObservableGauge};
-use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_otlp::{MetricExporter, SpanExporter};
-use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
-use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider};
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::FilterFn;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
+use otel_kit::{LogRoute, OtlpProtocol, PropagatorConfig, ShutdownError};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, Layer as _};
 
 /// Standard endpoint env var; per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT`
-/// variants are read by the OTLP exporter itself.
+/// variants are also honoured.
 const ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
-/// Bounds the span exporter's queue (§23): a stalled collector drops spans
-/// instead of growing the role's RSS.
-const MAX_SPAN_QUEUE: usize = 2048;
-const MAX_SPAN_BATCH: usize = 512;
+/// Maximum time [`Guard`] shutdown waits for OTLP flush/shutdown so an
+/// unreachable collector can never hang process exit.
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_SERVICE_NAMESPACE: &str = "turmeric";
+const DEFAULT_DEPLOYMENT_ENVIRONMENT: &str = "home";
+const DEFAULT_ENV_FILTER: &str = "info,async_nats::connection=info";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -138,38 +145,215 @@ impl Config {
         }
     }
 
-    fn resource(&self) -> Resource {
-        // Env first, identity last: `with_*` merges in call order and a later
-        // value wins, so `OTEL_RESOURCE_ATTRIBUTES` cannot rename the service.
-        Resource::builder_empty()
-            .with_detector(Box::new(
-                opentelemetry_sdk::resource::EnvResourceDetector::new(),
-            ))
-            .with_attribute(KeyValue::new("service.version", self.version.clone()))
-            .with_service_name(self.service_name.clone())
-            .build()
+    /// Translates this role configuration and environment map into an
+    /// [`otel_kit::Config`], preserving Turmeric's immutable service identity,
+    /// single-route stderr JSON logging, HTTP OTLP defaults, and NATS
+    /// credential log filter directive.
+    fn build_otel_config(&self, env_vars: &HashMap<String, String>) -> otel_kit::Config {
+        let mut sanitized = env_vars.clone();
+        // Keep Turmeric's role identity authoritative (`turmeric-<role>` +
+        // crate version) even if `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES`
+        // attempt to override them.
+        sanitized.remove("OTEL_SERVICE_NAME");
+        sanitized.remove("OTEL_SERVICE_VERSION");
+        // Filter string is validated and augmented with `async_nats::connection=info`
+        // below so an invalid `RUST_LOG` never breaks telemetry startup.
+        sanitized.remove("RUST_LOG");
+
+        if let Some(raw_attrs) = sanitized.get("OTEL_RESOURCE_ATTRIBUTES").cloned() {
+            let cleaned = sanitize_resource_attributes(&raw_attrs);
+            if cleaned.is_empty() {
+                sanitized.remove("OTEL_RESOURCE_ATTRIBUTES");
+            } else {
+                sanitized.insert("OTEL_RESOURCE_ATTRIBUTES".to_owned(), cleaned);
+            }
+        }
+
+        if !self.export_traces {
+            sanitized.insert("OTEL_TRACES_EXPORTER".to_owned(), "none".to_owned());
+        }
+        if !self.export_metrics {
+            sanitized.insert("OTEL_METRICS_EXPORTER".to_owned(), "none".to_owned());
+        }
+        // Strictly single log route: JSON to stderr only, never duplicate via OTLP logs.
+        sanitized.insert("OTEL_LOGS_EXPORTER".to_owned(), "none".to_owned());
+
+        // `opentelemetry-otlp` only auto-appends `/v1/traces` and `/v1/metrics`
+        // when reading `OTEL_EXPORTER_OTLP_ENDPOINT` itself; programmatic
+        // `.with_endpoint(...)` (which `otel-kit` uses) treats the URL verbatim.
+        // Expand the generic base endpoint into per-signal HTTP endpoints when
+        // the caller did not set explicit per-signal overrides.
+        expand_http_signal_endpoints(&mut sanitized, self.export_traces, self.export_metrics);
+
+        otel_kit::Config::new(&self.service_name)
+            .with_service_namespace(DEFAULT_SERVICE_NAMESPACE)
+            .with_service_version(&self.version)
+            .with_deployment_environment(DEFAULT_DEPLOYMENT_ENVIRONMENT)
+            .with_otlp_protocol(OtlpProtocol::HttpProtobuf)
+            .with_log_route(LogRoute::StderrJson)
+            .with_shutdown_timeout(DEFAULT_SHUTDOWN_TIMEOUT)
+            .with_env_filter(effective_env_filter(env_vars))
+            .with_env_map(sanitized)
+    }
+
+    fn offline_otel_config(&self, env_vars: &HashMap<String, String>) -> otel_kit::Config {
+        otel_kit::Config::new(&self.service_name)
+            .with_service_namespace(DEFAULT_SERVICE_NAMESPACE)
+            .with_service_version(&self.version)
+            .with_deployment_environment(DEFAULT_DEPLOYMENT_ENVIRONMENT)
+            .with_log_route(LogRoute::StderrJson)
+            .with_shutdown_timeout(DEFAULT_SHUTDOWN_TIMEOUT)
+            .with_env_filter(effective_env_filter(env_vars))
+            .ignore_env()
+    }
+}
+
+fn effective_env_filter(env_vars: &HashMap<String, String>) -> String {
+    let base = env_vars
+        .get("RUST_LOG")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && EnvFilter::try_new(value).is_ok())
+        .unwrap_or("info");
+    // async-nats 0.50 traces the CONNECT frame, including user, password and
+    // token, at `async_nats::connection`. This directive lowers its callsite
+    // interest; `allow_async_nats_event` is the hard cap because RUST_LOG field
+    // filters can otherwise re-enable the event.
+    let combined = format!("{base},async_nats::connection=info");
+    if EnvFilter::try_new(&combined).is_ok() {
+        combined
+    } else {
+        DEFAULT_ENV_FILTER.to_owned()
+    }
+}
+
+fn sanitize_resource_attributes(raw: &str) -> String {
+    let pairs: Vec<(String, String)> = raw
+        .split(',')
+        .filter_map(|pair| {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                return None;
+            }
+            let (key, value) = pair.split_once('=')?;
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty() || key == "service.name" || key == "service.version" {
+                return None;
+            }
+            Some((key.to_owned(), value.to_owned()))
+        })
+        .collect();
+
+    let has_new_env = pairs
+        .iter()
+        .any(|(k, _)| k == "deployment.environment.name");
+    let mut out = Vec::with_capacity(pairs.len() + 1);
+    for (key, value) in pairs {
+        if !has_new_env && key == "deployment.environment" {
+            out.push(format!("deployment.environment.name={value}"));
+        }
+        out.push(format!("{key}={value}"));
+    }
+    out.join(",")
+}
+
+fn expand_http_signal_endpoints(
+    env: &mut HashMap<String, String>,
+    export_traces: bool,
+    export_metrics: bool,
+) {
+    let Some(base) = env
+        .get(ENDPOINT_ENV)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+
+    let base_is_http = env
+        .get("OTEL_EXPORTER_OTLP_PROTOCOL")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(is_http_protocol);
+
+    let signal_is_http = |env: &HashMap<String, String>, key: &str| {
+        env.get(key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(base_is_http, is_http_protocol)
+    };
+
+    if export_traces
+        && signal_is_http(env, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+        && env
+            .get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        env.insert(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT".to_owned(),
+            append_http_signal_path(&base, "/v1/traces"),
+        );
+    }
+
+    if export_metrics
+        && signal_is_http(env, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
+        && env
+            .get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        env.insert(
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT".to_owned(),
+            append_http_signal_path(&base, "/v1/metrics"),
+        );
+    }
+}
+
+fn is_http_protocol(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "http/protobuf" | "http_protobuf" | "http/json" | "http_json"
+    )
+}
+
+fn append_http_signal_path(base: &str, suffix: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with(suffix) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}{suffix}")
     }
 }
 
 // ---------------------------------------------------------------------------
 // Initialisation
 
-/// Flushes providers on drop. Dropping it early loses buffered telemetry,
-/// so a role holds it for its whole lifetime.
+/// Flushes providers on drop within a bounded timeout via [`otel_kit::Guard`].
+/// Dropping it early loses buffered telemetry, so a role holds it for its
+/// whole lifetime.
 #[must_use = "dropping the guard flushes OTLP exporters; hold it until the role exits"]
 pub struct Guard {
-    tracer_provider: Option<SdkTracerProvider>,
-    meter_provider: Option<SdkMeterProvider>,
+    otel: Option<otel_kit::Guard>,
     metrics: Metrics,
 }
 
 impl Guard {
-    fn flush(&self) {
-        if let Some(provider) = &self.tracer_provider {
-            let _ = provider.force_flush();
+    /// Flushes all active OTLP providers within the bounded shutdown timeout.
+    pub fn force_flush(&self) -> Result<(), ShutdownError> {
+        match &self.otel {
+            Some(guard) => guard.force_flush(),
+            None => Ok(()),
         }
-        if let Some(provider) = &self.meter_provider {
-            let _ = provider.force_flush();
+    }
+
+    /// Flushes and shuts down all active OTLP providers within the bounded
+    /// shutdown timeout. Dropping the guard also runs this bounded shutdown.
+    pub fn shutdown(mut self) -> Result<(), ShutdownError> {
+        match self.otel.take() {
+            Some(guard) => guard.shutdown(),
+            None => Ok(()),
         }
     }
 
@@ -177,18 +361,6 @@ impl Guard {
     /// until a later init replaces the process-wide one.
     pub fn metrics(&self) -> Metrics {
         self.metrics.clone()
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        self.flush();
-        if let Some(provider) = self.tracer_provider.take() {
-            let _ = provider.shutdown();
-        }
-        if let Some(provider) = self.meter_provider.take() {
-            let _ = provider.shutdown();
-        }
     }
 }
 
@@ -207,31 +379,62 @@ pub fn metrics() -> Metrics {
         })
 }
 
-/// Installs the JSON stderr logger and, for each signal whose export flag is
-/// set, the matching OTLP batch exporter and global provider. Returns the
-/// flush [`Guard`]; its [`Guard::metrics`] is the handle this call installed.
+/// Installs the global W3C propagator, JSON stderr logger (with active
+/// `trace_id`/`span_id`), and—for each signal whose export flag is set—the
+/// matching OTLP batch exporter and global provider via [`otel_kit`]. Returns
+/// the bounded flush [`Guard`]; its [`Guard::metrics`] is the handle this call
+/// installed.
 ///
-/// With neither flag set nothing leaves the process: there is no tracer, so
-/// spans stay on stderr only, and metrics aggregate in memory. A second call
-/// replaces the process-wide metrics handle (so a restarted role records into
-/// the new one). The tracing subscriber is first-wins: `try_init` leaves the
-/// subscriber from the first call in place. An enabled initialization still
-/// calls `global::set_tracer_provider` and `global::set_meter_provider` on
-/// every call, including a repeat, so those globals follow the latest enabled
-/// init rather than staying on the first one.
+/// Exporter or configuration failures never panic: they log a warning and
+/// degrade gracefully to offline stderr JSON logs and in-memory metrics.
 pub fn init(config: &Config) -> Guard {
-    let resource = config.resource();
-    let tracer_provider = config
-        .export_traces
-        .then(|| build_tracer_provider(&resource));
-    let meter_provider = config
-        .export_metrics
-        .then(|| build_meter_provider(&resource));
+    let env_vars: HashMap<String, String> = std::env::vars().collect();
+    init_with_env(config, &env_vars)
+}
+
+fn init_with_env(config: &Config, env_vars: &HashMap<String, String>) -> Guard {
+    let otel_cfg = config.build_otel_config(env_vars);
+    let mut init_warnings: Vec<String> = Vec::new();
+    let mut propagators = PropagatorConfig::default();
+    let mut otlp_active = false;
+
+    let (otel_layers, otel_guard) = match otel_cfg.resolve().and_then(|resolved| {
+        propagators = resolved.propagators.clone();
+        otlp_active = resolved.traces_otlp_enabled || resolved.metrics_otlp_enabled;
+        otel_cfg.build_layers::<tracing_subscriber::Registry>()
+    }) {
+        Ok((layers, guard)) => (Some(layers), Some(guard)),
+        Err(error) => {
+            init_warnings.push(format!(
+                "OTLP telemetry disabled; continuing with stderr JSON logs and in-memory metrics: {error}"
+            ));
+            otlp_active = false;
+            propagators = PropagatorConfig::default();
+            match config
+                .offline_otel_config(env_vars)
+                .build_layers::<tracing_subscriber::Registry>()
+            {
+                Ok((layers, guard)) => (Some(layers), Some(guard)),
+                Err(fallback_error) => {
+                    eprintln!(
+                        "turmeric-telemetry: offline telemetry fallback failed: {fallback_error}"
+                    );
+                    (None, None)
+                }
+            }
+        }
+    };
+
+    otel_kit::install_global_propagator(&propagators);
+
+    let meter_provider = otel_guard
+        .as_ref()
+        .and_then(|guard| guard.meter_provider().cloned());
     let instruments = Arc::new(Instruments::new(match &meter_provider {
         Some(provider) => MeterProviderHandle::Otlp(provider.clone()),
         None => MeterProviderHandle::InMemory,
     }));
-    let recorder: Arc<Recorder> = if tracer_provider.is_some() {
+    let recorder: Arc<Recorder> = if otlp_active {
         Arc::new(Recorder::Otlp(instruments))
     } else {
         Arc::new(Recorder::InMemory(instruments))
@@ -243,89 +446,37 @@ pub fn init(config: &Config) -> Guard {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics_handle.clone());
 
-    // async-nats 0.50 traces the CONNECT frame, including user, password and
-    // token, at this target. The directive reduces its callsite interest;
-    // allow_async_nats_event is the hard cap because RUST_LOG field filters
-    // can otherwise re-enable the event.
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"))
-        .add_directive(
-            "async_nats::connection=info"
-                .parse()
-                .expect("static EnvFilter directive"),
-        );
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .json()
-        .with_writer(std::io::stderr);
     // A repeated init (tests, embedded use) must not panic on the already
     // installed subscriber; the first subscriber wins.
-    match &tracer_provider {
-        Some(provider) => {
-            let tracer = provider.tracer(config.service_name.clone());
-            let _ = tracing_subscriber::registry()
-                .with(FilterFn::new(allow_async_nats_event))
-                .with(filter)
-                .with(fmt_layer)
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
-                .try_init();
-            global::set_tracer_provider(provider.clone());
-        }
-        None => {
-            let _ = tracing_subscriber::registry()
-                .with(FilterFn::new(allow_async_nats_event))
-                .with(filter)
-                .with(fmt_layer)
-                .try_init();
-        }
+    if let Some(layers) = otel_layers {
+        let _ = tracing_subscriber::registry()
+            .with(layers.with_filter(filter_fn(allow_async_nats_event)))
+            .try_init();
+    }
+    if let Some(provider) = otel_guard
+        .as_ref()
+        .and_then(|guard| guard.tracer_provider())
+    {
+        global::set_tracer_provider(provider.clone());
     }
     if let Some(provider) = &meter_provider {
         global::set_meter_provider(provider.clone());
     }
+    for warning in init_warnings {
+        tracing::warn!(%warning, "turmeric-telemetry degraded");
+    }
     Guard {
-        tracer_provider,
-        meter_provider,
+        otel: otel_guard,
         metrics: metrics_handle,
     }
 }
 
 /// Drop the pinned NATS client's protocol traces, which include the CONNECT
 /// frame with the user, password or token. EnvFilter field directives can
-/// re-enable the target, so this layer is the hard cap.
+/// re-enable the target, so this filter is the hard cap.
 fn allow_async_nats_event(metadata: &tracing::Metadata<'_>) -> bool {
     !(metadata.target().starts_with("async_nats::connection")
         && *metadata.level() > tracing::Level::INFO)
-}
-
-fn build_tracer_provider(resource: &Resource) -> SdkTracerProvider {
-    let exporter = SpanExporter::builder()
-        .with_http()
-        .build()
-        .expect("OTLP span exporter builds from the OTEL environment");
-    SdkTracerProvider::builder()
-        .with_resource(resource.clone())
-        .with_span_processor(
-            BatchSpanProcessor::builder(exporter)
-                .with_batch_config(
-                    BatchConfigBuilder::default()
-                        .with_max_queue_size(MAX_SPAN_QUEUE)
-                        .with_max_export_batch_size(MAX_SPAN_BATCH)
-                        .build(),
-                )
-                .build(),
-        )
-        .build()
-}
-
-fn build_meter_provider(resource: &Resource) -> SdkMeterProvider {
-    let exporter = MetricExporter::builder()
-        .with_http()
-        .build()
-        .expect("OTLP metric exporter builds from the OTEL environment");
-    let reader = PeriodicReader::builder(exporter).build();
-    SdkMeterProvider::builder()
-        .with_resource(resource.clone())
-        .with_reader(reader)
-        .build()
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,4 +1170,272 @@ fn otel_attrs(label_pairs: &[(String, String)]) -> Vec<KeyValue> {
         .iter()
         .map(|(key, value)| KeyValue::new(key.clone(), value.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::io;
+
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use otel_kit::json_log::JsonLogLayer;
+    use otel_kit::{RedactionConfig, ResourceSummary};
+    use serde_json::Value;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedBuf {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = SharedWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedWriter(self.0.clone())
+        }
+    }
+
+    fn test_resource_summary() -> ResourceSummary {
+        ResourceSummary {
+            service_name: "turmeric-test".into(),
+            service_namespace: Some(DEFAULT_SERVICE_NAMESPACE.into()),
+            service_version: Some(env!("CARGO_PKG_VERSION").into()),
+            service_instance_id: None,
+        }
+    }
+
+    #[test]
+    fn json_logs_correlate_with_active_span_and_skip_span_events() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let buf = SharedBuf::default();
+
+        let trace_layer = tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("turmeric-test"))
+            .with_filter(filter_fn(|meta| meta.is_span()));
+        let json_layer = JsonLogLayer::with_writer(
+            buf.clone(),
+            test_resource_summary(),
+            RedactionConfig::default(),
+        );
+
+        let subscriber = tracing_subscriber::registry().with(
+            trace_layer
+                .and_then(json_layer)
+                .with_filter(filter_fn(allow_async_nats_event)),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("ingest.batch", otel.kind = "server");
+            let _entered = span.enter();
+            tracing::info!(events = 12_u64, "accepted batch");
+        });
+
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(
+            spans[0].events.is_empty(),
+            "tracing events must not duplicate as OTel span events"
+        );
+
+        let raw = buf.contents();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let parsed: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["level"], "INFO");
+        assert_eq!(parsed["message"], "accepted batch");
+        assert_eq!(parsed["service.name"], "turmeric-test");
+        assert_eq!(parsed["fields"]["events"], 12);
+        assert_eq!(
+            parsed["trace_id"],
+            spans[0].span_context.trace_id().to_string()
+        );
+        assert_eq!(
+            parsed["span_id"],
+            spans[0].span_context.span_id().to_string()
+        );
+
+        provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn allow_async_nats_event_blocks_connect_credentials_only() {
+        let buf = SharedBuf::default();
+        let json_layer = JsonLogLayer::with_writer(
+            buf.clone(),
+            test_resource_summary(),
+            RedactionConfig::default(),
+        );
+        let env_filter = EnvFilter::new("trace,async_nats::connection=trace");
+        let subscriber = tracing_subscriber::registry().with(
+            json_layer
+                .with_filter(env_filter)
+                .with_filter(filter_fn(allow_async_nats_event)),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(
+                target: "async_nats::connection",
+                "CONNECT {{\"pass\":\"super-secret-password\"}}"
+            );
+            tracing::debug!(
+                target: "async_nats::connection::codec",
+                "CONNECT {{\"auth_token\":\"super-secret-token\"}}"
+            );
+            tracing::info!(
+                target: "async_nats::connection",
+                "connected to nats"
+            );
+            tracing::debug!(target: "turmeric_ingest", "normal debug event");
+        });
+
+        let output = buf.contents();
+        assert!(
+            !output.contains("super-secret-password"),
+            "async_nats::connection TRACE must be dropped"
+        );
+        assert!(
+            !output.contains("super-secret-token"),
+            "async_nats::connection DEBUG must be dropped"
+        );
+        assert!(
+            output.contains("connected to nats"),
+            "async_nats::connection INFO must pass"
+        );
+        assert!(
+            output.contains("normal debug event"),
+            "non-NATS DEBUG must pass"
+        );
+    }
+
+    #[test]
+    fn resource_sets_namespace_deployment_env_and_preserves_service_name() {
+        let cfg = Config::in_memory("ingest");
+        let env = HashMap::from([
+            ("OTEL_SERVICE_NAME".to_owned(), "hijacked-env".to_owned()),
+            (
+                "OTEL_RESOURCE_ATTRIBUTES".to_owned(),
+                "service.name=hijacked,deployment.environment=staging,k8s.pod.uid=pod-1".to_owned(),
+            ),
+        ]);
+        let resolved = cfg.build_otel_config(&env).resolve().unwrap();
+        let res = resolved.build_resource();
+        let map: BTreeMap<String, String> = res
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.to_string()))
+            .collect();
+        assert_eq!(
+            map.get("service.name").map(String::as_str),
+            Some("turmeric-ingest"),
+            "OTEL_RESOURCE_ATTRIBUTES / OTEL_SERVICE_NAME must not rename service.name"
+        );
+        assert_eq!(
+            map.get("service.namespace").map(String::as_str),
+            Some("turmeric")
+        );
+        assert_eq!(
+            map.get("deployment.environment.name").map(String::as_str),
+            Some("staging")
+        );
+        assert_eq!(map.get("k8s.pod.uid").map(String::as_str), Some("pod-1"));
+        assert_eq!(resolved.log_route, LogRoute::StderrJson);
+        assert!(!resolved.logs_otlp_enabled);
+    }
+
+    #[test]
+    fn http_otlp_base_endpoint_expands_signal_paths_and_respects_overrides() {
+        let cfg = Config {
+            service_name: "turmeric-api".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            export_traces: true,
+            export_metrics: true,
+        };
+        let env = HashMap::from([(
+            ENDPOINT_ENV.to_owned(),
+            "http://collector.example.test:4318/".to_owned(),
+        )]);
+        let resolved = cfg.build_otel_config(&env).resolve().unwrap();
+        assert!(resolved.traces_otlp_enabled);
+        assert!(resolved.metrics_otlp_enabled);
+        assert_eq!(resolved.log_route, LogRoute::StderrJson);
+        assert_eq!(
+            resolved.traces_endpoint.as_deref(),
+            Some("http://collector.example.test:4318/v1/traces")
+        );
+        assert_eq!(
+            resolved.metrics_endpoint.as_deref(),
+            Some("http://collector.example.test:4318/v1/metrics")
+        );
+
+        let override_env = HashMap::from([
+            (
+                ENDPOINT_ENV.to_owned(),
+                "http://collector.example.test:4318".to_owned(),
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT".to_owned(),
+                "http://custom.example.test/custom-traces".to_owned(),
+            ),
+        ]);
+        let resolved_override = cfg.build_otel_config(&override_env).resolve().unwrap();
+        assert_eq!(
+            resolved_override.traces_endpoint.as_deref(),
+            Some("http://custom.example.test/custom-traces")
+        );
+        assert_eq!(
+            resolved_override.metrics_endpoint.as_deref(),
+            Some("http://collector.example.test:4318/v1/metrics")
+        );
+    }
+
+    #[test]
+    fn invalid_otlp_config_degrades_gracefully_without_panicking() {
+        let cfg = Config {
+            service_name: "turmeric-worker".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            export_traces: true,
+            export_metrics: true,
+        };
+        let bad_env = HashMap::from([
+            (
+                ENDPOINT_ENV.to_owned(),
+                "http://collector.example.test:4317".to_owned(),
+            ),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL".to_owned(), "grpc".to_owned()),
+            ("RUST_LOG".to_owned(), "[[[invalid".to_owned()),
+        ]);
+        let guard = init_with_env(&cfg, &bad_env);
+        assert!(guard.force_flush().is_ok());
+        assert!(guard.shutdown().is_ok());
+    }
+
+    #[test]
+    fn guard_flush_and_shutdown_are_bounded_and_idempotent() {
+        let guard = init_with_env(&Config::in_memory("api"), &HashMap::new());
+        assert!(guard.force_flush().is_ok());
+        assert!(guard.force_flush().is_ok());
+        assert!(guard.shutdown().is_ok());
+    }
 }

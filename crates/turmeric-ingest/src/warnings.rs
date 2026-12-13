@@ -19,18 +19,40 @@ pub async fn emit(state: &AppState, warning: &IngestionWarning) -> anyhow::Resul
         payload.len() <= state.max_payload,
         "warning exceeds NATS payload cap"
     );
+    use tracing::Instrument as _;
+
     let js = &state.jetstream;
-    let mut headers = HeaderMap::new();
-    headers.insert(NATS_MESSAGE_ID, warning.message_id());
-    js.publish_with_headers(
-        ingest_subject(&warning.project_id, SubjectKind::Warnings),
-        headers,
-        payload.into(),
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("warning publish failed: {err:?}"))?
-    .await
-    .map_err(|err| anyhow::anyhow!("warning PubAck failed: {err:?}"))?;
+    let producer = turmeric_telemetry::nats::producer_span("warnings");
+    async move {
+        let mut headers = HeaderMap::new();
+        let msg_id = warning.message_id();
+        let msg_id_framing = "NATS/1.0\r\n\r\nNats-Msg-Id: \r\n".len() + msg_id.len();
+        headers.insert(NATS_MESSAGE_ID, msg_id);
+        let remaining = state
+            .max_payload
+            .saturating_sub(payload.len())
+            .saturating_sub(msg_id_framing);
+        turmeric_telemetry::nats::inject_headers_bounded(&mut headers, remaining);
+        let result: anyhow::Result<()> = async {
+            js.publish_with_headers(
+                ingest_subject(&warning.project_id, SubjectKind::Warnings),
+                headers,
+                payload.into(),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("warning publish failed: {err:?}"))?
+            .await
+            .map_err(|err| anyhow::anyhow!("warning PubAck failed: {err:?}"))?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+        }
+        result
+    }
+    .instrument(producer)
+    .await?;
     state
         .metrics
         .record_ingest_warning(&warning.project_id, warning.reason.as_str());

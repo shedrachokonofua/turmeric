@@ -548,12 +548,45 @@ pub async fn store(
     created_nanos: i128,
     message: &jetstream::Message,
 ) -> Result<Disposition> {
+    use tracing::Instrument as _;
+
     let info = message
         .info()
         .map_err(|err| anyhow!("reading the message metadata: {err}"))?;
     let sequence = info.stream_sequence;
     let token = dedup_token(created_nanos, sequence, sequence);
     let channel = message.subject.rsplit('.').next().unwrap_or("unknown");
+    let consumer =
+        turmeric_telemetry::nats::consumer_span(channel, message.headers.as_ref(), info.delivered);
+    async move {
+        let disp = store_inner(
+            client,
+            settings,
+            message,
+            sequence,
+            info.delivered,
+            channel,
+            &token,
+        )
+        .await?;
+        if !matches!(disp, Disposition::Ack) {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+        }
+        Ok(disp)
+    }
+    .instrument(consumer)
+    .await
+}
+
+async fn store_inner(
+    client: &Client,
+    settings: &WriterSettings,
+    message: &jetstream::Message,
+    sequence: u64,
+    delivered: i64,
+    channel: &str,
+    token: &str,
+) -> Result<Disposition> {
     macro_rules! decode {
         ($ty:ty) => {
             match serde_json::from_slice::<$ty>(&message.payload) {
@@ -569,9 +602,9 @@ pub async fn store(
                             settings.metrics.record_worker_resolution_error("database");
                             return Ok(disposition(
                                 &Err(anyhow!("project lookup failed: {err}")),
-                                info.delivered,
+                                delivered,
                                 channel,
-                                &token,
+                                token,
                                 &settings.metrics,
                             ));
                         }
@@ -589,13 +622,13 @@ pub async fn store(
     let result = match message.subject.rsplit('.').next() {
         Some("events") => {
             let (batch, retention) = decode!(IngestedBatch);
-            match insert_batch(client, &batch, &token, retention.retention_days).await {
+            match insert_batch(client, &batch, token, retention.retention_days).await {
                 Ok(()) => {
                     let wrote_identity = crate::identity::process(
                         client,
                         settings.projects.pool(),
                         &batch,
-                        &token,
+                        token,
                         retention.retention_days,
                         &settings.metrics,
                     )
@@ -628,7 +661,7 @@ pub async fn store(
         }
         Some("network") => {
             let (batch, retention) = decode!(IngestedNetwork);
-            crate::capture::insert_network(client, &batch, &token, retention.network_days).await
+            crate::capture::insert_network(client, &batch, token, retention.network_days).await
         }
         Some("errors") => {
             let (batch, retention) = decode!(IngestedErrors);
@@ -638,7 +671,7 @@ pub async fn store(
             crate::capture::insert_errors(
                 client,
                 &batch,
-                &token,
+                token,
                 retention.retention_days,
                 &mut symbolicator,
                 &mut artifacts,
@@ -647,11 +680,11 @@ pub async fn store(
         }
         Some("vitals") => {
             let (batch, retention) = decode!(IngestedVitals);
-            crate::capture::insert_vitals(client, &batch, &token, retention.retention_days).await
+            crate::capture::insert_vitals(client, &batch, token, retention.retention_days).await
         }
         Some("replay_index") => {
             let (batch, retention) = decode!(IngestedReplayIndex);
-            crate::capture::insert_replay(client, &batch, &token, retention.retention_days).await
+            crate::capture::insert_replay(client, &batch, token, retention.retention_days).await
         }
         Some("warnings") => {
             let (warning, retention) = decode!(turmeric_protocol::warnings::IngestionWarning);
@@ -661,7 +694,7 @@ pub async fn store(
             {
                 return Ok(Disposition::Term);
             }
-            crate::warnings::insert(client, &warning, &token, retention.retention_days).await
+            crate::warnings::insert(client, &warning, token, retention.retention_days).await
         }
         _ => return Ok(Disposition::Term),
     };
@@ -670,9 +703,9 @@ pub async fn store(
         .record_clickhouse_insert(insert_started.elapsed(), result.is_err());
     Ok(disposition(
         &result,
-        info.delivered,
+        delivered,
         channel,
-        &token,
+        token,
         &settings.metrics,
     ))
 }

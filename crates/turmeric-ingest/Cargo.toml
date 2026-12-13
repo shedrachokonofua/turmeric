@@ -16,6 +16,7 @@ chrono.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
+otel-kit-axum.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,7 +26,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sig
 tracing.workspace = true
 turmeric-control.workspace = true
 turmeric-protocol.workspace = true
-turmeric-telemetry.workspace = true
+turmeric-telemetry = { workspace = true, features = ["nats"] }
 turmeric-token.workspace = true
 turmeric-objects.workspace = true
 url.workspace = true

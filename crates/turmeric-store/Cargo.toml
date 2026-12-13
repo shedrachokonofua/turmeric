@@ -24,7 +24,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "time"] }
 tracing.workspace = true
 turmeric-protocol.workspace = true
 turmeric-symbolicate.workspace = true
-turmeric-telemetry.workspace = true
+turmeric-telemetry = { workspace = true, features = ["nats"] }
 uuid.workspace = true
 url.workspace = true
 

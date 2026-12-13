@@ -392,14 +392,17 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             require_bearer,
         ));
-    Router::new()
+    let traced = Router::new()
         .merge(api)
         .merge(workspace_http::auth_routes())
         .route("/api/v1/edge/config", get(edge::config_route))
         .route("/api/v1/openapi.json", get(openapi::spec))
-        .route("/healthz", get(healthz))
         .route("/", get(|| async { Redirect::permanent("/app/") }))
         .merge(assets::router())
+        .route_layer(otel_kit_axum::trace_layer());
+    Router::new()
+        .merge(traced)
+        .route("/healthz", get(healthz))
         .layer(middleware::from_fn_with_state(state.clone(), record_http))
         .with_state(state)
 }
