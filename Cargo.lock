@@ -2050,6 +2050,20 @@ dependencies = [
 [[package]]
 name = "otel-kit"
 version = "0.1.0"
+source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce#96e84b4f4ce58a76dea14f104bc9ab889a308bce"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry_sdk",
+ "thiserror",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "otel-kit"
+version = "0.1.0"
 source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc#d119d9994aafcb8659a6ffda9d181e1993e3b8cc"
 dependencies = [
  "opentelemetry",
@@ -2064,11 +2078,11 @@ dependencies = [
 [[package]]
 name = "otel-kit-axum"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc#d119d9994aafcb8659a6ffda9d181e1993e3b8cc"
+source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce#96e84b4f4ce58a76dea14f104bc9ab889a308bce"
 dependencies = [
  "axum",
  "http",
- "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc)",
+ "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce)",
  "otel-kit-tower",
  "tower-layer",
 ]
@@ -2088,12 +2102,12 @@ dependencies = [
 [[package]]
 name = "otel-kit-tower"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc#d119d9994aafcb8659a6ffda9d181e1993e3b8cc"
+source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce#96e84b4f4ce58a76dea14f104bc9ab889a308bce"
 dependencies = [
  "http",
  "opentelemetry",
  "opentelemetry-http",
- "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc)",
+ "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce)",
  "pin-project-lite",
  "tower-layer",
  "tower-service",
