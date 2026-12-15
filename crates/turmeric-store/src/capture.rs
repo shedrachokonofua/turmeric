@@ -31,14 +31,14 @@ macro_rules! capture_row {
         }
     };
 }
-capture_row!(NetworkRow {
+capture_row!(NetworkRow {interaction_id:&'a str,
     method: &'a str, url: &'a str, host: String, path: String,
     status: Option<u16>, initiator: &'a str, start: f64, duration: f64,
     timing: String, request_headers: &'a std::collections::BTreeMap<String, String>,
     response_headers: &'a std::collections::BTreeMap<String, String>,
     request_body: String, response_body: String, trace_id: &'a str, span_id: &'a str, error: &'a str,
 });
-capture_row!(ErrorRow {
+capture_row!(ErrorRow {interaction_id:&'a str,
     kind: &'a str, level: &'a str, r#type: &'a str, count: u32, message: &'a str,
     raw_stack: String, fingerprint: String, symbolicated_stack: String, args: String, release: &'a str, url: &'a str,
 });
@@ -88,6 +88,7 @@ fn network_row<'a>(
 ) -> Result<NetworkRow<'a>> {
     let (host, path) = network_components(&r.url);
     Ok(NetworkRow {
+        interaction_id: &r.interaction_id,
         project_id: &batch.project_id,
         uuid: r.uuid,
         session_id: &r.session_id,
@@ -122,6 +123,7 @@ fn error_row<'a>(
     days: u32,
 ) -> Result<ErrorRow<'a>> {
     Ok(ErrorRow {
+        interaction_id: &r.interaction_id,
         project_id: &batch.project_id,
         uuid: r.uuid,
         session_id: &r.session_id,

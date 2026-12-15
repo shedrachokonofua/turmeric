@@ -1,3 +1,4 @@
+import {interaction} from "./interaction.ts";
 import { redactText, redactUrl } from "./redact.ts";
 import { isSessionSampled } from "./sampling.ts";
 import { SDK_INFO } from "./sdk.ts";
@@ -128,7 +129,7 @@ function buildEvent(
     distinct_id: distinctId ?? opts.distinctId(),
     session_id: sessionId,
     properties: {
-      ...defaults,
+      ...defaults, ...interaction(),
       ...properties,
       $current_url: redactUrl(pageUrl),
       $referrer: redactUrl(page.referrer),

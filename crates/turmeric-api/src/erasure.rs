@@ -456,6 +456,15 @@ impl Runner {
     /// attempt deletes may have succeeded after the earlier drop, and the
     /// spec's hook runs whenever the events phase changes observable rows.
     async fn invalidate_results(&self, lease: &mut ErasureLease) -> anyhow::Result<()> {
+        for table in ["investigations", "findings", "ai_scanner_results"] {
+            sqlx::query(&format!(
+                "DELETE FROM {table} WHERE project_id=$1 AND session_id=ANY($2)"
+            ))
+            .bind(lease.project_id)
+            .bind(&lease.session_ids)
+            .execute(self.control.pool())
+            .await?;
+        }
         let dropped = self
             .control
             .invalidate_project_query_results(lease.project_id)

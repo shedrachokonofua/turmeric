@@ -1,6 +1,7 @@
 //! Database-authenticated read and control API, plus the embedded UI.
 
 mod access;
+pub mod agent;
 pub mod assets;
 pub mod control;
 pub mod debug;
@@ -10,6 +11,7 @@ pub mod erasure;
 mod erasures_http;
 pub mod events;
 mod iac;
+mod intelligence;
 pub mod jwt;
 pub mod mcp;
 pub mod openapi;
@@ -73,6 +75,7 @@ pub struct AppState {
     pub erasure_start: u16,
     pub erasure_end: u16,
     /// Optional OIDC / workload Bearer JWT verifier (Keycloak, Daimyo, etc.).
+    pub agent_runtime: Option<std::sync::Arc<dyn agent::AgentRuntime>>,
     pub jwt_verifier: Option<std::sync::Arc<jwt::JwtVerifier>>,
 }
 
@@ -250,6 +253,7 @@ pub struct ServeSettings {
     /// `erasure_end` exclusive. `None` uses 02:00–06:00.
     pub erasure_window: Option<(u16, u16)>,
     /// Trusted OIDC and workload JWT issuers (`[[api.jwt_issuers]]`).
+    pub agent_runtime: agent::Config,
     pub jwt_issuers: Vec<jwt::JwtIssuerConfig>,
 }
 
@@ -292,6 +296,7 @@ pub async fn serve(
             .map(|(_, end)| end)
             .unwrap_or(6 * 60),
         jwt_verifier,
+        agent_runtime: Some(settings.agent_runtime.build()?),
     };
     let jobs = settings.readers.clone().map(|readers| {
         let runner = runner::Runner::new(
@@ -329,6 +334,7 @@ pub async fn serve(
             })
             .await;
     });
+    let background = tokio::spawn(intelligence::background(state.clone()));
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
@@ -340,6 +346,7 @@ pub async fn serve(
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
     }
+    background.abort();
     let _ = erasure_tx.send(true);
     let _ = erasure_handle.await;
     server
@@ -385,6 +392,7 @@ pub fn router(state: AppState) -> Router {
         .merge(sql::routes())
         .merge(debug::routes())
         .merge(mcp::routes())
+        .merge(intelligence::routes())
         .merge(workspace_http::api_routes());
     let api = api
         .merge(control::routes())
@@ -446,7 +454,10 @@ async fn require_bearer(
     if let Some(token) = presented {
         return match state.authenticate_bearer(token).await {
             Ok(principal) => {
-                if principal.catalog_only && request.uri().path() != "/mcp" {
+                if (principal.catalog_only
+                    || principal.client_id.as_deref() == Some("turmeric-investigator"))
+                    && request.uri().path() != "/mcp"
+                {
                     return Problem::forbidden().into_response();
                 }
                 request.extensions_mut().insert(principal);

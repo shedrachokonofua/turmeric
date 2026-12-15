@@ -61,6 +61,8 @@ pub struct IngestedNetwork {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IngestedNetworkRecord {
+    #[serde(default)]
+    pub interaction_id: String,
     pub uuid: Uuid,
     pub distinct_id: String,
     pub session_id: String,
@@ -117,6 +119,8 @@ pub struct IngestedErrors {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IngestedErrorRecord {
+    #[serde(default)]
+    pub interaction_id: String,
     pub uuid: Uuid,
     pub distinct_id: String,
     pub session_id: String,

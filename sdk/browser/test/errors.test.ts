@@ -106,12 +106,12 @@ test("disabled channels install no console patch or error listener", () => {
   s.consoleTarget.log("off"); error(s.target, "off"); flushErrorCapture();
   expect(s.rows).toEqual([]);
 });
-test("resource errors are skipped", () => {
+test("resource errors are recorded", () => {
   const s = setup();
   const event = new Event("error");
   Object.defineProperty(event, "target", { value: document.createElement("img") });
   s.target.dispatchEvent(event); flushErrorCapture();
-  expect(s.rows).toEqual([]);
+  expect(s.rows[0]?.message).toBe("Failed resource img");
 });
 test("init delivers coalesced console records through diagnostics on explicit flush", async () => {
   const bodies: string[] = [];

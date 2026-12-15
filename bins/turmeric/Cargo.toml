@@ -32,5 +32,5 @@ anyhow.workspace = true
 url.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 sqlx.workspace = true

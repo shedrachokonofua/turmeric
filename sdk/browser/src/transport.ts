@@ -249,7 +249,7 @@ function byteLength(text: string): number {
 
 async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
   const json = serialize(batch);
-  if (!gzip) {
+  if (!gzip || typeof CompressionStream !== "function") {
     return json;
   }
   const stream = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));

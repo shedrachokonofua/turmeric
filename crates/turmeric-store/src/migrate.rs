@@ -82,6 +82,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "013_replay_distinct.sql",
         sql: include_str!("../../../schema/013_replay_distinct.sql"),
     },
+    Migration {
+        version: 14,
+        name: "014_interaction.sql",
+        sql: include_str!("../../../schema/014_interaction.sql"),
+    },
 ];
 
 const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS turmeric.schema_migrations (version UInt32, name String, checksum String, applied_at DateTime DEFAULT now()) ENGINE = ReplacingMergeTree ORDER BY version";

@@ -98,7 +98,7 @@ func (p *TurmericProvider) Resources(_ context.Context) []func() resource.Resour
 		NewApiTokenResource,
 		NewEdgeCredentialResource,
 		NewAlertResource,
-		NewScannerResource,
+		NewScannerResource, NewOTelExportResource,
 	}
 }
 

@@ -10,12 +10,21 @@ use serde_json::Value;
 
 use crate::types::{DebugTraceSpan, SessionBundleInput};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    Observed,
+    DirectlyLinked,
+    Correlated,
+    Hypothesized,
+}
 const CORRELATION_WINDOW_SECS: i64 = 5;
 
 /// One step in a causal chain from user action to root cause.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CausalLink {
     pub layer: String,
+    pub provenance: Provenance,
     pub ts: DateTime<Utc>,
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,7 +39,7 @@ pub struct CausalLink {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RootCauseFinding {
     pub category: String,
-    pub confidence: f32,
+    pub provenance: Provenance,
     pub summary: String,
     pub chain: Vec<CausalLink>,
 }
@@ -63,6 +72,7 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
             .and_then(Value::as_str)
             .unwrap_or("element");
         let mut chain = vec![CausalLink {
+            provenance: Provenance::Observed,
             layer: "ui".into(),
             ts: ev.ts,
             description: format!("{} on \"{}\"", ev.event, el),
@@ -72,19 +82,53 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
         }];
 
         // Find network errors/slow calls within [-1s, +5s] of the click.
-        let mut matched_net = None;
-        for net in &input.network {
-            let delta = net.ts - ev.ts;
-            if delta >= TimeDelta::seconds(-1)
-                && delta <= window
-                && (net.status.is_some_and(|s| s >= 400)
-                    || !net.error.is_empty()
-                    || net.duration_ms >= 1500.0)
-            {
-                matched_net = Some(net);
-                break;
-            }
-        }
+        let prop = |key: &str| {
+            ev.properties
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+        };
+        let nid = prop("$network_uuid");
+        let eid = prop("$error_uuid");
+        let trace =
+            prop("$trace_id").or_else(|| (!ev.trace_id.is_empty()).then_some(ev.trace_id.as_str()));
+        let direct = Provenance::DirectlyLinked;
+        let temporal = Provenance::Correlated;
+        let interaction = prop("$interaction_id");
+        let explicit = nid.is_some() || eid.is_some() || trace.is_some() || interaction.is_some();
+        let matched_net = input
+            .network
+            .iter()
+            .find(|n| nid.is_some_and(|id| n.uuid.to_string() == id))
+            .or_else(|| {
+                input
+                    .network
+                    .iter()
+                    .find(|n| trace == Some(n.trace_id.as_str()))
+            })
+            .or_else(|| {
+                input.network.iter().find(|n| {
+                    interaction == Some(n.interaction_id.as_str())
+                        && (n.status.is_some_and(|v| v >= 400)
+                            || !n.error.is_empty()
+                            || n.duration_ms >= 1500.)
+                })
+            })
+            .or_else(|| {
+                input
+                    .network
+                    .iter()
+                    .filter(|n| {
+                        let d = n.ts - ev.ts;
+                        !explicit
+                            && d >= TimeDelta::seconds(-1)
+                            && d <= window
+                            && (n.status.is_some_and(|s| s >= 400)
+                                || !n.error.is_empty()
+                                || n.duration_ms >= 1500.)
+                    })
+                    .min_by_key(|n| (n.ts - ev.ts).num_milliseconds().abs())
+            });
         if let Some(net) = matched_net {
             let status = net
                 .status
@@ -92,6 +136,7 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
                 .unwrap_or_else(|| "network_error".into());
             chain.push(CausalLink {
                 layer: "network".into(),
+                provenance: if explicit { direct } else { temporal },
                 ts: net.ts,
                 description: format!(
                     "{} {} -> {} ({:.0}ms)",
@@ -105,6 +150,7 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
                 && let Some(span) = worst_span_for_trace(&input.traces, &net.trace_id)
             {
                 chain.push(CausalLink {
+                    provenance: Provenance::DirectlyLinked,
                     layer: "backend_trace".into(),
                     ts: span.timestamp,
                     description: format!(
@@ -127,68 +173,85 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
         }
 
         // Find frontend errors within [0, +5s] of the click.
-        for err in &input.errors {
-            if err.kind == "console" && err.level != "error" {
-                continue;
-            }
-            let delta = err.ts - ev.ts;
-            if delta >= TimeDelta::zero() && delta <= window {
-                chain.push(CausalLink {
-                    layer: "frontend_error".into(),
-                    ts: err.ts,
-                    description: format!("{}: {}", err.error_type, err.message),
-                    trace_id: non_empty(&err.trace_id),
-                    fingerprint: non_empty(&err.fingerprint),
-                    duration_ms: None,
-                });
-                break;
-            }
+        let err = input
+            .errors
+            .iter()
+            .find(|e| eid.is_some_and(|id| e.uuid.to_string() == id))
+            .or_else(|| {
+                input
+                    .errors
+                    .iter()
+                    .find(|e| trace == Some(e.trace_id.as_str()))
+            })
+            .or_else(|| {
+                input
+                    .errors
+                    .iter()
+                    .find(|e| interaction == Some(e.interaction_id.as_str()))
+            })
+            .or_else(|| {
+                input.errors.iter().find(|e| {
+                    !explicit
+                        && (e.kind != "console" || e.level == "error")
+                        && e.ts >= ev.ts
+                        && e.ts - ev.ts <= window
+                })
+            });
+        if let Some(err) = err {
+            chain.push(CausalLink {
+                layer: "frontend_error".into(),
+                provenance: if explicit { direct } else { temporal },
+                ts: err.ts,
+                description: format!("{}: {}", err.error_type, err.message),
+                trace_id: non_empty(&err.trace_id),
+                fingerprint: non_empty(&err.fingerprint),
+                duration_ms: None,
+            });
         }
-
-        let has_backend = chain.iter().any(|l| l.layer == "backend_trace");
-        let has_net = chain.iter().any(|l| l.layer == "network");
-        let has_err = chain.iter().any(|l| l.layer == "frontend_error");
-        let (category, confidence, summary) = if has_backend {
-            let last = chain.last().unwrap();
+        let (category, provenance, summary) = if let Some(net) = matched_net.filter(|n| {
+            n.status.is_some_and(|s| s >= 400) || !n.error.is_empty() || n.duration_ms >= 1500.
+        }) {
+            let failed = net.status.is_some_and(|s| s >= 400) || !net.error.is_empty();
+            let backend = input.traces.iter().any(|s| {
+                !net.trace_id.is_empty()
+                    && s.trace_id == net.trace_id
+                    && matches!(
+                        s.status_code.to_ascii_uppercase().as_str(),
+                        "ERROR" | "STATUS_CODE_ERROR"
+                    )
+            });
+            let category = if !failed {
+                "slow_api"
+            } else if backend {
+                "backend_failure"
+            } else {
+                "api_failure"
+            };
+            let link = chain
+                .iter()
+                .find(|l| backend && failed && l.layer == "backend_trace")
+                .unwrap_or(&chain[1]);
             (
-                "backend_failure",
-                0.92,
-                format!(
-                    "{} on \"{el}\" caused by backend {}",
-                    ev.event, last.description
-                ),
+                category,
+                chain[1].provenance,
+                format!("{} on {el} associated with {}", ev.event, link.description),
             )
-        } else if has_net {
-            let net_link = chain.iter().find(|l| l.layer == "network").unwrap();
-            (
-                "api_failure",
-                0.85,
-                format!(
-                    "{} on \"{el}\" linked to {}",
-                    ev.event, net_link.description
-                ),
-            )
-        } else if has_err {
-            let err_link = chain.iter().find(|l| l.layer == "frontend_error").unwrap();
+        } else if let Some(e) = err {
             (
                 "frontend_exception",
-                0.88,
-                format!("{} on \"{el}\" threw {}", ev.event, err_link.description),
+                if explicit { direct } else { temporal },
+                format!("{} on {el} associated with {}", ev.event, e.message),
             )
         } else {
             (
                 "ui_unresponsive",
-                0.60,
-                format!(
-                    "{} on \"{el}\" had no network or exception side-effect (likely broken handler or disabled state)",
-                    ev.event
-                ),
+                Provenance::Hypothesized,
+                format!("{} on {el}, no linked failure observed", ev.event),
             )
         };
-
         findings.push(RootCauseFinding {
             category: category.into(),
-            confidence,
+            provenance,
             summary,
             chain,
         });
@@ -208,6 +271,7 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
             continue;
         }
         let mut chain = vec![CausalLink {
+            provenance: Provenance::Observed,
             layer: "frontend_error".into(),
             ts: err.ts,
             description: format!(
@@ -224,6 +288,7 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
             && let Some(span) = worst_span_for_trace(&input.traces, &err.trace_id)
         {
             chain.push(CausalLink {
+                provenance: Provenance::DirectlyLinked,
                 layer: "backend_trace".into(),
                 ts: span.timestamp,
                 description: format!(
@@ -237,13 +302,11 @@ pub fn analyze_root_cause(input: &SessionBundleInput) -> RootCauseReport {
         }
         findings.push(RootCauseFinding {
             category: "frontend_exception".into(),
-            confidence: 0.80,
+            provenance: Provenance::Observed,
             summary: format!("Unhandled {} on {}", err.error_type, err.url),
             chain,
         });
     }
-
-    findings.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
 
     RootCauseReport {
         session_id: input.summary.session_id.clone(),

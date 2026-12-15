@@ -40,6 +40,7 @@
   let loadingDetail = $state(false);
   let errMsg = $state('');
   let copiedDossier = $state(false);
+  let seekAt=$state(0);
   let subTab = $state('timeline');
   let networkFilter = $state<'all' | 'errors'>('all');
   let groupPolls = $state(true);
@@ -95,7 +96,7 @@
       });
       sessions = res.sessions;
       if (initialSessionId) {
-        await selectSession(initialSessionId, true, true);
+        if (initialSessionId !== selectedId || (!detail && !loadingDetail)) await selectSession(initialSessionId, false);
       } else if (res.sessions.length > 0) {
         const keep = res.sessions.find((s) => s.session_id === selectedId);
         await selectSession(keep ? keep.session_id : res.sessions[0].session_id, true, true);
@@ -114,7 +115,10 @@
   }
 
   async function selectSession(sid: string, syncUrl = true, replace = false) {
+    if (selectedId !== sid) {detail = null; replayLoading = false;}
     selectedId = sid;
+    seekAt=sid===initialSessionId?Number(new URLSearchParams(window.location.search).get('at_ms')):0;
+    if(seekAt) subTab='replay';
     networkFilter = 'all';
     if (syncUrl) {
       onSelectSession?.(sid, replace);
@@ -123,14 +127,11 @@
     errMsg = '';
     const summaryHint = sessions.find((s) => s.session_id === sid);
     try {
-      const [d, dos, rc] = await Promise.all([
-        api.sessionDetail(projectId, sid),
-        api.sessionDossier(projectId, sid),
-        api.sessionRootCause(projectId, sid),
-      ]);
-      detail = d;
-      dossier = dos;
-      rootCause = rc;
+      const d=await api.sessionDetail(projectId,sid);
+      if(selectedId!==sid)return;
+      detail=d;
+      dossier=d.dossier;
+      rootCause=d.root_cause;
       replayEvents = [];
       replayLoadedFor = '';
       replayError = '';
@@ -140,7 +141,7 @@
     } catch (e) {
       errMsg = e instanceof Error ? e.message : String(e);
     } finally {
-      loadingDetail = false;
+      if (selectedId === sid) loadingDetail = false;
     }
   }
 
@@ -291,7 +292,7 @@
   });
 
   $effect(() => {
-    if (initialSessionId && initialSessionId !== selectedId && projectId) {
+    if (!loadingList && initialSessionId && initialSessionId !== selectedId && projectId) {
       void selectSession(initialSessionId, false);
     }
   });
@@ -496,7 +497,7 @@
             {#each dossier.key_moments as m}
               <div class="text-xs flex items-center gap-2">
                 <span class="font-mono text-accent">[{m.cite}]</span>
-                <span class="font-mono text-muted">+{fmtDuration(m.offset_ms)}</span>
+                <button class="font-mono text-accent underline" disabled={!s.replay_chunks} onclick={()=>{seekAt=Date.parse(s.start)+m.offset_ms;subTab='replay'}}>+{fmtDuration(m.offset_ms)}</button>
                 <span class="text-ink">{m.summary}</span>
               </div>
             {/each}
@@ -572,7 +573,7 @@
                     <div class="flex items-center justify-between gap-2">
                       <span class="font-semibold text-sm text-ink">{f.summary}</span>
                       <span class="badge badge-warn font-mono shrink-0">
-                        {f.category} · {Math.round(f.confidence * 100)}%
+                        {f.category} · {f.provenance}
                       </span>
                     </div>
                     <div class="space-y-1.5 pt-1">
@@ -752,7 +753,7 @@
                 Replay chunks were indexed ({s.replay_chunks}), but no playable frames were returned.
               </div>
             {:else}
-              <ReplayPlayer events={replayEvents} />
+              <ReplayPlayer {seekAt} events={replayEvents} />
             {/if}
           </Tabs.Content>
 

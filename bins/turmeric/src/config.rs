@@ -118,6 +118,7 @@ impl fmt::Debug for ObjectStorageConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
+    pub agent_runtime: turmeric_api::agent::Config,
     pub listen: SocketAddr,
     /// Off-peak window for event deletes, minutes from UTC midnight, the end
     /// exclusive. `None` uses the API's 02:00–06:00 default.
@@ -344,6 +345,8 @@ impl ControlConfig {
 
 #[derive(Deserialize, Default)]
 struct RawApi {
+    #[serde(default)]
+    agent_runtime: turmeric_api::agent::Config,
     listen: Option<SocketAddr>,
     /// `"HH:MM-HH:MM"` in UTC. Absent uses the default window.
     erasure_window: Option<String>,
@@ -749,6 +752,7 @@ impl ApiConfig {
                 .map(|window| parse_window(&window))
                 .transpose()?,
             jwt_issuers: raw.jwt_issuers,
+            agent_runtime: raw.agent_runtime,
         })
     }
 }

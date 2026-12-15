@@ -1309,6 +1309,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         erasure_start: 0,
         erasure_end: 24 * 60,
         jwt_verifier: None,
+        agent_runtime: None,
         query_cache: turmeric_api::query_cache::Cache::new(),
     });
     let racing = Uuid::new_v4();

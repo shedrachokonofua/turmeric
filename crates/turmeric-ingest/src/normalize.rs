@@ -367,6 +367,12 @@ fn normalize_network(
     let uuid = Uuid::parse_str(&record.uuid).ok()?;
     let (client_ts, ts) = record_ts(&record.ts, ctx)?;
     Some(IngestedNetworkRecord {
+        interaction_id: record
+            .interaction_id
+            .as_deref()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
         uuid,
         distinct_id: ctx.claims.user.clone().unwrap_or(record.distinct_id),
         session_id: record.session_id,
@@ -411,6 +417,12 @@ fn normalize_error(record: ErrorRecord, ctx: &EventContext<'_>) -> Option<Ingest
     let uuid = Uuid::parse_str(&record.uuid).ok()?;
     let (client_ts, ts) = record_ts(&record.ts, ctx)?;
     Some(IngestedErrorRecord {
+        interaction_id: record
+            .interaction_id
+            .as_deref()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
         uuid,
         distinct_id: ctx.claims.user.clone().unwrap_or(record.distinct_id),
         session_id: record.session_id,

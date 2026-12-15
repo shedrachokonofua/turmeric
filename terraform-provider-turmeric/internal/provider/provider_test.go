@@ -23,8 +23,8 @@ func TestProviderRegistersResourcesAndDataSources(t *testing.T) {
 	}
 
 	resources := p.Resources(context.Background())
-	if len(resources) != 7 {
-		t.Fatalf("expected 7 resources, got %d", len(resources))
+	if len(resources) != 8 {
+		t.Fatalf("expected 8 resources, got %d", len(resources))
 	}
 
 	dataSources := p.DataSources(context.Background())

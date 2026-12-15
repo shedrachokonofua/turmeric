@@ -21,6 +21,134 @@
         },
         "type": "object"
       },
+      "EvidenceBundle": {
+        "$defs": {
+          "EvidenceRef": {
+            "properties": {
+              "channel": {
+                "type": "string"
+              },
+              "project": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "uuid": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project",
+              "session_id",
+              "channel",
+              "uuid"
+            ],
+            "type": "object"
+          },
+          "Observation": {
+            "properties": {
+              "detail": true,
+              "provenance": {
+                "$ref": "#/components/schemas/EvidenceBundle/$defs/Provenance"
+              },
+              "reference": {
+                "$ref": "#/components/schemas/EvidenceBundle/$defs/EvidenceRef"
+              },
+              "ts_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "reference",
+              "provenance",
+              "ts_ms",
+              "detail"
+            ],
+            "type": "object"
+          },
+          "Provenance": {
+            "enum": [
+              "observed",
+              "directly_linked",
+              "correlated",
+              "hypothesized"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "alternative_explanations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "category": {
+            "type": "string"
+          },
+          "coverage": true,
+          "evidence_refs": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceBundle/$defs/EvidenceRef"
+            },
+            "type": "array"
+          },
+          "finding_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "impact": true,
+          "observations": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceBundle/$defs/Observation"
+            },
+            "type": "array"
+          },
+          "project": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "relationships": {
+            "items": true,
+            "type": "array"
+          },
+          "release": {
+            "type": "string"
+          },
+          "reproduction_spec": true,
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "verification_criteria": true
+        },
+        "required": [
+          "schema_version",
+          "project",
+          "category",
+          "impact",
+          "release",
+          "observations",
+          "evidence_refs",
+          "relationships",
+          "alternative_explanations",
+          "coverage",
+          "reproduction_spec",
+          "verification_criteria"
+        ],
+        "title": "EvidenceBundle",
+        "type": "object"
+      },
       "McpRequest": {
         "properties": {
           "id": {},
@@ -44,6 +172,27 @@
         "required": [
           "jsonrpc",
           "method"
+        ],
+        "type": "object"
+      },
+      "OtelExport": {
+        "properties": {
+          "deployment_environment": {
+            "type": "string"
+          },
+          "enabled": {
+            "default": false,
+            "type": "boolean"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_namespace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled"
         ],
         "type": "object"
       },
@@ -101,6 +250,22 @@
           }
         },
         "type": "object"
+      },
+      "ScannerKind": {
+        "enum": [
+          "breakage",
+          "frustration",
+          "summary",
+          "funnel_usability"
+        ],
+        "type": "string"
+      },
+      "ScannerRating": {
+        "enum": [
+          "good",
+          "bad"
+        ],
+        "type": "string"
       },
       "SqlRequest": {
         "properties": {
@@ -872,7 +1037,10 @@
       "post": {
         "responses": {
           "200": {
-            "description": "Investigation report"
+            "description": "Queued investigation"
+          },
+          "501": {
+            "description": "Runtime disabled"
           },
           "default": {
             "content": {
@@ -885,7 +1053,7 @@
             "description": "RFC 9457 Problem Details"
           }
         },
-        "summary": "Natural-language AI frontend bug investigator",
+        "summary": "Submit investigation to configured runtime",
         "tags": [
           "AI"
         ]
@@ -908,7 +1076,7 @@
             "description": "RFC 9457 Problem Details"
           }
         },
-        "summary": "List AI session scanners & scouts",
+        "summary": "List deterministic session scanners",
         "tags": [
           "AI"
         ]
@@ -929,7 +1097,7 @@
             "description": "RFC 9457 Problem Details"
           }
         },
-        "summary": "Create AI scanner or scout",
+        "summary": "Create deterministic scanner",
         "tags": [
           "AI"
         ]
@@ -1842,6 +2010,75 @@
         ]
       }
     },
+    "/api/v1/projects/{project}/evidence/{session}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "EvidenceBundle"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Versioned session evidence",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/findings": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Inbox"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Findings and runtime capabilities",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/findings/{id}": {
+      "delete": {
+        "responses": {
+          "200": {
+            "description": "Dismissed"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Dismiss finding",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
     "/api/v1/projects/{project}/heatmaps": {
       "get": {
         "responses": {
@@ -1971,6 +2208,104 @@
         "summary": "Update saved insight",
         "tags": [
           "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/investigations/{id}": {
+      "delete": {
+        "responses": {
+          "200": {
+            "description": "Cancelled"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Cancel investigation",
+        "tags": [
+          "AI"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Report"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Investigation status and citations",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/otel-export": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Settings"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Product OTel settings",
+        "tags": [
+          "AI"
+        ]
+      },
+      "put": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OtelExport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Settings"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Configure product OTel export",
+        "tags": [
+          "AI"
         ]
       }
     },
@@ -2791,7 +3126,7 @@
             "description": "JSON-RPC 2.0 response"
           }
         },
-        "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (37 debugging, analytics, AI, and workspace tools)",
+        "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (40 debugging, analytics, AI, and workspace tools)",
         "tags": [
           "MCP"
         ]

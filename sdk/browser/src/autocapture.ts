@@ -68,7 +68,14 @@ export function initAutocapture(options: AutocaptureOptions = {}): () => void {
 
       const el_name = resolveElementName(target, sensitive, maskAllText);
 
-      emit("$autocapture", {
+      const geometry:Record<string,unknown>={};
+      if(event.type==="click" && target.getBoundingClientRect){
+        const {clientX:x,clientY:y}=event as MouseEvent;
+        const {left,top,width,height}=target.getBoundingClientRect();
+        const hit=doc?.elementFromPoint?.(x,y);
+        Object.assign(geometry,{$click_x:x,$click_y:y,$viewport_w:innerWidth,$viewport_h:innerHeight,$el_rect:{left,top,width,height},$el_disabled:target.matches(":disabled,[aria-disabled=true]"),$occluded_by:hit&&!target.contains(hit)&&!hit.contains(target)?hit.localName:null});
+      }
+      emit("$autocapture", {...geometry,
         $event_type: event.type as EventType,
         $elements: elements,
         $el_name: el_name,

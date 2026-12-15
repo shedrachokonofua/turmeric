@@ -153,6 +153,12 @@
       "description": "One exception, rejection or console call.",
       "type": "object",
       "properties": {
+        "$interaction_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "args": {
           "description": "Console arguments, each already capped by the SDK.",
           "type": "array",
@@ -532,6 +538,12 @@
       "description": "One captured request. Resource timing carries no headers or bodies; a\nfetch or XHR does.",
       "type": "object",
       "properties": {
+        "$interaction_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "distinct_id": {
           "type": "string"
         },

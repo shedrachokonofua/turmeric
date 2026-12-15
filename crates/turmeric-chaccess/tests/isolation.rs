@@ -108,6 +108,7 @@ async fn seed(admin: &Client, project_id: &str, label: &str) {
         token_session_id: session.clone(),
         token_user: None,
         records: vec![IngestedNetworkRecord {
+            interaction_id: String::new(),
             uuid: Uuid::new_v4(),
             distinct_id: "anon-1".into(),
             session_id: session.clone(),
@@ -149,6 +150,7 @@ async fn seed(admin: &Client, project_id: &str, label: &str) {
         token_session_id: session.clone(),
         token_user: None,
         records: vec![IngestedErrorRecord {
+            interaction_id: String::new(),
             uuid: Uuid::new_v4(),
             distinct_id: "anon-1".into(),
             session_id: session.clone(),

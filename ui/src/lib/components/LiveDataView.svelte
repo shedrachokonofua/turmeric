@@ -75,7 +75,7 @@
         <div class="text-sm text-ink mt-1">
           Crash-free rate:
           <span class="font-mono font-semibold">
-            {((Number(releaseCmp.crash_free_before ?? 1)) * 100).toFixed(1)}% → {((Number(releaseCmp.crash_free_after ?? 1)) * 100).toFixed(1)}%
+            {releaseCmp.insufficient_data ? "Insufficient data" : [releaseCmp.crash_free_before,releaseCmp.crash_free_after].map(x=>(Number(x)*100).toFixed(1)+"%").join(" → ")}
           </span>
         </div>
       </div>

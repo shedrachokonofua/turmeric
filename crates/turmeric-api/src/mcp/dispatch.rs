@@ -19,6 +19,22 @@ pub(super) async fn dispatch_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, Problem> {
+    if principal.client_id.as_deref() == Some("turmeric-investigator") {
+        if name != "get_evidence" {
+            return Err(Problem::forbidden());
+        }
+        let project = require_project_id(&args)?;
+        let session = require_str(&args, "session_id")?;
+        let run = require_uuid(&args, "investigation_id")?;
+        state
+            .control
+            .resolve_project(project, principal, Role::Viewer, Scope::EventsRead)
+            .await?;
+        let grant=sqlx::query("UPDATE investigations SET calls=calls+1 WHERE id=$1 AND project_id=$2 AND session_id=$3 AND status IN ('queued','running') AND deadline>now() AND calls<12").bind(run).bind(project).bind(session).execute(state.control.pool()).await.map_err(|_|Problem::internal())?;
+        if grant.rows_affected() == 0 {
+            return Err(Problem::forbidden());
+        }
+    }
     match name {
         // =====================================================================
         // 1. Multi-Org Discovery, Config & Ops Health
@@ -185,11 +201,49 @@ pub(super) async fn dispatch_tool(
             Ok(serde_json::to_value(&dossier).unwrap_or_else(|_| json!({})))
         }
 
-        "inspect_replay" => {
+        "get_evidence" | "inspect_interaction" => {
+            let id = require_project_id(&args)?;
+            let sid = require_str(&args, "session_id")?;
+            let b = debug::load_session_bundle(state, principal, id, &sid).await?;
+            if name == "inspect_interaction" {
+                let key = require_uuid(&args, "interaction_id")?.to_string();
+                return Ok(
+                    json!({"provenance":"directly_linked","coverage":{"events_loaded":b.events.len(),"replay_chunks":b.summary.replay_chunks},
+ "events":b.events.iter().filter(|e|e.properties["$interaction_id"]==key).take(100).map(|e|json!({"uuid":e.uuid,"ts":e.ts,"event":e.event})).collect::<Vec<_>>(),
+ "network":b.network.iter().filter(|e|e.interaction_id==key).take(100).map(|e|json!({"uuid":e.uuid,"ts":e.ts,"status":e.status})).collect::<Vec<_>>(),
+ "errors":b.errors.iter().filter(|e|e.interaction_id==key).take(100).map(|e|e.uuid).collect::<Vec<_>>()}),
+                );
+            }
+            let evidence = turmeric_derive::evidence::EvidenceBundle::session(&b);
+            if args.get("uuid").is_some() {
+                let uuid = require_uuid(&args, "uuid")?;
+                return evidence
+                    .observations
+                    .iter()
+                    .find(|r| r.reference.uuid == uuid)
+                    .map(|r| json!(r))
+                    .ok_or_else(Problem::not_found);
+            }
+            Ok(json!(evidence))
+        }
+        "inspect_replay" | "diff_dom" => {
             let project_id = require_project_id(&args)?;
             let session_id = require_str(&args, "session_id")?;
             let params = replay::ReplayInspectParams {
-                mode: opt_str(&args, "mode"),
+                diff_only: name == "diff_dom",
+                mode: if name == "diff_dom" {
+                    Some("timeline".into())
+                } else if args.get("at_ms").is_some() {
+                    Some("dom_snapshot".into())
+                } else {
+                    opt_str(&args, "mode")
+                },
+                at_ms: args["at_ms"].as_i64(),
+                node_id: args["node_id"].as_i64(),
+                selector: opt_str(&args, "selector"),
+                search_text: opt_str(&args, "search_text"),
+                ancestor_levels: args["ancestor_levels"].as_u64().unwrap_or(0) as usize,
+                max_depth: args["max_depth"].as_u64().unwrap_or(32) as usize,
                 chunk_seq: args.get("chunk_seq").and_then(Value::as_u64),
                 since_ms: args.get("since_ms").and_then(Value::as_i64),
                 until_ms: args.get("until_ms").and_then(Value::as_i64),
@@ -206,7 +260,29 @@ pub(super) async fn dispatch_tool(
                     .and_then(Value::as_u64)
                     .map(|v| v as usize),
             };
-            replay::inspect_session_replay(state, principal, project_id, &session_id, &params).await
+            if name == "diff_dom"
+                && (!matches!((params.since_ms,params.until_ms),(Some(a),Some(b)) if a<=b)
+                    || params.at_ms.is_some())
+            {
+                return Err(Problem::bad_request(
+                    "diff_dom needs ordered since_ms and until_ms",
+                ));
+            }
+            let mut result = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                replay::inspect_session_replay(state, principal, project_id, &session_id, &params),
+            )
+            .await
+            .map_err(|_| Problem::internal())??;
+            if name == "diff_dom" {
+                let mut changes = result["timeline"].take();
+                if let Some(rows) = changes.as_array_mut() {
+                    rows.retain(|r| r["kind"].as_str().is_some_and(|s| s.starts_with("dom_")))
+                }
+                result["changes"] = changes;
+                result["mode"] = "diff_dom".into();
+            }
+            Ok(result)
         }
 
         "list_errors" => {
@@ -410,11 +486,11 @@ pub(super) async fn dispatch_tool(
                 },
                 "turmeric.network": {
                     "description": "Captured browser fetch/XHR requests with timing, status, headers, redacted bodies, and W3C trace_id/span_id",
-                    "columns": ["project_id", "uuid", "session_id", "distinct_id", "ts", "method", "url", "host", "path", "status", "initiator", "duration", "request_headers", "response_headers", "request_body", "response_body", "trace_id", "span_id", "error"]
+                    "columns": ["project_id", "uuid", "session_id", "distinct_id", "ts", "method", "url", "host", "path", "status", "initiator", "duration", "request_headers", "response_headers", "request_body", "response_body", "trace_id", "span_id", "error","interaction_id"]
                 },
                 "turmeric.errors": {
                     "description": "Captured browser exceptions, unhandled rejections, and console entries with fingerprints and symbolicated stack traces",
-                    "columns": ["project_id", "uuid", "session_id", "distinct_id", "ts", "kind", "level", "type", "message", "raw_stack", "symbolicated_stack", "fingerprint", "release", "url", "trace_id", "count"]
+                    "columns": ["project_id", "uuid", "session_id", "distinct_id", "ts", "kind", "level", "type", "message", "raw_stack", "symbolicated_stack", "fingerprint", "release", "url", "trace_id", "count","interaction_id"]
                 },
                 "turmeric.vitals": {
                     "description": "Core Web Vitals (lcp, inp, cls, fcp, ttfb) and Long Animation Frame (LoAF) attribution",
@@ -429,31 +505,7 @@ pub(super) async fn dispatch_tool(
                     "columns": ["project_id", "ts", "channel", "reason", "batch_id"]
                 }
             },
-            "insight_examples": {
-                "trends": {
-                    "kind": "Trends",
-                    "version": 1,
-                    "range": { "last": "7d" },
-                    "interval": "day",
-                    "series": [{ "event": "$pageview", "math": "total" }]
-                },
-                "funnels": {
-                    "kind": "Funnels",
-                    "version": 1,
-                    "range": { "last": "14d" },
-                    "window": "30m",
-                    "steps": [{ "event": "$pageview" }, { "event": "$autocapture" }]
-                },
-                "retention": {
-                    "kind": "Retention",
-                    "version": 1,
-                    "range": { "last": "14d" },
-                    "period": "day",
-                    "periods": 7,
-                    "cohort_event": { "event": "$pageview" },
-                    "return_event": { "event": "$pageview" }
-                }
-            },
+            "insight_examples": insight_examples(),
             "note": "Row policies enforce tenant isolation automatically for every project reader (`turmeric_ro`). Use `get_trace` to fetch joined backend OpenTelemetry spans from `otel.otel_traces`."
         })),
 
@@ -469,11 +521,12 @@ pub(super) async fn dispatch_tool(
             let project_id = require_project_id(&args)?;
             let question = require_str(&args, "question")?;
             let session_id = opt_str(&args, "session_id");
-            workspace_http::run_ai_investigate(
+            crate::agent::submit(
                 state,
                 principal,
                 project_id,
                 &question,
+                None,
                 session_id.as_deref(),
             )
             .await
@@ -519,7 +572,7 @@ pub(super) async fn dispatch_tool(
                     let kind = opt_str(&args, "kind").unwrap_or_else(|| "frustration".to_owned());
                     let prompt = opt_str(&args, "prompt").unwrap_or_default();
                     let executor =
-                        opt_str(&args, "executor").unwrap_or_else(|| "direct".to_owned());
+                        opt_str(&args, "executor").unwrap_or_else(|| "deterministic".to_owned());
                     let model = opt_str(&args, "model").unwrap_or_default();
                     let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                     let sample_rate = args
@@ -883,5 +936,33 @@ pub(super) async fn dispatch_tool(
         }
 
         other => Err(Problem::bad_request(format!("unknown tool: {other}"))),
+    }
+}
+
+fn insight_examples() -> Value {
+    let event = json!({"source":"event","name":"$pageview"});
+    let range = json!({"type":"relative","count":14,"unit":"day"});
+    let example =
+        |insight: Value| json!({"version":1,"date_range":range,"interval":"day","insight":insight});
+    json!({
+    "trends":example(json!({"kind":"trends","series":[{"source":"event","name":"$pageview","math":{"type":"total"}}],"display":"line"})),
+    "funnels":example(json!({"kind":"funnels","steps":[event,{"source":"event","name":"$autocapture"}],"order":"strict","conversion_window":{"count":1,"unit":"hour"}})),
+    "retention":example(json!({"kind":"retention","start":event,"returning":event,"unit":"day","aggregation":{"by":"person"}}))
+    })
+}
+#[test]
+fn advertised_examples_compile() {
+    for example in insight_examples().as_object().unwrap().values() {
+        let insight = turmeric_query::parse(&serde_json::to_vec(example).unwrap()).unwrap();
+        turmeric_query::compile(
+            &insight,
+            CompileContext {
+                project_id: "example",
+                timezone: "UTC",
+                now: Utc::now(),
+                test_account_filters: &[],
+            },
+        )
+        .unwrap();
     }
 }

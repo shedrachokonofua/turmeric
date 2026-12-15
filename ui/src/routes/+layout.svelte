@@ -31,7 +31,7 @@
       items: [
         { slug: 'sessions', label: 'Sessions', hint: 'Timelines, replay & root cause', icon: Activity },
         { slug: 'errors', label: 'Errors & UX', hint: 'Exceptions, patterns & friction', icon: AlertTriangle },
-        { slug: 'ai', label: 'AI & MCP', hint: 'Investigator, watch & scanners', icon: Bot },
+        { slug: 'ai', label: 'Findings', hint: 'Evidence, runtime & MCP', icon: Bot },
       ],
     },
     {

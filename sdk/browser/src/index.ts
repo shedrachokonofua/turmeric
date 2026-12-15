@@ -1,3 +1,4 @@
+import {trackInteractions} from "./interaction.ts";
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type Capture, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
@@ -78,6 +79,7 @@ export interface Lifecycle {
 }
 
 export interface Turmeric {
+  outcome(name:string, properties:{ok:boolean;[key:string]:unknown}):void;
   capture(event: string, properties?: Record<string, unknown>): void;
   identify(distinctId: unknown, properties?: Record<string, unknown>): void;
   reset(): void;
@@ -243,6 +245,13 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
     pushVital: delivery.pushVital,
   });
 
+  if(!cookieless && features.autocapture)trackInteractions();
+  const reported=new Set<string>();
+  let coverageSession=activeId;
+  function coverage(reason:string){
+    if(coverageSession!==activeId){coverageSession=activeId;reported.clear()}
+    if(!reported.has(reason)){reported.add(reason);capture.enqueue("$coverage",{reason},{touchSession:false})}
+  }
   registerCapture(capture);
   registerDiagnostics(diagnostics);
   await transport.replay();
@@ -253,7 +262,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
     // user activity and roll the session.
     identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
     release: opts.release ?? "",
-    enqueue: enqueueError,
+    capped:()=>coverage("errors_rate_capped"),enqueue: enqueueError,
     clock,
     uuid: () => uuidv7(clock()),
   } : null);
@@ -311,7 +320,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
           session: () => observeSession(sessionId(false)),
           sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
           active: replayActive,
-          shouldRecord: activeCap,
+          shouldRecord: ()=>{const on=activeCap();if(!on)coverage("idle_paused");return on;},
           maskAllText: opts.maskAllText === true,
           canvas: features.canvas, maskRegions: opts.maskCanvasRegions,
         });
@@ -345,11 +354,12 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
   }
 
   initNetwork(features.network && !cookieless ? {
-    bodies: features.networkBodies,
+    lifecycle:(channel,state)=>capture.enqueue("$stream",{channel,state},{touchSession:false}),bodies: features.networkBodies,
     sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
     // Reads only: background polling fetches must never extend an idle session.
     identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
     enqueue: r => {
+      if(r.request_body?.truncated||r.response_body?.truncated)coverage("network_body_truncated");
       if (clock() - lastAct <= 18e5 && (activeCap() || (r.status ?? 0) >= 400 || r.error)) diagnostics.enqueueNetwork(r);
     },
     ownUrls: [`${opts.ingestUrl}/_turmeric/e`, `${opts.ingestUrl}/_turmeric/r`, opts.renewUrl ?? "/_turmeric/renew"],
@@ -391,6 +401,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
   });
 
   return {
+    outcome(name,properties){capture.enqueue("$outcome",{...properties,name})},
     capture(event, properties = {}) {
       capture.enqueue(event, properties);
     },

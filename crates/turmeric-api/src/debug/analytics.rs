@@ -671,7 +671,7 @@ pub(crate) async fn query_ux_diagnostics(
     let net_rows: Vec<NetworkRow> = reader
         .client()
         .query(&format!(
-            "SELECT uuid, toUnixTimestamp64Milli(ts) AS ts_ms, method, url, host, path, status,                     initiator, duration, request_headers, response_headers, request_body,                     response_body, trace_id, span_id, error              FROM turmeric.network              WHERE project_id = ?                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?)              ORDER BY ts DESC              LIMIT {limit}"
+            "SELECT interaction_id, uuid, toUnixTimestamp64Milli(ts) AS ts_ms, method, url, host, path, status,                     initiator, duration, request_headers, response_headers, request_body,                     response_body, trace_id, span_id, error              FROM turmeric.network              WHERE project_id = ?                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?)              ORDER BY ts DESC              LIMIT {limit}"
         ))
         .bind(&project.ch_project_id)
         .bind(since.timestamp_millis())
@@ -683,7 +683,7 @@ pub(crate) async fn query_ux_diagnostics(
     let err_rows: Vec<ErrorRow> = reader
         .client()
         .query(&format!(
-            "SELECT uuid, toUnixTimestamp64Milli(ts) AS ts_ms, kind, level, type, message,                     raw_stack, symbolicated_stack, fingerprint, args, release, url, trace_id              FROM turmeric.errors              WHERE project_id = ?                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?)              ORDER BY ts DESC              LIMIT {limit}"
+            "SELECT interaction_id, uuid, toUnixTimestamp64Milli(ts) AS ts_ms, kind, level, type, message,                     raw_stack, symbolicated_stack, fingerprint, args, release, url, trace_id              FROM turmeric.errors              WHERE project_id = ?                AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?)              ORDER BY ts DESC              LIMIT {limit}"
         ))
         .bind(&project.ch_project_id)
         .bind(since.timestamp_millis())
@@ -711,6 +711,7 @@ pub(crate) async fn query_ux_diagnostics(
     let network: Vec<DebugNetwork> = net_rows
         .into_iter()
         .map(|r| DebugNetwork {
+            interaction_id: r.interaction_id,
             uuid: r.uuid,
             ts: DateTime::from_timestamp_millis(r.ts_ms).unwrap_or_else(Utc::now),
             method: r.method,
@@ -732,6 +733,7 @@ pub(crate) async fn query_ux_diagnostics(
     let errors: Vec<DebugError> = err_rows
         .into_iter()
         .map(|r| DebugError {
+            interaction_id: r.interaction_id,
             uuid: r.uuid,
             ts: DateTime::from_timestamp_millis(r.ts_ms).unwrap_or_else(Utc::now),
             kind: r.kind,

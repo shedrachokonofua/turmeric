@@ -452,7 +452,7 @@ fn compute_dead_elements(events: &[DebugEvent]) -> Vec<DeadElementDiagnostic> {
             frustrated: 0,
             sessions: BTreeSet::new(),
         });
-        acc.total_clicks += 1;
+        acc.total_clicks += usize::from(!is_frustrated);
         if is_frustrated {
             acc.frustrated += 1;
         }
@@ -845,6 +845,7 @@ mod tests {
 
         let network = vec![
             DebugNetwork {
+                interaction_id: String::new(),
                 uuid: Uuid::from_u128(5),
                 ts: now,
                 method: "GET".into(),
@@ -863,6 +864,7 @@ mod tests {
                 error: String::new(),
             },
             DebugNetwork {
+                interaction_id: String::new(),
                 uuid: Uuid::from_u128(6),
                 ts: now,
                 method: "GET".into(),
@@ -883,6 +885,7 @@ mod tests {
         ];
 
         let errors = vec![DebugError {
+            interaction_id: String::new(),
             uuid: Uuid::from_u128(7),
             ts: now,
             kind: "error".into(),
@@ -1033,9 +1036,9 @@ mod tests {
             .iter()
             .find(|e| e.selector == "button.send.svelte-ucw0c8")
             .expect("send button diagnosed");
-        assert_eq!(send.total_clicks, 2);
+        assert_eq!(send.total_clicks, 1);
         assert_eq!(send.frustrated_clicks, 1);
-        assert_eq!(send.frustration_rate, 0.5);
+        assert_eq!(send.frustration_rate, 1.0);
         let dead_p = report
             .dead_or_frustrating_elements
             .iter()
@@ -1106,6 +1109,7 @@ mod tests {
             },
         ];
         let network = vec![DebugNetwork {
+            interaction_id: String::new(),
             uuid: Uuid::from_u128(103),
             ts: now,
             method: "GET".into(),

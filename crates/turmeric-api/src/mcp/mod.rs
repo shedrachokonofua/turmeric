@@ -274,9 +274,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_has_37_unique_annotated_tools() {
+    fn tool_catalog_has_40_unique_annotated_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 37);
+        assert_eq!(defs.len(), 40);
         let mut names = std::collections::HashSet::new();
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");

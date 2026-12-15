@@ -604,11 +604,15 @@ impl Control {
         let name = validate_nonempty("name", name, 128)?;
         if !matches!(
             kind,
-            "metric_threshold" | "error_spike" | "release_regression" | "frustration_spike"
+            "metric_threshold"
+                | "error_spike"
+                | "release_regression"
+                | "frustration_spike"
+                | "action_failure"
+                | "responsive"
+                | "instrumentation"
         ) {
-            return Err(Error::Invalid(
-                "alert kind must be metric_threshold, error_spike, release_regression, or frustration_spike".into(),
-            ));
+            return Err(Error::Invalid("unsupported alert kind".into()));
         }
         let id = Uuid::new_v4();
         let r = sqlx::query(
@@ -768,20 +772,7 @@ impl Control {
 
     pub async fn create_scanner(&self, input: NewScanner<'_>) -> Result<AiScanner> {
         let name = validate_nonempty("name", input.name, 128)?;
-        if !matches!(
-            input.kind,
-            "breakage" | "frustration" | "summary" | "funnel_usability" | "custom"
-        ) {
-            return Err(Error::Invalid(
-                "scanner kind must be breakage, frustration, summary, funnel_usability, or custom"
-                    .into(),
-            ));
-        }
-        if !matches!(input.executor, "direct" | "daimyo") {
-            return Err(Error::Invalid(
-                "scanner executor must be direct or daimyo".into(),
-            ));
-        }
+        validate_scanner(input.kind, input.executor)?;
         let sample_rate = input.sample_rate.clamp(0.0, 1.0);
         let max_budget_cents = input.max_budget_cents.clamp(0, 100_000);
         let id = Uuid::new_v4();
@@ -911,7 +902,7 @@ impl Control {
         result_id: Uuid,
         rating: &str,
     ) -> Result<AiScannerResult> {
-        if !matches!(rating, "good" | "bad") {
+        if !RATINGS.contains(&rating) {
             return Err(Error::Invalid("rating must be good or bad".into()));
         }
         let r = sqlx::query(
@@ -1040,5 +1031,52 @@ impl Control {
             return Ok(Some((org_id, None, Role::Owner)));
         }
         Ok(None)
+    }
+}
+
+pub const SCANNER_KINDS: &[&str] = &["breakage", "frustration", "summary", "funnel_usability"];
+#[test]
+fn scanner_bindings_are_current() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let quoted = |items: &[&str]| items.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>();
+    let header = "// Generated from turmeric-control workspace enums. Do not edit.";
+    let ts = format!(
+        "{header}\nexport type ScannerKind = {};\nexport type ScannerRating = {};\n",
+        quoted(SCANNER_KINDS).join(" | "),
+        quoted(RATINGS).join(" | ")
+    );
+    let go = format!(
+        "{header}\npackage provider\n\nvar scannerKinds = []string{{{}}}\n",
+        quoted(SCANNER_KINDS).join(", ")
+    );
+    for (file, body) in [
+        ("ui/src/lib/scanner.gen.ts", ts),
+        (
+            "terraform-provider-turmeric/internal/provider/scanner_gen.go",
+            go,
+        ),
+    ] {
+        let path = root.join(file);
+        if std::env::var_os("UPDATE_SPEC").is_some() {
+            std::fs::write(&path, &body).unwrap()
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body)
+    }
+}
+pub const RATINGS: &[&str] = &["good", "bad"];
+fn validate_scanner(kind: &str, executor: &str) -> Result<()> {
+    if !SCANNER_KINDS.contains(&kind) || executor != "deterministic" {
+        return Err(Error::Invalid(
+            "unsupported scanner kind or executor".into(),
+        ));
+    }
+    Ok(())
+}
+impl crate::Control {
+    pub async fn update_scanner(&self, id: Uuid, input: NewScanner<'_>) -> Result<AiScanner> {
+        validate_scanner(input.kind, input.executor)?;
+        let name = validate_nonempty("name", input.name, 128)?;
+        sqlx::query("UPDATE ai_scanners SET name=$3,kind=$4,prompt=$5,enabled=$6,sample_rate=$7,updated_at=now() WHERE project_id=$1 AND id=$2").bind(input.project_id).bind(id).bind(name).bind(input.kind).bind(input.prompt.trim()).bind(input.enabled).bind(input.sample_rate.clamp(0.,1.)).execute(&self.pool).await?;
+        self.get_scanner(input.project_id, id).await
     }
 }

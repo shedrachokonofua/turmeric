@@ -102,6 +102,9 @@
         "layer": {
           "type": "string"
         },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        },
         "trace_id": {
           "type": [
             "string",
@@ -115,6 +118,7 @@
       },
       "required": [
         "layer",
+        "provenance",
         "ts",
         "description"
       ]
@@ -131,6 +135,10 @@
         },
         "fingerprint": {
           "type": "string"
+        },
+        "interaction_id": {
+          "type": "string",
+          "default": ""
         },
         "kind": {
           "type": "string"
@@ -443,6 +451,15 @@
         "release"
       ]
     },
+    "Provenance": {
+      "type": "string",
+      "enum": [
+        "observed",
+        "directly_linked",
+        "correlated",
+        "hypothesized"
+      ]
+    },
     "ReproAction": {
       "description": "One reconstructed user interaction or navigation step.",
       "type": "object",
@@ -506,9 +523,8 @@
             "$ref": "#/$defs/CausalLink"
           }
         },
-        "confidence": {
-          "type": "number",
-          "format": "float"
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
         },
         "summary": {
           "type": "string"
@@ -516,7 +532,7 @@
       },
       "required": [
         "category",
-        "confidence",
+        "provenance",
         "summary",
         "chain"
       ]

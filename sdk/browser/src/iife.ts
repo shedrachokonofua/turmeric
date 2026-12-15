@@ -5,6 +5,7 @@ import { activeStoredSession } from "./session.ts";
 type BrowserTurmeric = ((options?: TurmericOptions) => Promise<Turmeric>) & {
   ready?: Promise<Turmeric>;
   instance?: Turmeric;
+  outcome?: Turmeric["outcome"];
 };
 
 // One wrapper per page. A later evaluation of this script finds it already
@@ -18,7 +19,7 @@ function createWrapper(): BrowserTurmeric {
     const started = resolveStart(options);
     if (started === null) return Promise.reject(new Error("turmeric: no options and no injected config"));
     wrapper.ready = started;
-    void started.then((instance) => { wrapper.instance = instance; }, () => {});
+    void started.then((instance) => { wrapper.instance = instance; wrapper.outcome = instance.outcome; }, () => {});
     return started;
   };
   return wrapper;

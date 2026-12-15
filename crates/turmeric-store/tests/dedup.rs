@@ -198,6 +198,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
                     token_session_id: "session".into(),
                     token_user: None,
                     records: vec![IngestedNetworkRecord {
+                        interaction_id: String::new(),
                         uuid: Uuid::new_v4(),
                         distinct_id: "anon".into(),
                         session_id: "session".into(),

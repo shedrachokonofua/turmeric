@@ -1,3 +1,4 @@
+import {interaction} from "./interaction.ts";
 import { buildElementChain, isIgnored, isSensitive, resolveElementName } from "./elements.ts";
 import { onError } from "./errors.ts";
 import { createDetector, THRESHOLDS, type Fact, type Signal } from "./frustration-logic.ts";
@@ -342,7 +343,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
         rageExcluded: !!el.closest('input[type="number"], [role="spinbutton"], [data-turmeric-increment], [data-turmeric-stepper]'),
         deadExcluded: !!el.closest("input, select, textarea, label, [contenteditable], a[target=\"_blank\"]"),
         properties: {
-          $elements: buildElementChain(el, sensitive, options.maskAllText),
+          ...interaction(),$elements: buildElementChain(el, sensitive, options.maskAllText),
           $el_name: resolveElementName(el, sensitive, options.maskAllText),
         },
       });

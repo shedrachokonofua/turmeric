@@ -57,6 +57,8 @@ pub struct DebugEvent {
 /// One captured browser network request (`turmeric.network`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DebugNetwork {
+    #[serde(default)]
+    pub interaction_id: String,
     pub uuid: Uuid,
     pub ts: DateTime<Utc>,
     pub method: String,
@@ -78,6 +80,8 @@ pub struct DebugNetwork {
 /// One captured error or console entry (`turmeric.errors`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DebugError {
+    #[serde(default)]
+    pub interaction_id: String,
     pub uuid: Uuid,
     pub ts: DateTime<Utc>,
     pub kind: String,

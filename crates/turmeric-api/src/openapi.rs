@@ -364,8 +364,8 @@ pub fn document() -> Value {
     paths.insert(
         "/api/v1/projects/{project}/ai/scanners".into(),
         json!({
-            "get": op("AI", "List AI session scanners & scouts", "200", "Scanners"),
-            "post": op("AI", "Create AI scanner or scout", "201", "Created")
+            "get": op("AI", "List deterministic session scanners", "200", "Scanners"),
+            "post": op("AI", "Create deterministic scanner", "201", "Created")
         }),
     );
     paths.insert(
@@ -397,105 +397,139 @@ pub fn document() -> Value {
             "get": op("AI", "Prioritized 'What to Watch' AI triage feed", "200", "Watch feed")
         }),
     );
+    for (suffix, ops) in [
+        (
+            "findings/{id}",
+            json!({"delete":op("AI","Dismiss finding","200","Dismissed")}),
+        ),
+        (
+            "findings",
+            json!({"get":op("AI","Findings and runtime capabilities","200","Inbox")}),
+        ),
+        (
+            "investigations/{id}",
+            json!({"get":op("AI","Investigation status and citations","200","Report"),"delete":op("AI","Cancel investigation","200","Cancelled")}),
+        ),
+        (
+            "evidence/{session}",
+            json!({"get":op("AI","Versioned session evidence","200","EvidenceBundle")}),
+        ),
+        (
+            "otel-export",
+            json!({"get":op("AI","Product OTel settings","200","Settings"),"put":op("AI","Configure product OTel export","200","Settings")}),
+        ),
+    ] {
+        paths.insert(format!("/api/v1/projects/{{project}}/{suffix}"), ops);
+    }
     paths.insert("/api/v1/projects/{project}/ai/investigate".into(), json!({
-        "post": op("AI", "Natural-language AI frontend bug investigator", "200", "Investigation report")
+        "post": op("AI", "Submit investigation to configured runtime", "200", "Queued investigation")
     }));
 
+    paths
+        .get_mut("/api/v1/projects/{project}/otel-export")
+        .unwrap()["put"]["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/OtelExport"}}}});
+    paths
+        .get_mut("/api/v1/projects/{project}/ai/investigate")
+        .unwrap()["post"]["responses"]["501"] = json!({"description":"Runtime disabled"});
     // MCP Server
     paths.insert("/mcp".into(), json!({
         "post": {
             "tags": ["MCP"],
-            "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (37 debugging, analytics, AI, and workspace tools)",
+            "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (40 debugging, analytics, AI, and workspace tools)",
             "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/McpRequest" } } } },
             "responses": { "200": { "description": "JSON-RPC 2.0 response" } }
         }
     }));
 
     json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "Turmeric API",
-            "version": "1.0.0",
-            "summary": "Self-hosted product analytics, session intelligence, AI frontend debugging, and IaC control plane.",
-            "description": "Turmeric exposes a versioned REST API with RFC 9457 Problem errors, ETag/If-Match optimistic concurrency, managed_by IaC ownership, a tenant-isolated ClickHouse SQL endpoint, and a Streamable HTTP MCP server at POST /mcp."
-        },
-        "servers": [
-            { "url": "/", "description": "Current Turmeric deployment" }
-        ],
-        "security": [
-            { "bearerAuth": [] },
-            { "sessionCookie": [] }
-        ],
-        "components": {
-            "securitySchemes": {
-                "bearerAuth": {
-                    "type": "http",
-                    "scheme": "bearer",
-                    "bearerFormat": "Turmeric API token or OIDC/workload JWT"
-                },
-                "sessionCookie": {
-                    "type": "apiKey",
-                    "in": "cookie",
-                    "name": "turmeric_session"
-                }
-            },
-            "schemas": {
-                "Problem": {
-                    "type": "object",
-                    "description": "RFC 9457 Problem Details error response",
-                    "required": ["type", "title", "status", "detail"],
-                    "properties": {
-                        "type": { "type": "string" },
-                        "title": { "type": "string" },
-                        "status": { "type": "integer" },
-                        "detail": { "type": "string" },
-                        "instance": { "type": "string" }
-                    }
-                },
-                "Project": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "format": "uuid" },
-                        "org_id": { "type": "string", "format": "uuid" },
-                        "slug": { "type": "string" },
-                        "name": { "type": "string" },
-                        "ch_project_id": { "type": "string" },
-                        "managed_by": { "type": "string" },
-                        "etag": { "type": "string" }
-                    }
-                },
-                "Definition": {
-                    "type": "object",
-                    "properties": {
-                        "kind": { "type": "string" },
-                        "name": { "type": "string" },
-                        "spec": { "type": "object" },
-                        "managed_by": { "type": "string" },
-                        "etag": { "type": "string" }
-                    }
-                },
-                "SqlRequest": {
-                    "type": "object",
-                    "required": ["sql"],
-                    "properties": {
-                        "sql": { "type": "string" },
-                        "max_rows": { "type": "integer", "minimum": 1, "maximum": 10000 }
-                    }
-                },
-                "McpRequest": {
-                    "type": "object",
-                    "required": ["jsonrpc", "method"],
-                    "properties": {
-                        "jsonrpc": { "type": "string", "const": "2.0" },
-                        "id": {},
-                        "method": { "type": "string", "enum": ["initialize", "ping", "tools/list", "tools/call"] },
-                        "params": { "type": "object" }
-                    }
-                }
-            }
-        },
-        "paths": Value::Object(paths)
-    })
+           "openapi": "3.1.0",
+           "info": {
+               "title": "Turmeric API",
+               "version": "1.0.0",
+               "summary": "Self-hosted product analytics, session intelligence, AI frontend debugging, and IaC control plane.",
+               "description": "Turmeric exposes a versioned REST API with RFC 9457 Problem errors, ETag/If-Match optimistic concurrency, managed_by IaC ownership, a tenant-isolated ClickHouse SQL endpoint, and a Streamable HTTP MCP server at POST /mcp."
+           },
+           "servers": [
+               { "url": "/", "description": "Current Turmeric deployment" }
+           ],
+           "security": [
+               { "bearerAuth": [] },
+               { "sessionCookie": [] }
+           ],
+           "components": {
+               "securitySchemes": {
+                   "bearerAuth": {
+                       "type": "http",
+                       "scheme": "bearer",
+                       "bearerFormat": "Turmeric API token or OIDC/workload JWT"
+                   },
+                   "sessionCookie": {
+                       "type": "apiKey",
+                       "in": "cookie",
+                       "name": "turmeric_session"
+                   }
+               },
+               "schemas": {
+    "ScannerKind":{"type":"string","enum":turmeric_control::workspace::SCANNER_KINDS},
+    "ScannerRating":{"type":"string","enum":turmeric_control::workspace::RATINGS},
+    "OtelExport":{"type":"object","required":["enabled"],"properties":{"enabled":{"type":"boolean","default":false},"service_name":{"type":"string"},"service_namespace":{"type":"string"},"deployment_environment":{"type":"string"}}},
+    "EvidenceBundle":serde_json::from_str::<Value>(&include_str!("../../../spec/evidence-bundle.schema.json").replace("#/$defs/","#/components/schemas/EvidenceBundle/$defs/")).unwrap(),
+                   "Problem": {
+                       "type": "object",
+                       "description": "RFC 9457 Problem Details error response",
+                       "required": ["type", "title", "status", "detail"],
+                       "properties": {
+                           "type": { "type": "string" },
+                           "title": { "type": "string" },
+                           "status": { "type": "integer" },
+                           "detail": { "type": "string" },
+                           "instance": { "type": "string" }
+                       }
+                   },
+                   "Project": {
+                       "type": "object",
+                       "properties": {
+                           "id": { "type": "string", "format": "uuid" },
+                           "org_id": { "type": "string", "format": "uuid" },
+                           "slug": { "type": "string" },
+                           "name": { "type": "string" },
+                           "ch_project_id": { "type": "string" },
+                           "managed_by": { "type": "string" },
+                           "etag": { "type": "string" }
+                       }
+                   },
+                   "Definition": {
+                       "type": "object",
+                       "properties": {
+                           "kind": { "type": "string" },
+                           "name": { "type": "string" },
+                           "spec": { "type": "object" },
+                           "managed_by": { "type": "string" },
+                           "etag": { "type": "string" }
+                       }
+                   },
+                   "SqlRequest": {
+                       "type": "object",
+                       "required": ["sql"],
+                       "properties": {
+                           "sql": { "type": "string" },
+                           "max_rows": { "type": "integer", "minimum": 1, "maximum": 10000 }
+                       }
+                   },
+                   "McpRequest": {
+                       "type": "object",
+                       "required": ["jsonrpc", "method"],
+                       "properties": {
+                           "jsonrpc": { "type": "string", "const": "2.0" },
+                           "id": {},
+                           "method": { "type": "string", "enum": ["initialize", "ping", "tools/list", "tools/call"] },
+                           "params": { "type": "object" }
+                       }
+                   }
+               }
+           },
+           "paths": Value::Object(paths)
+       })
 }
 
 pub async fn spec() -> impl IntoResponse {

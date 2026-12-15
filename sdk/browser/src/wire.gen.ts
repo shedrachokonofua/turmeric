@@ -89,6 +89,7 @@ export interface Batch {
  * via the `definition` "ErrorRecord".
  */
 export interface ErrorRecord {
+  $interaction_id?: string | null;
   /**
    * Console arguments, each already capped by the SDK.
    */
@@ -229,6 +230,7 @@ export interface Element {
  * via the `definition` "NetworkRecord".
  */
 export interface NetworkRecord {
+  $interaction_id?: string | null;
   distinct_id: string;
   /**
    * `PerformanceResourceTiming.duration`, milliseconds.

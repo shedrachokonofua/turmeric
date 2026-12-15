@@ -8,6 +8,7 @@ const SENSITIVE_TAGS: Record<string, true> = {
 };
 const SENSITIVE_NAME_ID = /password|card|cvv|ssn|secret|token/i;
 const ALLOWED_EXACT_ATTRS: Record<string, true> = {
+  ...Object.fromEntries("data-testid data-test data-cy data-slot data-state disabled aria-disabled aria-invalid aria-expanded aria-selected aria-checked aria-busy aria-current aria-controls".split(" ").map(k=>[k,true as const])),
   href: true,
   name: true,
   type: true,

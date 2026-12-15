@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -45,7 +46,7 @@ func (r *AlertResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"id":           schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"project_id":   schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
 			"name":         schema.StringAttribute{Required: true},
-			"metric":       schema.StringAttribute{Required: true, Description: "error_count, frustrated_sessions, network_error_rate, or lcp_p75"},
+			"metric":       schema.StringAttribute{Required: true, Description: "error_count, avg_frustration, network_errors, or lcp_p75"},
 			"operator":     schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("gt")},
 			"threshold":    schema.Float64Attribute{Required: true},
 			"window_hours": schema.Int64Attribute{Optional: true, Computed: true, Default: int64default.StaticInt64(1)},
@@ -70,13 +71,13 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 		ID string `json:"id"`
 	}
 	_, err := r.client.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/alerts", plan.ProjectID.ValueString()), map[string]any{
-		"name":         plan.Name.ValueString(),
-		"metric":       plan.Metric.ValueString(),
-		"operator":     plan.Operator.ValueString(),
-		"threshold":    plan.Threshold.ValueFloat64(),
-		"window_hours": plan.WindowHours.ValueInt64(),
-		"enabled":      plan.Enabled.ValueBool(),
-		"managed_by":   r.client.ManagedBy,
+		"name": plan.Name.ValueString(),
+		"kind": "metric_threshold", "config": map[string]any{"metric": plan.Metric.ValueString(),
+			"operator":     plan.Operator.ValueString(),
+			"threshold":    plan.Threshold.ValueFloat64(),
+			"window_hours": plan.WindowHours.ValueInt64()},
+		"enabled":    plan.Enabled.ValueBool(),
+		"managed_by": r.client.ManagedBy,
 	}, "", &out)
 	if err != nil {
 		resp.Diagnostics.AddError("Create Alert Failed", err.Error())
@@ -93,12 +94,14 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 	var out struct {
-		Name        string  `json:"name"`
-		Metric      string  `json:"metric"`
-		Operator    string  `json:"operator"`
-		Threshold   float64 `json:"threshold"`
-		WindowHours int64   `json:"window_hours"`
-		Enabled     bool    `json:"enabled"`
+		Name   string `json:"name"`
+		Config struct {
+			Metric      string  `json:"metric"`
+			Operator    string  `json:"operator"`
+			Threshold   float64 `json:"threshold"`
+			WindowHours int64   `json:"window_hours"`
+		} `json:"config"`
+		Enabled bool `json:"enabled"`
 	}
 	_, err := r.client.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/alerts/%s", state.ProjectID.ValueString(), state.ID.ValueString()), nil, "", &out)
 	if errors.Is(err, client.ErrNotFound) {
@@ -110,10 +113,10 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 	state.Name = types.StringValue(out.Name)
-	state.Metric = types.StringValue(out.Metric)
-	state.Operator = types.StringValue(out.Operator)
-	state.Threshold = types.Float64Value(out.Threshold)
-	state.WindowHours = types.Int64Value(out.WindowHours)
+	state.Metric = types.StringValue(out.Config.Metric)
+	state.Operator = types.StringValue(out.Config.Operator)
+	state.Threshold = types.Float64Value(out.Config.Threshold)
+	state.WindowHours = types.Int64Value(out.Config.WindowHours)
 	state.Enabled = types.BoolValue(out.Enabled)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -126,13 +129,13 @@ func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 	_, err := r.client.DoJSON(ctx, http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/alerts/%s", plan.ProjectID.ValueString(), state.ID.ValueString()), map[string]any{
-		"name":         plan.Name.ValueString(),
-		"metric":       plan.Metric.ValueString(),
-		"operator":     plan.Operator.ValueString(),
-		"threshold":    plan.Threshold.ValueFloat64(),
-		"window_hours": plan.WindowHours.ValueInt64(),
-		"enabled":      plan.Enabled.ValueBool(),
-		"managed_by":   r.client.ManagedBy,
+		"name": plan.Name.ValueString(),
+		"kind": "metric_threshold", "config": map[string]any{"metric": plan.Metric.ValueString(),
+			"operator":     plan.Operator.ValueString(),
+			"threshold":    plan.Threshold.ValueFloat64(),
+			"window_hours": plan.WindowHours.ValueInt64()},
+		"enabled":    plan.Enabled.ValueBool(),
+		"managed_by": r.client.ManagedBy,
 	}, "", nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Update Alert Failed", err.Error())
@@ -164,7 +167,7 @@ type ScannerModel struct {
 	Name      types.String `tfsdk:"name"`
 	Kind      types.String `tfsdk:"kind"`
 	Prompt    types.String `tfsdk:"prompt"`
-	Backend   types.String `tfsdk:"backend"`
+	Executor  types.String `tfsdk:"executor"`
 	Enabled   types.Bool   `tfsdk:"enabled"`
 }
 
@@ -176,14 +179,14 @@ func (r *ScannerResource) Metadata(_ context.Context, req resource.MetadataReque
 
 func (r *ScannerResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages an AI session scanner or scout with PII output gate and budget cap.",
+		Description: "Manages a deterministic session scanner.",
 		Attributes: map[string]schema.Attribute{
 			"id":         schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"project_id": schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
 			"name":       schema.StringAttribute{Required: true},
-			"kind":       schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("scanner")},
+			"kind":       schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("frustration")},
 			"prompt":     schema.StringAttribute{Required: true},
-			"backend":    schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("direct")},
+			"executor":   schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("deterministic")},
 			"enabled":    schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(true)},
 		},
 	}
@@ -201,6 +204,10 @@ func (r *ScannerResource) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !slices.Contains(scannerKinds, plan.Kind.ValueString()) || plan.Executor.ValueString() != "deterministic" {
+		resp.Diagnostics.AddError("Unsupported scanner", fmt.Sprintf("Use deterministic execution with one of %v", scannerKinds))
+		return
+	}
 	var out struct {
 		ID string `json:"id"`
 	}
@@ -208,7 +215,7 @@ func (r *ScannerResource) Create(ctx context.Context, req resource.CreateRequest
 		"name":       plan.Name.ValueString(),
 		"kind":       plan.Kind.ValueString(),
 		"prompt":     plan.Prompt.ValueString(),
-		"backend":    plan.Backend.ValueString(),
+		"executor":   plan.Executor.ValueString(),
 		"enabled":    plan.Enabled.ValueBool(),
 		"managed_by": r.client.ManagedBy,
 	}, "", &out)
@@ -227,11 +234,11 @@ func (r *ScannerResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 	var out struct {
-		Name    string `json:"name"`
-		Kind    string `json:"kind"`
-		Prompt  string `json:"prompt"`
-		Backend string `json:"backend"`
-		Enabled bool   `json:"enabled"`
+		Name     string `json:"name"`
+		Kind     string `json:"kind"`
+		Prompt   string `json:"prompt"`
+		Executor string `json:"executor"`
+		Enabled  bool   `json:"enabled"`
 	}
 	_, err := r.client.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/ai/scanners/%s", state.ProjectID.ValueString(), state.ID.ValueString()), nil, "", &out)
 	if errors.Is(err, client.ErrNotFound) {
@@ -245,7 +252,7 @@ func (r *ScannerResource) Read(ctx context.Context, req resource.ReadRequest, re
 	state.Name = types.StringValue(out.Name)
 	state.Kind = types.StringValue(out.Kind)
 	state.Prompt = types.StringValue(out.Prompt)
-	state.Backend = types.StringValue(out.Backend)
+	state.Executor = types.StringValue(out.Executor)
 	state.Enabled = types.BoolValue(out.Enabled)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -257,11 +264,15 @@ func (r *ScannerResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !slices.Contains(scannerKinds, plan.Kind.ValueString()) || plan.Executor.ValueString() != "deterministic" {
+		resp.Diagnostics.AddError("Unsupported scanner", fmt.Sprintf("Use deterministic execution with one of %v", scannerKinds))
+		return
+	}
 	_, err := r.client.DoJSON(ctx, http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/ai/scanners/%s", plan.ProjectID.ValueString(), state.ID.ValueString()), map[string]any{
 		"name":       plan.Name.ValueString(),
 		"kind":       plan.Kind.ValueString(),
 		"prompt":     plan.Prompt.ValueString(),
-		"backend":    plan.Backend.ValueString(),
+		"executor":   plan.Executor.ValueString(),
 		"enabled":    plan.Enabled.ValueBool(),
 		"managed_by": r.client.ManagedBy,
 	}, "", nil)

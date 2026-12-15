@@ -52,6 +52,16 @@ config:
     user: default
   api:
     jwtIssuers: []
+    agentRuntime:
+      kind: none
+      daimyo:
+        endpoint: ""
+        org: personal
+        project: turmeric
+        agent: turmeric-investigator
+        operation: investigate
+        timeoutSeconds: 120
+        existingSecret: ""
   ingest:
     # Downgrade fence (spec §7 step 4). Turn off to let an older release run
     # after the claims of probing replicas have expired.

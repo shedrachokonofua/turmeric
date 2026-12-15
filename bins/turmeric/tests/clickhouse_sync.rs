@@ -578,6 +578,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         erasure_end: 24 * 60,
         query_cache: turmeric_api::query_cache::Cache::new(),
         jwt_verifier: None,
+        agent_runtime: None,
     };
     let principal = Principal::single_org(
         org.id,

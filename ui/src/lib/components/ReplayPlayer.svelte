@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import { Code2, FastForward, Pause, Play, RotateCcw, Tv } from '@lucide/svelte';
 
-  let { events }: { events: unknown[] } = $props();
+  let { events,seekAt }: { events: unknown[];seekAt?:number } = $props();
 
   type ReplayerInstance = {
     play: (timeOffset?: number) => void;
@@ -29,6 +29,15 @@
   let rawIdx = $state(0);
   let initError = $state('');
   let rafId = 0;
+
+  $effect(()=>{
+    if(replayer && seekAt){
+      const offset = Math.max(0, Math.min(totalMs, seekAt - replayer.getMetaData().startTime));
+      replayer.pause(offset);
+      currentMs = offset;
+      playing=false;
+    }
+  });
 
   function fmtTime(ms: number): string {
     const totalSec = Math.max(0, Math.floor(ms / 1000));

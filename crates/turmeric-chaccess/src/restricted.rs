@@ -828,7 +828,7 @@ fn replay_view_query(surface: &str, ch_project_id: &str, normalized: &Normalized
     format!(
         "SELECT r.project_id AS project_id, {session}, r.seq AS seq, \
          arrayElement(splitByChar('/', r.object_key), -1) AS chunk, \
-         r.asset_refs AS asset_refs \
+         r.first_ts AS first_ts,r.last_ts AS last_ts,r.asset_refs AS asset_refs \
          FROM {DATABASE}.replay_index AS r \
          INNER JOIN {surface}.{ELIGIBLE_SESSIONS_VIEW} AS e \
          ON e.session_id = r.session_id \

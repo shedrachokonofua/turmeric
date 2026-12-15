@@ -12,6 +12,7 @@
 
 pub mod compare;
 pub mod dossier;
+pub mod evidence;
 pub mod insights;
 pub mod patterns;
 pub mod repro;

@@ -1,6 +1,6 @@
 //! Workspace HTTP routes (Phase 3 & Phase 4):
 //! - Saved Insights, Dashboards, Annotations, Cohorts, Alerts + Simulation
-//! - AI Scanners/Scouts (direct OpenAI-compatible/LiteLLM, Daimyo, or deterministic fallback)
+//! - AI Scanners/Scouts (deterministic)
 //!   with PII output gate, budget cap, and calibration ratings
 //! - AI "What to watch" prioritized feed + AI Investigator chat
 //! - `/api/v1/me` session/principal introspection
@@ -30,7 +30,7 @@ use ai::{
     ai_investigate, ai_watch_feed, create_scanner, delete_scanner, list_scanner_results,
     list_scanners, rate_scanner_result, run_scanner,
 };
-pub(crate) use ai::{build_ai_watch_feed, execute_scanner, run_ai_investigate};
+pub(crate) use ai::{build_ai_watch_feed, execute_scanner};
 pub(crate) use alerts::run_simulate_alert;
 use alerts::{
     create_alert, delete_alert, list_alert_events, list_alerts, simulate_alert, update_alert,
@@ -114,7 +114,9 @@ pub fn api_routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/projects/{project}/alerts/{id}",
-            put(update_alert).delete(delete_alert),
+            get(alerts::get_alert)
+                .put(update_alert)
+                .delete(delete_alert),
         )
         .route(
             "/api/v1/projects/{project}/alerts/{id}/simulate",
@@ -131,7 +133,9 @@ pub fn api_routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/projects/{project}/scanners/{id}",
-            delete(delete_scanner),
+            get(ai::get_scanner)
+                .put(ai::update_scanner)
+                .delete(delete_scanner),
         )
         .route(
             "/api/v1/projects/{project}/scanners/{id}/run",
@@ -152,7 +156,9 @@ pub fn api_routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/projects/{project}/ai/scanners/{id}",
-            delete(delete_scanner),
+            get(ai::get_scanner)
+                .put(ai::update_scanner)
+                .delete(delete_scanner),
         )
         .route(
             "/api/v1/projects/{project}/ai/scanners/{id}/run",

@@ -212,6 +212,7 @@ async fn start(world: &World, readers: ReaderFactory) -> Server {
         nats_options: async_nats::ConnectOptions::new(),
         erasure_window: None,
         jwt_issuers: Vec::new(),
+        agent_runtime: Default::default(),
     };
     let task = tokio::spawn(turmeric_api::serve(settings, async move {
         let _ = stopped.await;

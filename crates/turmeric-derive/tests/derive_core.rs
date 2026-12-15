@@ -83,6 +83,7 @@ fn sample_bundle() -> SessionBundleInput {
             },
         ],
         network: vec![DebugNetwork {
+            interaction_id: String::new(),
             uuid: Uuid::from_u128(3),
             ts: net_ts,
             method: "POST".into(),
@@ -101,6 +102,7 @@ fn sample_bundle() -> SessionBundleInput {
             error: String::new(),
         }],
         errors: vec![DebugError {
+            interaction_id: String::new(),
             uuid: Uuid::from_u128(4),
             ts: err_ts,
             kind: "exception".into(),
@@ -169,12 +171,12 @@ fn repro_bundle_produces_valid_har_and_schema() {
     let schema_json = serde_json::to_string_pretty(&schema).unwrap();
     let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/repro-bundle.schema.json");
-    if !schema_path.exists() {
+    if std::env::var_os("UPDATE_SPEC").is_some() {
         std::fs::write(&schema_path, format!("{schema_json}\n")).unwrap();
     }
     let stored: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&schema_path).unwrap()).unwrap();
-    assert!(stored.is_object());
+    assert_eq!(stored, serde_json::to_value(schema).unwrap());
 }
 
 #[test]
@@ -201,4 +203,60 @@ fn root_cause_correlates_click_to_network_and_otel_span() {
         "unexpected finding: {:?}",
         top
     );
+}
+
+#[test]
+fn sdk_request_beats_concurrent_background_failure() {
+    let mut b = sample_bundle();
+    b.events[1].properties["$network_uuid"] = json!(b.network[0].uuid);
+    let mut unrelated = b.network[0].clone();
+    unrelated.path = "/background".into();
+    unrelated.uuid = Uuid::from_u128(99);
+    unrelated.ts = b.events[1].ts;
+    unrelated.trace_id.clear();
+    b.network.insert(0, unrelated);
+    let f = &analyze_root_cause(&b).findings[0];
+    assert!(f.chain[1].description.contains("/api/profile"));
+    assert_eq!(json!(f.provenance), "directly_linked");
+    assert_eq!(f.category, "backend_failure");
+}
+#[test]
+fn slow_success_and_missing_trace() {
+    let mut b = sample_bundle();
+    b.network[0].status = Some(200);
+    b.network[0].duration_ms = 2300.;
+    b.network[0].error.clear();
+    b.traces[0].status_code = "STATUS_CODE_OK".into();
+    assert_eq!(analyze_root_cause(&b).findings[0].category, "slow_api");
+    b.network[0].status = Some(503);
+    assert_eq!(analyze_root_cause(&b).findings[0].category, "api_failure");
+    b.traces.clear();
+    assert_eq!(analyze_root_cause(&b).findings[0].category, "api_failure");
+}
+#[test]
+fn missing_replay_and_healthy_session() {
+    let mut b = sample_bundle();
+    b.summary.replay_chunks = 0;
+    b.traces.clear();
+    b.errors.clear();
+    b.network.clear();
+    b.events.truncate(1);
+    assert!(analyze_root_cause(&b).findings.is_empty());
+    assert_eq!(
+        turmeric_derive::evidence::EvidenceBundle::session(&b).coverage["replay_chunks"],
+        0
+    );
+}
+#[test]
+fn insufficient_exposure_and_equal_rates() {
+    use turmeric_derive::compare::{WindowMetrics, compare_windows};
+    let window = |n| WindowMetrics {
+        sessions: n,
+        total_errors: n / 10,
+        error_fingerprints: BTreeMap::from([("fp".into(), (n / 10, String::new()))]),
+        ..Default::default()
+    };
+    assert_eq!(window(0).crash_free_rate(), None);
+    assert!(compare_windows(window(20), window(100)).insufficient_data);
+    assert!(!compare_windows(window(100), window(200)).regressed);
 }

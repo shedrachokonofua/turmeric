@@ -22,11 +22,11 @@ pub struct WindowMetrics {
 }
 
 impl WindowMetrics {
-    pub fn crash_free_rate(&self) -> f64 {
+    pub fn crash_free_rate(&self) -> Option<f64> {
         if self.sessions == 0 {
-            1.0
+            None
         } else {
-            ((self.sessions.saturating_sub(self.error_sessions)) as f64) / (self.sessions as f64)
+            Some(self.sessions.saturating_sub(self.error_sessions) as f64 / self.sessions as f64)
         }
     }
 
@@ -65,8 +65,9 @@ pub struct FingerprintDelta {
 pub struct ReleaseComparison {
     pub before: WindowMetrics,
     pub after: WindowMetrics,
-    pub crash_free_before: f64,
-    pub crash_free_after: f64,
+    pub insufficient_data: bool,
+    pub crash_free_before: Option<f64>,
+    pub crash_free_after: Option<f64>,
     pub deltas: Vec<MetricDelta>,
     pub regressed: bool,
     pub new_or_spiking_errors: Vec<FingerprintDelta>,
@@ -77,24 +78,34 @@ pub fn compare_windows(before: WindowMetrics, after: WindowMetrics) -> ReleaseCo
     let crash_free_before = before.crash_free_rate();
     let crash_free_after = after.crash_free_rate();
 
-    let deltas = vec![
-        delta_higher_is_better("crash_free_rate", crash_free_before, crash_free_after, 0.01),
-        delta_lower_is_better(
-            "errors_per_session",
-            before.errors_per_session(),
-            after.errors_per_session(),
-            0.05,
-        ),
-        delta_lower_is_better(
-            "avg_frustration",
-            before.avg_frustration,
-            after.avg_frustration,
-            2.0,
-        ),
-        delta_lower_is_better("p75_lcp_ms", before.p75_lcp_ms, after.p75_lcp_ms, 250.0),
-        delta_lower_is_better("p75_inp_ms", before.p75_inp_ms, after.p75_inp_ms, 50.0),
-        delta_lower_is_better("p75_cls", before.p75_cls, after.p75_cls, 0.05),
-    ];
+    let insufficient_data = before.sessions.min(after.sessions) < 30;
+    let deltas = if insufficient_data {
+        vec![]
+    } else {
+        vec![
+            delta_higher_is_better(
+                "crash_free_rate",
+                crash_free_before.unwrap_or_default(),
+                crash_free_after.unwrap_or_default(),
+                0.01,
+            ),
+            delta_lower_is_better(
+                "errors_per_session",
+                before.errors_per_session(),
+                after.errors_per_session(),
+                0.05,
+            ),
+            delta_lower_is_better(
+                "avg_frustration",
+                before.avg_frustration,
+                after.avg_frustration,
+                2.0,
+            ),
+            delta_lower_is_better("p75_lcp_ms", before.p75_lcp_ms, after.p75_lcp_ms, 250.0),
+            delta_lower_is_better("p75_inp_ms", before.p75_inp_ms, after.p75_inp_ms, 50.0),
+            delta_lower_is_better("p75_cls", before.p75_cls, after.p75_cls, 0.05),
+        ]
+    };
 
     let mut new_or_spiking_errors = Vec::new();
     for (fp, (after_count, msg)) in &after.error_fingerprints {
@@ -103,8 +114,13 @@ pub fn compare_windows(before: WindowMetrics, after: WindowMetrics) -> ReleaseCo
             .get(fp)
             .map(|(c, _)| *c)
             .unwrap_or(0);
-        let is_new = before_count == 0 && *after_count > 0;
-        let spiking = before_count > 0 && (*after_count as f64) >= (before_count as f64) * 1.5;
+        if insufficient_data || *after_count < 3 {
+            continue;
+        }
+        let is_new = before_count == 0;
+        let spiking = before_count > 0
+            && *after_count as f64 / after.sessions as f64
+                >= before_count as f64 / before.sessions as f64 * 1.5;
         if is_new || spiking {
             new_or_spiking_errors.push(FingerprintDelta {
                 fingerprint: fp.clone(),
@@ -123,6 +139,7 @@ pub fn compare_windows(before: WindowMetrics, after: WindowMetrics) -> ReleaseCo
     ReleaseComparison {
         before,
         after,
+        insufficient_data,
         crash_free_before,
         crash_free_after,
         deltas,

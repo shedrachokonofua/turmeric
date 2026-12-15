@@ -371,3 +371,14 @@ test("idle pause drops 200 OK background polls after 5m idle, keeps errors, and 
   sdk.capture("user_returned");
   expect(sdk.getSessionId()).not.toBe(firstSession);
 });
+
+test("SSE records headers and timing without waiting for stream completion", async () => {
+  harness();
+  response = new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
+  const stream = await fetch("/stream");
+  await settled();
+  expect(stream.bodyUsed).toBe(false);
+  expect(rows[0]?.timing.request).toBeDefined();
+  expect(rows[0]?.status).toBe(200);
+  await stream.body?.cancel();
+});

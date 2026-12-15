@@ -125,6 +125,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     let column = (JS.find("checkout").unwrap() + 1) as u32;
     let now = Utc::now();
     let record = |uuid: Uuid, message: &str, stack: Vec<IngestedStackFrame>| IngestedErrorRecord {
+        interaction_id: String::new(),
         uuid,
         distinct_id: "anon".into(),
         session_id: "sdk-session".into(),

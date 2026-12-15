@@ -113,6 +113,7 @@ fn network(project: &str, day: NaiveDate, body: &str) -> IngestedNetwork {
         token_session_id: "net".into(),
         token_user: None,
         records: vec![IngestedNetworkRecord {
+            interaction_id: String::new(),
             uuid: Uuid::new_v4(),
             distinct_id: "anon".into(),
             session_id: "net".into(),
@@ -149,6 +150,7 @@ fn network(project: &str, day: NaiveDate, body: &str) -> IngestedNetwork {
 fn errors(project: &str, day: NaiveDate) -> IngestedErrors {
     let ts = stamp(day, 14);
     let record = |kind: &str, count: u32| IngestedErrorRecord {
+        interaction_id: String::new(),
         uuid: Uuid::new_v4(),
         distinct_id: "anon".into(),
         session_id: "err".into(),

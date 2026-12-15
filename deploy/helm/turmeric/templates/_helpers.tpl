@@ -58,6 +58,19 @@ asset_min_bytes = {{ .Values.config.replay.assetMinBytes | int }}
 
 [api]
 listen = "0.0.0.0:8082"
+[api.agent_runtime]
+kind = {{ .Values.config.api.agentRuntime.kind | quote }}
+{{- if eq .Values.config.api.agentRuntime.kind "daimyo" }}
+[api.agent_runtime.daimyo]
+{{- with .Values.config.api.agentRuntime.daimyo }}
+endpoint = {{ required "Daimyo endpoint required" .endpoint | toJson }}
+org = {{ .org | toJson }}
+project = {{ .project | toJson }}
+operation = {{ .operation | toJson }}
+agent = {{ .agent | toJson }}
+timeout_secs = {{ .timeoutSeconds | int }}
+{{- end }}
+{{- end }}
 {{- if and .Values.config.api .Values.config.api.jwtIssuers }}
 {{- range .Values.config.api.jwtIssuers }}
 
@@ -149,6 +162,13 @@ orgs = {{ . | toJson }}
   {{- end }}
   {{- if eq .role "api" }}
   {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}
+    {{- if eq .root.Values.config.api.agentRuntime.kind "daimyo" }}
+    - name: TURMERIC_DAIMYO_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: {{ required "Daimyo token secret required" .root.Values.config.api.agentRuntime.daimyo.existingSecret }}
+          key: token
+    {{- end }}
     - name: TURMERIC_CLICKHOUSE_READERS
       value: /etc/turmeric/readers/credentials.json
   {{- end }}

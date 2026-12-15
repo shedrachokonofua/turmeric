@@ -49,6 +49,17 @@ pub(super) async fn list_alerts(
     Ok(Json(json!({ "alerts": alerts })))
 }
 
+pub(super) async fn get_alert(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((project, id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, Problem> {
+    state
+        .control
+        .resolve_project(project, &principal, Role::Viewer, Scope::QueryRead)
+        .await?;
+    Ok(Json(json!(state.control.get_alert(project, id).await?)))
+}
 pub(super) async fn create_alert(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -145,6 +156,44 @@ pub(crate) async fn run_simulate_alert(
         .unwrap_or(5.0);
 
     let (observed, would_fire, detail) = match alert.kind.as_str() {
+        "metric_threshold" => {
+            let hours = alert.config["window_hours"]
+                .as_i64()
+                .unwrap_or(1)
+                .clamp(1, 720);
+            let now = chrono::Utc::now();
+            let cmp = debug::query_release_compare(
+                state,
+                principal,
+                project.id,
+                &debug::ReleaseCompareQuery {
+                    candidate_since: Some((now - chrono::Duration::hours(hours)).to_rfc3339()),
+                    candidate_until: Some(now.to_rfc3339()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let w = cmp.after;
+            let value = match alert.config["metric"].as_str() {
+                Some("error_count") => w.total_errors as f64,
+                Some("lcp_p75") => w.p75_lcp_ms,
+                Some("avg_frustration") => w.avg_frustration,
+                Some("network_errors") => w.network_errors as f64,
+                _ => return Err(Problem::bad_request("unsupported metric")),
+            };
+            let fire = match alert.config["operator"].as_str().unwrap_or("gt") {
+                "gt" => value > threshold,
+                "gte" => value >= threshold,
+                "lt" => value < threshold,
+                "lte" => value <= threshold,
+                _ => return Err(Problem::bad_request("unsupported operator")),
+            };
+            (
+                value,
+                w.sessions > 0 && fire,
+                format!("{} sessions over {hours}h", w.sessions),
+            )
+        }
         "error_spike" => {
             let errors = debug::query_errors(
                 state,
@@ -198,12 +247,11 @@ pub(crate) async fn run_simulate_alert(
             (
                 cmp.new_or_spiking_errors.len() as f64,
                 cmp.regressed,
-                format!(
-                    "Crash-free {:.1}% -> {:.1}%, {} new/spiking errors",
-                    cmp.crash_free_before * 100.0,
-                    cmp.crash_free_after * 100.0,
-                    cmp.new_or_spiking_errors.len()
-                ),
+                if cmp.insufficient_data {
+                    "insufficient_data".into()
+                } else {
+                    format!("{} new/spiking errors", cmp.new_or_spiking_errors.len())
+                },
             )
         }
     };

@@ -1,3 +1,4 @@
+import {interaction} from "./interaction.ts";
 import { uuidv7 } from "./identity.ts";
 import { createTrace, parseTraceparent, traceparent } from "./trace.ts";
 import { redactNetworkRecord, redactText } from "./redact.ts";
@@ -24,7 +25,7 @@ function notifyNetwork(fact: NetworkFact): void {
 }
 
 export interface NetworkOptions {
-  bodies: boolean;
+  lifecycle?:(channel:string,state:string)=>void; bodies: boolean;
   sampled: () => boolean;
   identity: () => { session_id: string; distinct_id: string };
   enqueue: (record: NetworkRecord) => void;
@@ -43,6 +44,17 @@ export function initNetwork(options: NetworkOptions | null): void {
   if (!options) return;
   const state: PatchState = { options };
   Reflect.set(globalThis, PATCH_KEY, state);
+  for(const channel of ["WebSocket","EventSource"] as const){
+    const original=globalThis[channel];
+    if(!original)continue;
+    Reflect.set(globalThis,channel,new Proxy(original as typeof WebSocket,{construct(t,args,newTarget){
+      const socket=Reflect.construct(t,args,newTarget);
+      for(const name of ["open","error","close"])socket.addEventListener(name,(e:CloseEvent)=>{
+        if(name!=="close"||!e.wasClean)state.options?.lifecycle?.(channel,name);
+      });
+      return socket;
+    }}));
+  }
   const recent: NetworkRecord[] = [];
   const merged = new WeakSet<NetworkRecord>();
 
@@ -52,7 +64,7 @@ export function initNetwork(options: NetworkOptions | null): void {
     const url = new URL(raw, document.baseURI);
     if (!/^https?:$/.test(url.protocol) || ownTraffic(url, opts)) return null;
     const record: NetworkRecord = {
-      ...opts.identity(), uuid: uuidv7(), ts: new Date(opts.clock()).toISOString(),
+      ...opts.identity(), ...interaction(), uuid: uuidv7(), ts: new Date(opts.clock()).toISOString(),
       url: url.href, method, initiator, start: performance.now(), duration: 0,
       status: null, request_headers: {}, response_headers: {}, timing: {},
     };
@@ -113,11 +125,16 @@ export function initNetwork(options: NetworkOptions | null): void {
           try {
             captured.duration = performance.now() - captured.start;
             captured.status = response.status;
+            if (/^text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
+              captured.timing.request = captured.duration;
+              if (response.status >= 400) captured.error = "Stream open failed";
+            }
             if (state.options === opts) notifyNetwork({ kind: "end", at: performance.now(), uuid: captured.uuid,
               failed: response.status >= 400, trace_id: captured.trace_id ?? undefined });
             captured.response_headers = Object.fromEntries(response.headers);
             const body = opts.bodies && new URL(captured.url).origin === location.origin
               && (!response.url || new URL(response.url).origin === location.origin)
+              && !/^text\/event-stream/i.test(response.headers.get("content-type")??"")
               && TEXT_TYPE.test(response.headers.get("content-type") ?? "")
               ? readBody(response.clone().body) : Promise.resolve(null);
             void Promise.all([requestBody, body]).then(([req, res]) => {

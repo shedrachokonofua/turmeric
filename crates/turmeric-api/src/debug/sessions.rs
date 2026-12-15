@@ -249,6 +249,7 @@ pub(super) struct EventRow {
 
 #[derive(Row, Deserialize)]
 pub(super) struct NetworkRow {
+    pub(super) interaction_id: String,
     #[serde(with = "clickhouse::serde::uuid")]
     pub(super) uuid: Uuid,
     pub(super) ts_ms: i64,
@@ -270,6 +271,7 @@ pub(super) struct NetworkRow {
 
 #[derive(Row, Deserialize)]
 pub(super) struct ErrorRow {
+    pub(super) interaction_id: String,
     #[serde(with = "clickhouse::serde::uuid")]
     pub(super) uuid: Uuid,
     pub(super) ts_ms: i64,
@@ -453,7 +455,7 @@ pub(crate) async fn load_session_bundle(
     let mut net_rows: Vec<NetworkRow> = reader
         .client()
         .query(
-            "SELECT uuid, toUnixTimestamp64Milli(ts) AS ts_ms, method, url, host, path, status, \
+            "SELECT interaction_id, uuid, toUnixTimestamp64Milli(ts) AS ts_ms, method, url, host, path, status, \
                     initiator, duration, request_headers, response_headers, request_body, \
                     response_body, trace_id, span_id, error \
              FROM turmeric.network \
@@ -471,7 +473,7 @@ pub(crate) async fn load_session_bundle(
     let err_rows: Vec<ErrorRow> = reader
         .client()
         .query(
-            "SELECT uuid, toUnixTimestamp64Milli(ts) AS ts_ms, kind, level, type, message, \
+            "SELECT interaction_id, uuid, toUnixTimestamp64Milli(ts) AS ts_ms, kind, level, type, message, \
                     raw_stack, symbolicated_stack, fingerprint, args, release, url, trace_id \
              FROM turmeric.errors \
              WHERE project_id = ? AND session_id = ? \
@@ -530,6 +532,7 @@ pub(crate) async fn load_session_bundle(
                 trace_ids.insert(r.trace_id.clone());
             }
             DebugNetwork {
+                interaction_id: r.interaction_id,
                 uuid: r.uuid,
                 ts: DateTime::from_timestamp_millis(r.ts_ms).unwrap_or(now),
                 method: r.method,
@@ -557,6 +560,7 @@ pub(crate) async fn load_session_bundle(
                 trace_ids.insert(r.trace_id.clone());
             }
             DebugError {
+                interaction_id: r.interaction_id,
                 uuid: r.uuid,
                 ts: DateTime::from_timestamp_millis(r.ts_ms).unwrap_or(now),
                 kind: r.kind,
@@ -606,6 +610,8 @@ pub(crate) async fn load_session_bundle(
 
 #[derive(Serialize)]
 pub(super) struct SessionDetailResponse {
+    dossier: SessionDossier,
+    root_cause: RootCauseReport,
     summary: DebugSessionSummary,
     events: Vec<DebugEvent>,
     network: Vec<DebugNetwork>,
@@ -622,6 +628,8 @@ pub(super) async fn get_session(
     let (project_id, session_id) = parse_uuid_str(path)?;
     let bundle = load_session_bundle(&state, &principal, project_id, &session_id).await?;
     Ok(Json(SessionDetailResponse {
+        dossier: build_dossier(&bundle),
+        root_cause: analyze_root_cause(&bundle),
         summary: bundle.summary,
         events: bundle.events,
         network: bundle.network,

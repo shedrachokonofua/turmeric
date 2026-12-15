@@ -1,291 +1,92 @@
 <script lang="ts">
-  import type {
-    TurmericApi,
-    SessionSummary,
-    ErrorGroup,
-    AiScanner,
-    AiScannerResult,
-  } from '../api';
-
-  let {
-    api,
-    projectId,
-    projectSlug,
-    onOpenSession,
-  }: {
-    api: TurmericApi;
-    projectId: string;
-    projectSlug: string;
-    onOpenSession: (sid: string) => void;
-  } = $props();
-
-  let notableSessions = $state<SessionSummary[]>([]);
-  let topErrors = $state<ErrorGroup[]>([]);
-  let scanners = $state<AiScanner[]>([]);
-  let findings = $state<AiScannerResult[]>([]);
-  let question = $state('What broke or frustrated users recently?');
-  let answer = $state('');
-  let answerMode = $state('');
-  let asking = $state(false);
-  let runningScannerId = $state('');
-  let newName = $state('');
-  let newPrompt = $state('Flag any session with errors, 5xx API failures, or repeated clicks.');
-  let copiedMcp = $state(false);
-  let errMsg = $state('');
-
-  const mcpSnippet = $derived(
-    JSON.stringify(
-      {
-        mcpServers: {
-          turmeric: {
-            url: `${typeof window !== 'undefined' ? window.location.origin : 'https://turmeric.home.shdr.ch'}/mcp`,
-            headers: { Authorization: 'Bearer ${TURMERIC_API_TOKEN}' },
-          },
-        },
-      },
-      null,
-      2,
-    ),
-  );
-
-  async function loadAll() {
-    if (!projectId) return;
-    errMsg = '';
-    try {
-      const [watch, sc] = await Promise.all([
-        api.aiWatch(projectId),
-        api.listScanners(projectId),
-      ]);
-      notableSessions = watch.notable_sessions;
-      topErrors = watch.top_errors;
-      findings = watch.scanner_findings;
-      scanners = sc.scanners;
-    } catch (e) {
-      errMsg = e instanceof Error ? e.message : String(e);
-    }
-  }
-
-  async function askInvestigator(e: Event) {
-    e.preventDefault();
-    if (!question.trim()) return;
-    asking = true;
-    errMsg = '';
-    try {
-      const res = await api.aiInvestigate(projectId, question.trim());
-      answer = res.answer;
-      answerMode = res.mode;
-    } catch (e) {
-      errMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      asking = false;
-    }
-  }
-
-  async function addScanner(e: Event) {
-    e.preventDefault();
-    if (!newName.trim() || !newPrompt.trim()) return;
-    await api.createScanner(projectId, {
-      name: newName.trim(),
-      kind: 'scout',
-      prompt: newPrompt.trim(),
-      executor: 'direct',
-      model: 'gpt-4o-mini',
-      sample_rate: 1,
-      max_budget_cents: 500,
-    });
-    newName = '';
-    await loadAll();
-  }
-
-  async function runScanner(id: string) {
-    runningScannerId = id;
-    try {
-      await api.runScanner(projectId, id);
-      await loadAll();
-    } catch (e) {
-      errMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      runningScannerId = '';
-    }
-  }
-
-  async function copyMcp() {
-    try {
-      await navigator.clipboard.writeText(mcpSnippet);
-      copiedMcp = true;
-      setTimeout(() => (copiedMcp = false), 2000);
-    } catch {
-      // ignore
-    }
-  }
-
-  $effect(() => {
-    void projectId;
-    void loadAll();
+  import type { TurmericApi } from '../api';
+  let {api,projectId,projectSlug,onOpenSession}:{
+    api:TurmericApi; projectId:string; projectSlug:string; onOpenSession:(sid:string,at?:number)=>void
+  }=$props();
+  let inbox=$state<Awaited<ReturnType<TurmericApi['findings']>>>();
+  let report=$state<Awaited<ReturnType<TurmericApi['investigation']>>>();
+  let error=$state('');
+  let busy=$state(false);
+  let question=$state('What explains this regression? Cite the evidence and identify missing data.');
+  let generation=0;
+  $effect(()=>{
+    const id=projectId;
+    inbox=undefined;report=undefined;busy=false;error='';
+    let live=true;
+    api.findings(id).then(v=>{if(live)inbox=v}).catch(e=>{if(live)error=String(e)});
+    return ()=>{live=false;generation++};
   });
+  async function dismiss(id: string) {
+    const token = generation;
+    try {
+      await api.dismissFinding(projectId, id);
+      const row = inbox?.findings.find(item => item.id === id);
+      if (row && token === generation) row.status = 'dismissed';
+    } catch (e) {
+      if (token === generation) error = String(e);
+    }
+  }
+  async function investigate(sid:string,fid:string){
+    const token=generation,id=projectId;
+    busy=true;error='';report=undefined;
+    try{
+      const run=await api.aiInvestigate(id,question,sid,fid);
+      for(let i=0;i<90 && token===generation;i++){
+        const next=await api.investigation(id,run.id);
+        if(token!==generation)return;
+        report=next;
+        if(!['queued','running'].includes(next.status))return;
+        await new Promise(resolve=>setTimeout(resolve,2000));
+      }
+      if(token===generation)error='Polling stopped. Investigation ID '+run.id;
+    }catch(e){if(token===generation)error=String(e)}
+    finally{if(token===generation)busy=false}
+  }
 </script>
-
-<div class="space-y-5">
-  {#if errMsg}
-    <div class="alert-danger">{errMsg}</div>
-  {/if}
-
-  <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-    <!-- AI Investigator -->
-    <div class="lg:col-span-7 card p-5 space-y-4">
-      <div class="flex items-center justify-between">
-        <div>
-          <div class="eyebrow">AI Frontend Investigator</div>
-          <div class="text-xs text-muted mt-0.5">Ask about errors, friction, or user behavior in {projectSlug}</div>
-        </div>
-        {#if answerMode}
-          <span class="badge font-mono">{answerMode}</span>
+<section class="space-y-5">
+  <header>
+    <div class="eyebrow">{projectSlug} / Agent runtime · {inbox?.capabilities.runtime ?? 'Loading…'}</div>
+    <h1 class="text-2xl font-semibold">Findings inbox</h1>
+  </header>
+  {#if error}<p role="alert" class="alert-warn">{error}</p>{/if}
+  {#if inbox}
+    {#if inbox.capabilities.enabled}
+      <label>Investigation question<input class="input w-full" maxlength="4096" bind:value={question} /></label>
+    {:else}
+      <p>Deterministic detection is active. Connect an MCP client to <code>/mcp</code> with a scoped bearer token to inspect evidence.</p>
+    {/if}
+    {#if report}
+      <article class="panel p-4" aria-live="polite">
+        <h2>Investigation · {report.status}</h2>
+        {#if report.status==='completed'}
+          <p>{report.report_json?.report?.summary ?? 'No summary returned.'}</p>
+          <strong>{report.verified?'Citations verified':'Citations missing or unsupported'}</strong>
+          {#each Array.isArray(report.report_json?.report?.citations) ? report.report_json.report.citations : [] as ref}
+            <div class="font-mono text-xs">{ref?.channel} · {ref?.uuid}</div>
+          {/each}
+          {#each report.report_json?.unsupported_citations ?? [] as ref}
+            <p class="alert-warn">Unsupported citation {JSON.stringify(ref)}</p>
+          {/each}
         {/if}
-      </div>
-
-      <form onsubmit={askInvestigator} class="flex gap-2">
-        <input class="input flex-1 text-xs" bind:value={question} />
-        <button type="submit" class="btn btn-primary text-xs" disabled={asking}>
-          {asking ? 'Analyzing…' : 'Investigate'}
-        </button>
-      </form>
-
-      {#if answer}
-        <pre class="code-block max-h-96">{answer}</pre>
-      {/if}
-    </div>
-
-    <!-- MCP Config -->
-    <div class="lg:col-span-5 card p-5 space-y-3">
-      <div class="flex items-center justify-between">
-        <div>
-          <div class="eyebrow">MCP Server (14 Tools)</div>
-          <div class="text-xs text-muted mt-0.5">Connect Claude Code, Cursor, or Antigravity</div>
-        </div>
-        <button class="btn text-xs" onclick={copyMcp}>
-          {copiedMcp ? 'Copied' : 'Copy JSON'}
-        </button>
-      </div>
-      <pre class="code-block text-[11px]">{mcpSnippet}</pre>
-    </div>
-  </div>
-
-  <!-- What to Watch -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
-    <div class="card p-5 space-y-3">
-      <div class="eyebrow">Notable Sessions ({notableSessions.length})</div>
-      {#if notableSessions.length === 0}
-        <div class="py-6 text-xs text-muted">No high-notability sessions flagged right now.</div>
-      {:else}
-        <div class="divide-theme">
-          {#each notableSessions as s}
-            <div class="py-2.5 flex items-center justify-between gap-3">
-              <div class="min-w-0">
-                <div class="font-mono text-xs text-ink truncate">{s.entry_url || s.session_id}</div>
-                <div class="text-[11px] text-muted mt-0.5">
-                  notability {s.notability} · {s.error_count} err · {s.network_error_count} net err
-                </div>
-              </div>
-              <button class="btn text-xs shrink-0" onclick={() => onOpenSession(s.session_id)}>
-                Inspect
-              </button>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <div class="card p-5 space-y-3">
-      <div class="eyebrow">Top Errors ({topErrors.length})</div>
-      {#if topErrors.length === 0}
-        <div class="py-6 text-xs text-muted">No errors in recent sessions.</div>
-      {:else}
-        <div class="divide-theme">
-          {#each topErrors as e}
-            <div class="py-2.5 flex items-center justify-between gap-3">
-              <div class="min-w-0">
-                <div class="text-xs text-danger truncate">{e.message}</div>
-                <div class="font-mono text-[11px] text-muted">{e.sample_url}</div>
-              </div>
-              <span class="badge badge-danger font-mono shrink-0">{e.count}×</span>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </div>
-  </div>
-
-  <!-- AI Scanners -->
-  <div class="card p-5 space-y-4">
-    <div class="eyebrow">AI Scanners & Scouts ({scanners.length})</div>
-    <form onsubmit={addScanner} class="grid grid-cols-1 md:grid-cols-12 gap-2">
-      <input class="input md:col-span-3 text-xs" placeholder="Scanner name" bind:value={newName} />
-      <input class="input md:col-span-7 text-xs" placeholder="What should it scan sessions for?" bind:value={newPrompt} />
-      <button type="submit" class="btn btn-primary md:col-span-2 text-xs">Create</button>
-    </form>
-
-    {#if scanners.length > 0}
-      <div class="divide-theme border border-theme rounded-lg overflow-hidden">
-        {#each scanners as sc (sc.id)}
-          <div class="p-3.5 bg-surface-2 flex items-center justify-between gap-3">
-            <div class="min-w-0">
-              <div class="text-sm font-medium text-ink">{sc.name}</div>
-              <div class="text-xs text-muted truncate">{sc.prompt}</div>
-            </div>
-            <div class="flex gap-2 shrink-0">
-              <button class="btn text-xs" onclick={() => runScanner(sc.id)} disabled={runningScannerId === sc.id}>
-                {runningScannerId === sc.id ? 'Running…' : 'Run now'}
-              </button>
-              <button
-                class="btn-ghost text-xs text-danger px-2 py-1 rounded"
-                onclick={async () => {
-                  await api.deleteScanner(projectId, sc.id);
-                  await loadAll();
-                }}
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        {/each}
-      </div>
+      </article>
     {/if}
-
-    {#if findings.length > 0}
-      <div class="space-y-2 pt-2">
-        <div class="eyebrow">Scanner Findings ({findings.length})</div>
-        {#each findings as f (f.id)}
-          <div class="card-subtle p-3.5 flex items-start justify-between gap-3">
-            <div class="space-y-1 min-w-0">
-              <div class="text-xs font-medium text-ink">{f.summary}</div>
-              <div class="font-mono text-[11px] text-muted">
-                Session {f.session_id.slice(0, 12)} · score {f.score}
-              </div>
-            </div>
-            <div class="flex gap-1.5 shrink-0">
-              <button class="btn text-xs" onclick={() => onOpenSession(f.session_id)}>Open</button>
-              <button
-                class="btn text-xs"
-                onclick={async () => {
-                  await api.rateScannerResult(projectId, f.id, 'good');
-                  await loadAll();
-                }}
-              >
-                Good
-              </button>
-              <button
-                class="btn text-xs"
-                onclick={async () => {
-                  await api.rateScannerResult(projectId, f.id, 'bad');
-                  await loadAll();
-                }}
-              >
-                Bad
-              </button>
-            </div>
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </div>
-</div>
+    {#each inbox.findings as f (f.id)}
+      <article class="panel p-4 space-y-2">
+        <div class="eyebrow">{f.status} · {f.release || 'Release unknown'}</div>
+        <h2 class="font-semibold">{f.category.replaceAll('_',' ')}</h2>
+        <p>{f.impact.affected} of {f.impact.exposed} sessions affected · baseline {f.impact.baseline_affected} of {f.impact.baseline_exposed}</p>
+        {#if f.status !== 'dismissed'}
+          <button class="btn" onclick={()=>dismiss(f.id)}>Dismiss</button>
+        {/if}
+        {#if f.session_id}
+          <button class="btn" onclick={()=>onOpenSession(f.session_id!,f.impact.at_ms)}>Open session replay</button>
+          {#if inbox.capabilities.enabled}
+            <button class="btn" disabled={busy || !question.trim()} onclick={()=>investigate(f.session_id!,f.id)}>Investigate</button>
+          {/if}
+        {/if}
+      </article>
+    {:else}
+      <p>No findings yet. Detection requires at least 30 sessions in both windows.</p>
+    {/each}
+  {/if}
+</section>

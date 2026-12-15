@@ -1,3 +1,4 @@
+import {interaction} from "./interaction.ts";
 import { redactErrorRecord, redactText } from "./redact.ts";
 import type { ConsoleLevel, ErrorRecord, StackFrame } from "./wire.gen.ts";
 
@@ -42,7 +43,7 @@ export type ConsoleLike = Record<(typeof CONSOLE_LEVELS)[number], ConsoleMethod>
 export type ErrorListener = (record: ErrorRecord) => void;
 
 export interface ErrorCaptureOptions {
-  console: boolean;
+  capped?:()=>void; console: boolean;
   errors: boolean;
   /** Capture-time identity; it must not mint or refresh session activity. */
   identity: () => { session_id: string; distinct_id: string };
@@ -183,7 +184,10 @@ function patchTarget(current: State, target: EventTarget): void {
   }
   current.targets.add(target);
   try {
-    target.addEventListener("error", (event: Event) => handleError(current, target, event));
+    target.addEventListener("securitypolicyviolation",event=>{
+      if(current.options?.errors)captureException(current,current.options,null,{message:"CSP "+(event as SecurityPolicyViolationEvent).effectiveDirective},"exception");
+    });
+    target.addEventListener("error", (event: Event) => handleError(current, target, event),true);
     target.addEventListener("unhandledrejection", (event: Event) => handleRejection(current, event));
   } catch {
     // A target without listener support keeps capture off.
@@ -200,10 +204,10 @@ function handleError(current: State, target: EventTarget, event: Event): void {
   if (options === null || !options.errors || current.capturing) {
     return;
   }
-  // Resource load errors do not bubble to the window (and are the network
-  // channel's concern), so only an event dispatched at the target itself is
-  // an uncaught exception.
+  // Capture-phase resource errors carry the failing element as their target.
   if (event.target !== target) {
+    const tag=(event.target as Element)?.localName;
+    if(["script","link","img"].includes(tag))captureException(current,options,null,{message:"Failed resource "+tag},"exception");
     return;
   }
   const source = event as ErrorEvent;
@@ -252,7 +256,7 @@ function captureException(
     const now = options.clock();
     const { type, message, stack } = describeError(value, source);
     emit(current, options, redactErrorRecord({
-      uuid: options.uuid(),
+      ...interaction(),uuid: options.uuid(),
       ts: new Date(now).toISOString(),
       session_id: identity.session_id,
       distinct_id: identity.distinct_id,
@@ -331,7 +335,7 @@ function captureConsole(current: State, level: ConsoleLevel, args: unknown[]): v
       current,
       options,
       redactErrorRecord({
-        uuid: options.uuid(),
+        ...interaction(),uuid: options.uuid(),
         ts: new Date(now).toISOString(),
         session_id: identity.session_id,
         distinct_id: identity.distinct_id,
@@ -573,7 +577,7 @@ function emit(current: State, options: ErrorCaptureOptions, record: ErrorRecord,
     existing.options.enqueue(existing.record);
   }
   notify(current, record);
-  if (current.records >= MAX_RECORDS_PER_PAGE) return;
+  if (current.records >= MAX_RECORDS_PER_PAGE) {options.capped?.();return;}
   if (current.dedupe.size >= MAX_DEDUPE_ENTRIES) flushErrorCapture();
   current.records += 1;
   current.dedupe.set(key, { record, at: now, options });

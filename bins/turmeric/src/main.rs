@@ -8,6 +8,7 @@
 mod clickhouse_sync;
 mod config;
 mod identity;
+mod ux;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -317,6 +318,7 @@ fn run_api(config: &Config) -> Result<()> {
                 nats_options: config.nats.options.clone(),
                 erasure_window: config.api.erasure_window,
                 jwt_issuers: config.api.jwt_issuers.clone(),
+                agent_runtime: config.api.agent_runtime.clone(),
             };
             turmeric_api::serve(settings, shutdown_signal()).await
         })
@@ -514,6 +516,7 @@ fn run_worker(config: &Config) -> Result<()> {
             let projects =
                 std::sync::Arc::new(turmeric_control::RetentionCache::new(control.clone()));
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
+            tokio::spawn(ux::run(control.clone(), clickhouse_client(config)));
             let mirror = tokio::spawn(turmeric_store::definitions::run(
                 control,
                 clickhouse_client(config),

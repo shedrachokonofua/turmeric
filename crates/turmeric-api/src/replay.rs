@@ -569,11 +569,21 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.strip_prefix("Bearer "))
 }
 
+mod dom;
 async fn load_index(
     reader: &turmeric_chaccess::ReadCapability,
     project: &str,
     session_id: &str,
     after: Option<&(u64, String)>,
+) -> Result<Vec<IndexRow>, Problem> {
+    load_window(reader, project, session_id, after, None).await
+}
+async fn load_window(
+    reader: &turmeric_chaccess::ReadCapability,
+    project: &str,
+    session_id: &str,
+    after: Option<&(u64, String)>,
+    window: Option<&ReplayInspectParams>,
 ) -> Result<Vec<IndexRow>, Problem> {
     let projection = if reader.is_restricted() {
         "seq, chunk, asset_refs"
@@ -588,13 +598,28 @@ async fn load_index(
     if after.is_some() {
         sql.push_str(" AND (seq > ? OR (seq = ? AND chunk > ?))");
     }
-    sql.push_str(" ORDER BY seq, chunk LIMIT ?");
+    let reverse = window.is_some_and(|p| p.at_ms.is_some());
+    if let Some(p) = window {
+        if let Some(start) = p.since_ms.filter(|_| !reverse) {
+            sql.push_str(&format!(
+                " AND last_ts >= fromUnixTimestamp64Milli({start})"
+            ));
+        }
+        if let Some(end) = p.at_ms.or(p.until_ms) {
+            sql.push_str(&format!(" AND first_ts <= fromUnixTimestamp64Milli({end})"));
+        }
+    }
+    sql.push_str(if reverse {
+        " ORDER BY seq DESC, chunk DESC LIMIT ?"
+    } else {
+        " ORDER BY seq, chunk LIMIT ?"
+    });
     let mut query = reader.client().query(&sql).bind(project).bind(session_id);
     if let Some((seq, chunk)) = after {
         query = query.bind(seq).bind(seq).bind(chunk);
     }
     query
-        .bind(PAGE_SIZE as u64)
+        .bind(window.map_or(PAGE_SIZE, |p| p.max_chunks.unwrap_or(8).clamp(1, 24)) as u64)
         .fetch_all::<IndexRow>()
         .await
         .map_err(|error| {
@@ -873,6 +898,13 @@ fn restore(events: &mut Value, loaded: &[(String, Vec<u8>)]) {
 #[derive(Debug, Default)]
 pub(crate) struct ReplayInspectParams {
     pub mode: Option<String>,
+    pub at_ms: Option<i64>,
+    pub diff_only: bool,
+    pub node_id: Option<i64>,
+    pub selector: Option<String>,
+    pub search_text: Option<String>,
+    pub ancestor_levels: usize,
+    pub max_depth: usize,
     pub chunk_seq: Option<u64>,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
@@ -1134,7 +1166,7 @@ pub(crate) async fn inspect_session_replay(
         return Err(missing());
     }
     let gaps = load_gaps(&reader, &project.ch_project_id, session_id).await?;
-    let max_chunks = params.max_chunks.unwrap_or(8).clamp(1, 24);
+    let mut dom = dom::Tree::default();
     let max_items = params.max_items.unwrap_or(100).clamp(1, 300);
     let max_bytes = params
         .max_bytes
@@ -1144,11 +1176,18 @@ pub(crate) async fn inspect_session_replay(
     let selected_rows: Vec<IndexRow> = if let Some(target_seq) = params.chunk_seq {
         load_index_seq(&reader, &project.ch_project_id, session_id, target_seq).await?
     } else {
-        load_index(&reader, &project.ch_project_id, session_id, None)
-            .await?
-            .into_iter()
-            .take(max_chunks)
-            .collect()
+        let mut rows = load_window(
+            &reader,
+            &project.ch_project_id,
+            session_id,
+            None,
+            Some(params),
+        )
+        .await?;
+        if params.at_ms.is_some() {
+            rows.reverse()
+        }
+        rows
     };
     if selected_rows.is_empty() {
         return Err(Problem::not_found_detail(
@@ -1185,6 +1224,9 @@ pub(crate) async fn inspect_session_replay(
                 first_ts = Some(first_ts.map_or(ts, |prev| prev.min(ts)));
                 last_ts = Some(last_ts.map_or(ts, |prev| prev.max(ts)));
             }
+            if params.at_ms.or(params.until_ms).is_some_and(|end| ts > end) {
+                continue;
+            }
             let in_window =
                 params.since_ms.is_none_or(|s| ts >= s) && params.until_ms.is_none_or(|u| ts <= u);
 
@@ -1192,7 +1234,13 @@ pub(crate) async fn inspect_session_replay(
             let data = ev.get("data").unwrap_or(&Value::Null);
 
             let mut push_timeline = |entry: Value| {
-                if mode != "timeline" || !in_window {
+                if mode != "timeline"
+                    || !in_window
+                    || (params.diff_only
+                        && !entry["kind"]
+                            .as_str()
+                            .is_some_and(|v| v.starts_with("dom_")))
+                {
                     return;
                 }
                 if timeline.len() >= max_items {
@@ -1233,6 +1281,8 @@ pub(crate) async fn inspect_session_replay(
                 2 => {
                     // FullSnapshot
                     full_snapshots += 1;
+                    nodes.clear();
+                    dom.reset(&data["node"]);
                     if let Some(root) = data.get("node") {
                         let mut outline = Vec::new();
                         let mut budget = max_bytes;
@@ -1259,6 +1309,7 @@ pub(crate) async fn inspect_session_replay(
                     match source {
                         0 => {
                             mutations += 1;
+                            dom.apply(ts, data, &mut push_timeline);
                             if let Some(adds) = data.get("adds").and_then(Value::as_array) {
                                 let mut sink_budget = 0;
                                 for add in adds {
@@ -1408,8 +1459,39 @@ pub(crate) async fn inspect_session_replay(
     } else if mode == "dom_snapshot" {
         out["snapshot_ts_ms"] = serde_json::json!(latest_snapshot_ts);
         out["dom_elements"] = Value::Array(latest_outline);
+        out["html"] = dom.html(params, max_bytes);
     }
 
+    out["coverage"] = serde_json::json!({"missing_snapshot":full_snapshots==0,"partial":dom.partial||!gaps.runs.is_empty()||gaps.truncated,"limited":selected_rows.len()>=params.max_chunks.unwrap_or(8).clamp(1,24)});
+    out["provenance"] = "observed".into();
+    // Budget the full encoded response, including metadata and JSON escaping.
+    if out.to_string().len() > max_bytes {
+        out["truncated"] = true.into();
+        for field in [
+            "urls",
+            "dom_elements",
+            "gaps",
+            "chunks_inspected",
+            "timeline",
+        ] {
+            let mut keep = out[field].as_array().map_or(0, Vec::len);
+            while keep > 0 {
+                keep /= 2;
+                if let Some(items) = out[field].as_array_mut() {
+                    items.truncate(keep)
+                }
+                if out.to_string().len() <= max_bytes {
+                    return Ok(out);
+                }
+            }
+        }
+        while out.to_string().len() > max_bytes {
+            let Some(html) = out["html"].as_str().filter(|v| !v.is_empty()) else {
+                break;
+            };
+            out["html"] = html[..html.floor_char_boundary(html.len() / 2)].into();
+        }
+    }
     Ok(out)
 }
 

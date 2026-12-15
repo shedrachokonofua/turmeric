@@ -63,6 +63,7 @@ fn test_app(
         erasure_start: 0,
         erasure_end: 24 * 60,
         jwt_verifier: None,
+        agent_runtime: None,
         query_cache: turmeric_api::query_cache::Cache::new(),
     })
 }

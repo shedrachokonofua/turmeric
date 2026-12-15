@@ -167,7 +167,10 @@ pub(super) fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "inspect_replay",
+            "name":"diff_dom","description":"Observed DOM mutations in epoch milliseconds","annotations":ro,"inputSchema":{"type": "object", "required": ["project_id", "session_id", "since_ms", "until_ms"], "properties": {"project_id": {"type": "string"}, "session_id": {"type": "string"}, "since_ms": {"type": "integer"}, "until_ms": {"type": "integer"}}}}),
+        json!({"name":"inspect_interaction","description":"Linked event, network and error IDs","annotations":ro,"inputSchema":{"type": "object", "required": ["project_id", "session_id", "interaction_id"], "properties": {"project_id": {"type": "string"}, "session_id": {"type": "string"}, "interaction_id": {"type": "string"}}}}),
+        json!({"name":"get_evidence","description":"Session evidence bundle or reference by UUID","annotations":ro,"inputSchema":{"type": "object", "required": ["project_id", "session_id"], "properties": {"project_id": {"type": "string"}, "session_id": {"type": "string"}, "uuid": {"type": "string"},"investigation_id":{"type":"string","format":"uuid"}}}}),
+        json!({"name": "inspect_replay",
             "description": "Decrypt and inspect a session's rrweb replay chunks safely with PII scrubbing and size caps. Supports mode='summary' (URLs, viewport, gaps, interaction counts), 'timeline' (clicks/inputs/scrolls/DOM text with resolved selectors), or 'dom_snapshot' (semantic outline of visible UI elements).",
             "annotations": ro,
             "inputSchema": {
@@ -177,7 +180,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "project_id": { "type": "string", "format": "uuid" },
                     "session_id": { "type": "string" },
                     "mode": { "type": "string", "enum": ["summary", "timeline", "dom_snapshot"], "description": "Inspection view (default summary)" },
-                    "chunk_seq": { "type": "integer", "minimum": 0, "description": "Optional specific replay chunk sequence number" },
+                    "at_ms":{"type":"integer"},"node_id":{"type":"integer"},"selector":{"type":"string","description":"tag, #id or .class"},"search_text":{"type":"string"},"ancestor_levels":{"type":"integer"},"max_depth":{"type":"integer"},"chunk_seq": { "type": "integer", "minimum": 0, "description": "Optional specific replay chunk sequence number" },
                     "since_ms": { "type": "integer", "description": "Optional start epoch timestamp in ms (timeline mode)" },
                     "until_ms": { "type": "integer", "description": "Optional end epoch timestamp in ms (timeline mode)" },
                     "max_chunks": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Max chunks to decrypt (default 8)" },
@@ -433,8 +436,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ai_investigate",
-            "description": "Run an evidence-grounded telemetry investigation answering a natural-language question over recent errors, sessions, and an optional specific session_id, returning citations.",
-            "annotations": ro,
+            "description": "Submit a durable investigation to the configured agent runtime. Returns a run ID.",
+            "annotations": wr_create,
             "inputSchema": {
                 "type": "object",
                 "required": ["project_id", "question"],
@@ -447,7 +450,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_scanners",
-            "description": "List configured AI session scanners/scouts for a project and optionally their recent findings.",
+            "description": "List configured deterministic session scanners for a project and optionally their recent findings.",
             "annotations": ro,
             "inputSchema": {
                 "type": "object",
@@ -461,7 +464,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "manage_scanner",
-            "description": "Create or delete an AI scanner/scout, or rate a scanner finding (requires Member role + query:write scope).",
+            "description": "Create or delete a deterministic scanner, or rate a scanner finding (requires Member role + query:write scope).",
             "annotations": wr_mut,
             "inputSchema": {
                 "type": "object",
@@ -470,22 +473,20 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "project_id": { "type": "string", "format": "uuid" },
                     "action": { "type": "string", "enum": ["create", "delete", "rate_result"] },
                     "name": { "type": "string", "description": "Scanner name (for create)" },
-                    "kind": { "type": "string", "description": "Scanner kind, e.g. frustration, errors, ux (for create)" },
-                    "prompt": { "type": "string", "description": "Custom scanner instructions (for create)" },
-                    "executor": { "type": "string", "description": "direct (default)" },
-                    "model": { "type": "string", "description": "Optional model override" },
+                    "kind": { "type": "string", "enum": turmeric_control::workspace::SCANNER_KINDS },
+                    "prompt": { "type": "string", "description": "Descriptive metadata (for create)" },
+                    "executor": { "type": "string", "enum":["deterministic"] },
                     "enabled": { "type": "boolean" },
                     "sample_rate": { "type": "number", "minimum": 0, "maximum": 1 },
-                    "max_budget_cents": { "type": "integer", "minimum": 0 },
                     "scanner_id": { "type": "string", "format": "uuid", "description": "Required for delete" },
                     "result_id": { "type": "string", "format": "uuid", "description": "Required for rate_result" },
-                    "rating": { "type": "string", "description": "useful, noisy, or dismissed (for rate_result)" }
+                    "rating": { "type": "string", "enum":turmeric_control::workspace::RATINGS }
                 }
             }
         }),
         json!({
             "name": "run_scanner",
-            "description": "Execute an AI scanner against a specific session_id or the top recent sessions, honoring budget caps and PII scrubbing (requires Member role + query:write scope).",
+            "description": "Execute a deterministic scanner against a specific session_id or the top recent sessions, with PII scrubbing (requires Member role + query:write scope).",
             "annotations": wr_create,
             "inputSchema": {
                 "type": "object",

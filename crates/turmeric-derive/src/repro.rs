@@ -249,21 +249,21 @@ fn to_har_entry(net: &DebugNetwork) -> HarEntry {
 fn extract_selector(props: &Value) -> Option<String> {
     let chain = props.get("$elements").and_then(Value::as_array)?;
     let first = chain.first()?;
-    let tag = first.get("tag_name").and_then(Value::as_str).unwrap_or("*");
-    let id = first
-        .get("attr__id")
-        .or_else(|| first.get("id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if let Some(id) = id {
+    let tag = first.get("tag")?.as_str()?;
+    if let Some(id) = first["id"].as_str().filter(|v| !v.is_empty()) {
         return Some(format!("{tag}#{id}"));
     }
-    let testid = first
-        .get("attr__data-testid")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if let Some(testid) = testid {
-        return Some(format!("{tag}[data-testid=\"{testid}\"]"));
+    for key in ["data-testid", "data-test", "data-cy"] {
+        if let Some(value) = first["attributes"][key].as_str() {
+            return Some(format!("{tag}[{key}={value:?}]"));
+        }
     }
-    Some(tag.to_string())
+    let mut out = tag.to_owned();
+    if let Some(classes) = first["classes"].as_array() {
+        for c in classes.iter().filter_map(Value::as_str).take(3) {
+            out.push('.');
+            out.push_str(c);
+        }
+    }
+    Some(out)
 }

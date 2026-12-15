@@ -42,6 +42,12 @@ fn uuid_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 /// fetch or XHR does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NetworkRecord {
+    #[serde(
+        default,
+        rename = "$interaction_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interaction_id: Option<String>,
     /// UUID of the record, unique within the project.
     pub uuid: String,
     /// RFC 3339 UTC with milliseconds, from the client clock at capture time.
@@ -103,6 +109,12 @@ pub struct CapturedBody {
 /// One exception, rejection or console call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ErrorRecord {
+    #[serde(
+        default,
+        rename = "$interaction_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interaction_id: Option<String>,
     /// UUID of the record, unique within the project.
     pub uuid: String,
     /// RFC 3339 UTC with milliseconds, from the client clock at capture time.

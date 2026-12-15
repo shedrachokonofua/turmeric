@@ -41,7 +41,7 @@ resource "turmeric_alert" "error_spike" {
 resource "turmeric_scanner" "checkout_friction" {
   project_id = turmeric_project.web.id
   name       = "Checkout Friction Scout"
-  kind       = "scout"
+  kind       = "frustration"
   prompt     = "Identify sessions with rage clicks or 5xx API failures on /checkout."
 }
 

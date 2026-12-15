@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvidenceBundle",
+  "type": "object",
+  "properties": {
+    "alternative_explanations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "category": {
+      "type": "string"
+    },
+    "coverage": true,
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EvidenceRef"
+      }
+    },
+    "finding_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "impact": true,
+    "observations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Observation"
+      }
+    },
+    "project": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "relationships": {
+      "type": "array",
+      "items": true
+    },
+    "release": {
+      "type": "string"
+    },
+    "reproduction_spec": true,
+    "schema_version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    },
+    "verification_criteria": true
+  },
+  "required": [
+    "schema_version",
+    "project",
+    "category",
+    "impact",
+    "release",
+    "observations",
+    "evidence_refs",
+    "relationships",
+    "alternative_explanations",
+    "coverage",
+    "reproduction_spec",
+    "verification_criteria"
+  ],
+  "$defs": {
+    "EvidenceRef": {
+      "type": "object",
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "uuid": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "project",
+        "session_id",
+        "channel",
+        "uuid"
+      ]
+    },
+    "Observation": {
+      "type": "object",
+      "properties": {
+        "detail": true,
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        },
+        "reference": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "ts_ms": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "reference",
+        "provenance",
+        "ts_ms",
+        "detail"
+      ]
+    },
+    "Provenance": {
+      "type": "string",
+      "enum": [
+        "observed",
+        "directly_linked",
+        "correlated",
+        "hypothesized"
+      ]
+    }
+  }
+}

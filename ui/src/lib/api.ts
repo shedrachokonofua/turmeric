@@ -127,7 +127,7 @@ export type DebugTraceSpan = {
   attributes: Record<string, string>;
 };
 
-export type SessionDetail = {
+export type SessionDetail = { dossier: SessionDossier; root_cause: RootCauseReport;
   summary: SessionSummary;
   events: Array<{
     uuid: string;
@@ -170,7 +170,7 @@ export type RootCauseReport = {
   session_id: string;
   findings: Array<{
     category: string;
-    confidence: number;
+    provenance: string;
     summary: string;
     chain: Array<{
       layer: string;
@@ -314,11 +314,12 @@ export type AlertRule = {
   updated_at: string;
 };
 
+import type { ScannerKind, ScannerRating } from './scanner.gen';
 export type AiScanner = {
   id: string;
   project_id: string;
   name: string;
-  kind: string;
+  kind: ScannerKind;
   prompt: string;
   executor: string;
   model: string;
@@ -598,7 +599,7 @@ export function createApi(
     },
     createScanner(
       projectId: string,
-      body: { name: string; kind: string; prompt: string; executor: string; model: string; sample_rate: number; max_budget_cents: number },
+      body: { name: string; kind: ScannerKind; prompt: string; executor: "deterministic"; sample_rate: number },
     ): Promise<AiScanner> {
       return request(`projects/${projectId}/scanners`, new URLSearchParams(), undefined, 'POST', body);
     },
@@ -617,7 +618,7 @@ export function createApi(
     listScannerResults(projectId: string): Promise<{ results: AiScannerResult[] }> {
       return request(`projects/${projectId}/scanners/results`);
     },
-    rateScannerResult(projectId: string, id: string, rating: 'good' | 'bad'): Promise<AiScannerResult> {
+    rateScannerResult(projectId: string, id: string, rating: ScannerRating): Promise<AiScannerResult> {
       return request(`projects/${projectId}/scanners/results/${id}/rate`, new URLSearchParams(), undefined, 'POST', { rating });
     },
     uxDiagnostics(projectId: string, since?: string, until?: string): Promise<{
@@ -639,13 +640,22 @@ export function createApi(
     }> {
       return request(`projects/${projectId}/ai/watch`);
     },
+    dismissFinding(projectId: string, id: string): Promise<unknown> {
+      return request(`projects/${projectId}/findings/${id}`, new URLSearchParams(), undefined, 'DELETE');
+    },
+    findings(projectId:string):Promise<{capabilities:{runtime:string;enabled:boolean};findings:Array<{id:string;session_id:string|null;category:string;release:string;status:string;impact:{affected:number;exposed:number;baseline_affected:number;baseline_exposed:number;at_ms?:number}}>}> {
+      return request(`projects/${projectId}/findings`,new URLSearchParams());
+    },
+    investigation(projectId:string,id:string):Promise<{status:string;verified:boolean;report_json?:{report?:{summary?:string;citations?:{uuid:string;channel:string}[]};unsupported_citations?:unknown[]}}> {
+      return request(`projects/${projectId}/investigations/${id}`,new URLSearchParams());
+    },
     aiInvestigate(
       projectId: string,
       question: string,
       sessionId?: string,
-    ): Promise<{ answer: string; mode: string; citations: Array<Record<string, unknown>> }> {
+    findingId?:string): Promise<{id:string;status:string;runtime:string}> {
       return request(`projects/${projectId}/ai/investigate`, new URLSearchParams(), undefined, 'POST', {
-        question,
+        question,finding_id:findingId,
         session_id: sessionId || undefined,
       });
     },
