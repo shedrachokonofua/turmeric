@@ -144,9 +144,23 @@ pub fn document() -> Value {
         }),
     );
     paths.insert(
+        "/api/v1/projects/{project}/signing-keys/{kid}".into(),
+        json!({
+            "get": op("Edge", "Read edge HMAC signing key metadata", "200", "Signing key"),
+            "put": op("Edge", "Upsert edge HMAC signing key (IaC)", "200", "Upserted"),
+            "patch": op("Edge", "Update edge HMAC signing key metadata", "200", "Updated")
+        }),
+    );
+    paths.insert(
         "/api/v1/projects/{project}/signing-keys:rotate".into(),
         json!({
             "post": op("Edge", "Rotate active edge HMAC signing key", "200", "Rotated")
+        }),
+    );
+    paths.insert(
+        "/api/v1/projects/{project}/signing-keys/{kid}/revoke".into(),
+        json!({
+            "post": op("Edge", "Revoke edge HMAC signing key", "200", "Revoked")
         }),
     );
     paths.insert(
@@ -189,6 +203,12 @@ pub fn document() -> Value {
         }),
     );
     paths.insert(
+        "/api/v1/projects/{project}/erasures/{id}".into(),
+        json!({
+            "get": op("Compliance", "Read GDPR/CCPA erasure job status", "200", "Erasure job")
+        }),
+    );
+    paths.insert(
         "/api/v1/projects/{project}/releases/{release}/sourcemaps".into(),
         json!({
             "get": op("Symbolication", "List uploaded sourcemaps for release", "200", "Sourcemaps")
@@ -214,6 +234,13 @@ pub fn document() -> Value {
     paths.insert("/api/v1/projects/{project}/queries".into(), json!({
         "post": op("Analytics", "Execute M5 Insight query (Trends, Funnels, Retention, Stickiness, Lifecycle, Paths)", "200", "Query result")
     }));
+    paths.insert(
+        "/api/v1/projects/{project}/queries/{id}".into(),
+        json!({
+            "get": op("Analytics", "Poll async M5 Insight query job state and result", "200", "Query job"),
+            "delete": op("Analytics", "Cancel a queued or running async query job", "200", "Cancelled")
+        }),
+    );
     paths.insert("/api/v1/projects/{project}/sql".into(), json!({
         "post": {
             "tags": ["Analytics"],
@@ -233,12 +260,18 @@ pub fn document() -> Value {
         "get": op("Debugging", "Stream decrypted rrweb NDJSON session replay", "200", "NDJSON replay stream"),
         "delete": op("Compliance", "Cryptographically shred per-session replay key", "204", "Shredded")
     }));
+    paths.insert(
+        "/api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}".into(),
+        json!({
+            "get": op("Debugging", "Fetch a content-addressed replay asset referenced by the session", "200", "Asset bytes")
+        }),
+    );
     paths.insert("/api/v1/projects/{project}/errors".into(), json!({ "get": op("Debugging", "Grouped frontend errors and console failures", "200", "Error groups") }));
     paths.insert("/api/v1/projects/{project}/errors/{fingerprint}".into(), json!({ "get": op("Debugging", "Symbolicated error issue detail & occurrences", "200", "Error issue") }));
     paths.insert("/api/v1/projects/{project}/traces/{trace_id}".into(), json!({ "get": op("Debugging", "Tenant-verified backend OpenTelemetry waterfall from otel.otel_traces", "200", "Trace waterfall") }));
     paths.insert("/api/v1/projects/{project}/patterns".into(), json!({ "get": op("Debugging", "Drain3-clustered error, console, or network patterns", "200", "Pattern clusters") }));
     paths.insert("/api/v1/projects/{project}/releases/compare".into(), json!({ "get": op("Debugging", "Release Guard before/after regression comparison", "200", "Release comparison") }));
-    paths.insert("/api/v1/projects/{project}/ux-diagnostics".into(), json!({ "get": op("Debugging", "Derived UX diagnostics: form analytics, third-party script tax, dead elements, hydration mismatches", "200", "UX diagnostics report") }));
+    paths.insert("/api/v1/projects/{project}/ux-diagnostics".into(), json!({ "get": op("Debugging", "Derived UX diagnostics: form analytics, third-party script tax, dead elements, hydration mismatches, and Responsive Ergonomics", "200", "UX diagnostics report") }));
     paths.insert("/api/v1/projects/{project}/people".into(), json!({ "get": op("Analytics", "List identified users and activity summaries", "200", "People list") }));
     paths.insert("/api/v1/projects/{project}/people/{distinct_id}".into(), json!({ "get": op("Analytics", "Person profile & session history", "200", "Person profile") }));
     paths.insert("/api/v1/projects/{project}/web-analytics".into(), json!({ "get": op("Analytics", "Web analytics overview, top pages, referrers, and Core Web Vitals P75/P95", "200", "Web analytics") }));
@@ -284,6 +317,12 @@ pub fn document() -> Value {
         }),
     );
     paths.insert(
+        "/api/v1/projects/{project}/annotations/{id}".into(),
+        json!({
+            "delete": op("Workspace", "Delete annotation", "204", "Deleted")
+        }),
+    );
+    paths.insert(
         "/api/v1/projects/{project}/cohorts".into(),
         json!({
             "get": op("Workspace", "List cohorts", "200", "Cohorts"),
@@ -317,6 +356,12 @@ pub fn document() -> Value {
         "post": op("Alerts", "Simulate alert threshold over historical telemetry", "200", "Simulation result")
     }));
     paths.insert(
+        "/api/v1/projects/{project}/alert-events".into(),
+        json!({
+            "get": op("Alerts", "List recent fired alert events", "200", "Alert events")
+        }),
+    );
+    paths.insert(
         "/api/v1/projects/{project}/ai/scanners".into(),
         json!({
             "get": op("AI", "List AI session scanners & scouts", "200", "Scanners"),
@@ -335,6 +380,18 @@ pub fn document() -> Value {
         "post": op("AI", "Run AI scanner over recent notable sessions with PII output gate", "200", "Run results")
     }));
     paths.insert(
+        "/api/v1/projects/{project}/ai/scanners/results".into(),
+        json!({
+            "get": op("AI", "List recent AI scanner findings", "200", "Scanner results")
+        }),
+    );
+    paths.insert(
+        "/api/v1/projects/{project}/ai/scanners/results/{id}/rate".into(),
+        json!({
+            "post": op("AI", "Submit calibration rating for an AI scanner finding", "200", "Rated finding")
+        }),
+    );
+    paths.insert(
         "/api/v1/projects/{project}/ai/watch".into(),
         json!({
             "get": op("AI", "Prioritized 'What to Watch' AI triage feed", "200", "Watch feed")
@@ -348,7 +405,7 @@ pub fn document() -> Value {
     paths.insert("/mcp".into(), json!({
         "post": {
             "tags": ["MCP"],
-            "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (14 debugging & analytics tools)",
+            "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (37 debugging, analytics, AI, and workspace tools)",
             "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/McpRequest" } } } },
             "responses": { "200": { "description": "JSON-RPC 2.0 response" } }
         }
@@ -374,7 +431,7 @@ pub fn document() -> Value {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "bearerFormat": "Turmeric API token"
+                    "bearerFormat": "Turmeric API token or OIDC/workload JWT"
                 },
                 "sessionCookie": {
                     "type": "apiKey",

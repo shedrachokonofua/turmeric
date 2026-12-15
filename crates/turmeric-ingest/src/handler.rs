@@ -555,11 +555,13 @@ async fn replay_inner(
         .store_and_publish(
             resolved.project_id,
             &prepared,
-            objects,
-            &replay.active,
-            &replay.lookup,
-            &state.jetstream,
-            state.max_payload,
+            &crate::replay_quota::ReplaySink {
+                objects,
+                active: &replay.active,
+                lookup: &replay.lookup,
+                js: &state.jetstream,
+                max_payload: state.max_payload,
+            },
         )
         .await
     {

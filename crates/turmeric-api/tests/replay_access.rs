@@ -121,13 +121,9 @@ struct World {
     owner_token: String,
     service_token: String,
     platform_token: String,
-    #[allow(dead_code)]
-    storage: Storage,
-    #[allow(dead_code)]
-    lookup: KekLookup,
 }
 
-async fn world(ch: &str, other_ch: &str, storage: Storage, lookup: KekLookup) -> World {
+async fn world(ch: &str, other_ch: &str) -> World {
     let control = support::control().await.expect("database configured");
     let url = std::env::var("TURMERIC_CLICKHOUSE_URL").expect("clickhouse");
     let admin = turmeric_store::client(&url, "default", "");
@@ -254,8 +250,6 @@ async fn world(ch: &str, other_ch: &str, storage: Storage, lookup: KekLookup) ->
         owner_token,
         service_token,
         platform_token,
-        storage,
-        lookup,
     }
 }
 
@@ -335,17 +329,26 @@ async fn mount(world: &World) -> ReaderFactory {
     ReaderFactory::new(world.url.clone(), manifest)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn put_chunk(
-    storage: &Storage,
-    project: &str,
-    session: &str,
+struct ChunkSpec<'a> {
+    project: &'a str,
+    session: &'a str,
     seq: u64,
-    dek: &[u8; 32],
-    key_ref: &str,
-    events: &Value,
-    assets: &[String],
-) -> ReplayChunk {
+    dek: &'a [u8; 32],
+    key_ref: &'a str,
+    events: &'a Value,
+    assets: &'a [String],
+}
+
+async fn put_chunk(storage: &Storage, spec: ChunkSpec<'_>) -> ReplayChunk {
+    let ChunkSpec {
+        project,
+        session,
+        seq,
+        dek,
+        key_ref,
+        events,
+        assets,
+    } = spec;
     let key = replay::chunk_key(project, session, seq, "chunk").expect("chunk key");
     let plaintext = serde_json::to_vec(events).expect("chunk JSON");
     let sealed = seal_chunk(dek, &key, &plaintext).expect("seals the chunk");
@@ -421,7 +424,7 @@ async fn restricted_replay_admits_only_a_fully_permitted_session() {
     let suffix = Uuid::new_v4().simple().to_string();
     let project = format!("rpa-{}", &suffix[..12]);
     let other = format!("rpb-{}", &suffix[..12]);
-    let world = world(&project, &other, storage.clone(), lookup.clone()).await;
+    let world = world(&project, &other).await;
 
     let permitted = "permitted";
     let excluded = "excluded";
@@ -440,13 +443,15 @@ async fn restricted_replay_admits_only_a_fully_permitted_session() {
         records.push(
             put_chunk(
                 &storage,
-                &project,
-                permitted,
-                seq,
-                permitted_dek.as_slice().try_into().expect("dek"),
-                &permitted_key,
-                &events,
-                &[],
+                ChunkSpec {
+                    project: &project,
+                    session: permitted,
+                    seq,
+                    dek: permitted_dek.as_slice().try_into().expect("dek"),
+                    key_ref: &permitted_key,
+                    events: &events,
+                    assets: &[],
+                },
             )
             .await,
         );
@@ -456,13 +461,15 @@ async fn restricted_replay_admits_only_a_fully_permitted_session() {
     records.push(
         put_chunk(
             &storage,
-            &project,
-            excluded,
-            0,
-            excluded_dek.as_slice().try_into().expect("dek"),
-            &excluded_key,
-            &excluded_events,
-            &[],
+            ChunkSpec {
+                project: &project,
+                session: excluded,
+                seq: 0,
+                dek: excluded_dek.as_slice().try_into().expect("dek"),
+                key_ref: &excluded_key,
+                events: &excluded_events,
+                assets: &[],
+            },
         )
         .await,
     );
@@ -471,13 +478,15 @@ async fn restricted_replay_admits_only_a_fully_permitted_session() {
         records.push(
             put_chunk(
                 &storage,
-                &project,
-                mixed,
-                seq,
-                mixed_dek.as_slice().try_into().expect("dek"),
-                &mixed_key,
-                &events,
-                &[],
+                ChunkSpec {
+                    project: &project,
+                    session: mixed,
+                    seq,
+                    dek: mixed_dek.as_slice().try_into().expect("dek"),
+                    key_ref: &mixed_key,
+                    events: &events,
+                    assets: &[],
+                },
             )
             .await,
         );
@@ -487,13 +496,15 @@ async fn restricted_replay_admits_only_a_fully_permitted_session() {
     foreign_records.push(
         put_chunk(
             &storage,
-            &other,
-            foreign,
-            0,
-            foreign_dek.as_slice().try_into().expect("dek"),
-            &foreign_key,
-            &foreign_events,
-            &[],
+            ChunkSpec {
+                project: &other,
+                session: foreign,
+                seq: 0,
+                dek: foreign_dek.as_slice().try_into().expect("dek"),
+                key_ref: &foreign_key,
+                events: &foreign_events,
+                assets: &[],
+            },
         )
         .await,
     );
@@ -590,13 +601,15 @@ async fn restricted_replay_admits_only_a_fully_permitted_session() {
         asset_records.push(
             put_chunk(
                 &storage,
-                &project,
-                session,
-                100,
-                dek.as_slice().try_into().expect("dek"),
-                key,
-                &events,
-                &refs,
+                ChunkSpec {
+                    project: &project,
+                    session,
+                    seq: 100,
+                    dek: dek.as_slice().try_into().expect("dek"),
+                    key_ref: key,
+                    events: &events,
+                    assets: &refs,
+                },
             )
             .await,
         );
@@ -803,7 +816,7 @@ async fn a_hidden_session_id_fails_closed() {
     let suffix = Uuid::new_v4().simple().to_string();
     let project = format!("rph-{}", &suffix[..12]);
     let other = format!("rpi-{}", &suffix[..12]);
-    let world = world(&project, &other, storage.clone(), lookup.clone()).await;
+    let world = world(&project, &other).await;
     let readers = publish(
         &world,
         json!({
@@ -862,7 +875,7 @@ async fn a_deleted_actor_stops_the_stream_before_the_next_chunk() {
     let suffix = Uuid::new_v4().simple().to_string();
     let project = format!("rpd-{}", &suffix[..12]);
     let other = format!("rpe-{}", &suffix[..12]);
-    let world = world(&project, &other, storage.clone(), lookup.clone()).await;
+    let world = world(&project, &other).await;
     let session = "deleted";
     let (dek, key_ref) = open(&storage, &project, session, &lookup).await;
     let dek: &[u8; 32] = dek.as_slice().try_into().expect("dek");
@@ -871,13 +884,15 @@ async fn a_deleted_actor_stops_the_stream_before_the_next_chunk() {
         records.push(
             put_chunk(
                 &storage,
-                &project,
-                session,
-                seq,
-                dek,
-                &key_ref,
-                &event(session, seq, "prod"),
-                &[],
+                ChunkSpec {
+                    project: &project,
+                    session,
+                    seq,
+                    dek,
+                    key_ref: &key_ref,
+                    events: &event(session, seq, "prod"),
+                    assets: &[],
+                },
             )
             .await,
         );
@@ -989,7 +1004,7 @@ async fn a_policy_change_stops_the_stream_at_the_next_page() {
     let suffix = Uuid::new_v4().simple().to_string();
     let project = format!("rpm-{}", &suffix[..12]);
     let other = format!("rpn-{}", &suffix[..12]);
-    let world = world(&project, &other, storage.clone(), lookup.clone()).await;
+    let world = world(&project, &other).await;
 
     let session = "long";
     let (dek, key_ref) = open(&storage, &project, session, &lookup).await;
@@ -1004,13 +1019,15 @@ async fn a_policy_change_stops_the_stream_at_the_next_page() {
         records.push(
             put_chunk(
                 &storage,
-                &project,
-                session,
-                seq,
-                dek,
-                &key_ref,
-                &events,
-                &[],
+                ChunkSpec {
+                    project: &project,
+                    session,
+                    seq,
+                    dek,
+                    key_ref: &key_ref,
+                    events: &events,
+                    assets: &[],
+                },
             )
             .await,
         );
@@ -1197,7 +1214,7 @@ async fn the_launched_api_follows_a_replay_assignment_change() {
     let suffix = Uuid::new_v4().simple().to_string();
     let project = format!("rpl-{}", &suffix[..12]);
     let other = format!("rpq-{}", &suffix[..12]);
-    let world = world(&project, &other, storage.clone(), lookup.clone()).await;
+    let world = world(&project, &other).await;
     let session = "served";
     let (dek, key_ref) = open(&storage, &project, session, &lookup).await;
     let events = event(session, 0, "prod");
@@ -1213,13 +1230,15 @@ async fn the_launched_api_follows_a_replay_assignment_change() {
         .expect("asset");
     let record = put_chunk(
         &storage,
-        &project,
-        session,
-        0,
-        dek.as_slice().try_into().expect("dek"),
-        &key_ref,
-        &events,
-        &[format!("assets/{project}/{hash}")],
+        ChunkSpec {
+            project: &project,
+            session,
+            seq: 0,
+            dek: dek.as_slice().try_into().expect("dek"),
+            key_ref: &key_ref,
+            events: &events,
+            assets: &[format!("assets/{project}/{hash}")],
+        },
     )
     .await;
     turmeric_store::capture::insert_replay(

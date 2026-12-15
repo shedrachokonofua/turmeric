@@ -545,25 +545,28 @@ fn compile_funnels(
         || held.is_some()
         || funnels.breakdown.is_some()
         || funnels.time_to_convert;
+    let sql_ctx = FunnelSqlCtx {
+        funnels,
+        steps: &steps,
+        identity: &identity,
+        source: &source,
+        since: &since,
+        until: &until,
+        filters: &filters,
+        read,
+    };
     let sql = if detailed {
         detailed_sql(
-            funnels,
-            &steps,
+            &sql_ctx,
             &exclusions,
             held.as_deref(),
             event_dimension.as_deref(),
-            &identity,
-            &source,
-            &since,
-            &until,
-            &filters,
             insight.limit.as_ref(),
             insight.sampling.as_ref(),
             &mut parameters,
-            read,
         )?
     } else {
-        fast_sql(funnels, &steps, &identity, &source, &since, &until, &filters, read)
+        fast_sql(&sql_ctx)
     };
     Ok(CompiledFunnels {
         sql,
@@ -749,17 +752,28 @@ fn json_dimension(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fast_sql(
-    funnels: &Funnels,
-    steps: &[StepQuery],
-    identity: &str,
-    source: &str,
-    since: &str,
-    until: &str,
-    filters: &str,
-    read: &ReadPlan<'_>,
-) -> String {
+struct FunnelSqlCtx<'a> {
+    funnels: &'a Funnels,
+    steps: &'a [StepQuery],
+    identity: &'a str,
+    source: &'a str,
+    since: &'a str,
+    until: &'a str,
+    filters: &'a str,
+    read: &'a ReadPlan<'a>,
+}
+
+fn fast_sql(ctx: &FunnelSqlCtx<'_>) -> String {
+    let &FunnelSqlCtx {
+        funnels,
+        steps,
+        identity,
+        source,
+        since,
+        until,
+        filters,
+        read,
+    } = ctx;
     match funnels.order {
         FunnelOrder::Ordered => {
             // The plain path shares the occurrence assignment with the
@@ -839,23 +853,25 @@ struct PersonRows {
     mask: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn detailed_sql(
-    funnels: &Funnels,
-    steps: &[StepQuery],
+    ctx: &FunnelSqlCtx<'_>,
     exclusions: &[ExclusionQuery],
     held: Option<&str>,
     event_dimension: Option<&str>,
-    identity: &str,
-    source: &str,
-    since: &str,
-    until: &str,
-    filters: &str,
     limit: Option<&crate::TopLimit>,
     sampling: Option<&crate::Sampling>,
     parameters: &mut Vec<(String, Parameter)>,
-    read: &ReadPlan<'_>,
 ) -> Result<String, InsightError> {
+    let &FunnelSqlCtx {
+        funnels,
+        steps,
+        identity,
+        source,
+        since,
+        until,
+        filters,
+        read,
+    } = ctx;
     // Ordered's plain and option paths share `ordered_scan`, so an option
     // never changes which occurrences match. Strict keeps nonmatching rows:
     // an unrelated event between two steps occupies its ordinal, so the later

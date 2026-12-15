@@ -202,17 +202,17 @@ async fn world_with(
     ));
     let ingest = handler::router(AppState {
         legacy_probe: Arc::new(std::sync::Mutex::new(Some(stream))),
-        ..state(
-            &projects,
-            js.clone(),
-            1024 * 1024,
-            metrics.clone(),
-            quota.clone(),
+        ..state(StateParts {
+            projects: &projects,
+            jetstream: js.clone(),
+            max_payload: 1024 * 1024,
+            metrics: metrics.clone(),
+            quota: quota.clone(),
             objects,
-            evaluator.clone(),
+            evaluator: evaluator.clone(),
             clock,
-            retention.clone(),
-        )
+            retention: retention.clone(),
+        })
     });
     let api = turmeric_api::router(turmeric_api::AppState {
         control: control.clone(),
@@ -245,9 +245,8 @@ async fn world_with(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn state(
-    projects: &Arc<ProjectCache>,
+struct StateParts<'a> {
+    projects: &'a Arc<ProjectCache>,
     jetstream: async_nats::jetstream::Context,
     max_payload: usize,
     metrics: turmeric_telemetry::Metrics,
@@ -256,7 +255,20 @@ fn state(
     evaluator: Arc<Evaluator>,
     clock: Arc<dyn turmeric_ingest::quota::Clock>,
     retention: Arc<turmeric_ingest::retention::Retention>,
-) -> AppState {
+}
+
+fn state(parts: StateParts<'_>) -> AppState {
+    let StateParts {
+        projects,
+        jetstream,
+        max_payload,
+        metrics,
+        quota,
+        objects,
+        evaluator,
+        clock,
+        retention,
+    } = parts;
     let replay = objects
         .is_some()
         .then(|| turmeric_ingest::handler::ReplayState {

@@ -52,6 +52,24 @@ impl Head for Storage {
     }
 }
 
+/// Storage, encryption, and JetStream targets for [`Adapter::store_and_publish`].
+pub struct ReplaySink<'a> {
+    pub objects: &'a Storage,
+    pub active: &'a Kek,
+    pub lookup: &'a KekLookup,
+    pub js: &'a async_nats::jetstream::Context,
+    pub max_payload: usize,
+}
+
+struct AdmitChunk {
+    project: Uuid,
+    key: Key,
+    chunk: AcceptedChunk,
+    payload: Fingerprint,
+    now: DateTime<Utc>,
+    operation: Arc<Mutex<()>>,
+}
+
 #[derive(Clone)]
 pub struct Prepared {
     /// This delivery's accepted input, with a matching retry's corrected
@@ -306,13 +324,15 @@ impl Adapter {
                 Prepared::retained(chunk, retained, operation.clone())?
             } else {
                 self.admit_new(
-                    project,
-                    key,
-                    chunk,
-                    payload,
+                    AdmitChunk {
+                        project,
+                        key,
+                        chunk,
+                        payload,
+                        now,
+                        operation: operation.clone(),
+                    },
                     objects,
-                    now,
-                    operation.clone(),
                 )
                 .await?
             }
@@ -341,17 +361,15 @@ impl Adapter {
     /// A first admission, or a retry whose retained entry expired or was
     /// evicted. HEAD proves durable ownership; the evaluator keeps a changed
     /// payload a conflict and never releases an outstanding reservation.
-    #[allow(clippy::too_many_arguments)]
-    async fn admit_new(
-        &self,
-        project: Uuid,
-        key: Key,
-        chunk: AcceptedChunk,
-        payload: Fingerprint,
-        objects: &impl Head,
-        now: DateTime<Utc>,
-        operation: Arc<Mutex<()>>,
-    ) -> Result<Prepared> {
+    async fn admit_new(&self, req: AdmitChunk, objects: &impl Head) -> Result<Prepared> {
+        let AdmitChunk {
+            project,
+            key,
+            chunk,
+            payload,
+            now,
+            operation,
+        } = req;
         let object_key = replay::chunk_key(
             &chunk.project_id,
             &chunk.session_id,
@@ -477,19 +495,21 @@ impl Adapter {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Complete session/storage/index path. Mark uncertainty before the first
     /// write, so cancellation, partial assets and lost responses cannot release.
     pub async fn store_and_publish(
         &self,
         project: Uuid,
         prepared: &Prepared,
-        objects: &Storage,
-        active: &Kek,
-        lookup: &KekLookup,
-        js: &async_nats::jetstream::Context,
-        max_payload: usize,
+        sink: &ReplaySink<'_>,
     ) -> Result<Stored> {
+        let &ReplaySink {
+            objects,
+            active,
+            lookup,
+            js,
+            max_payload,
+        } = sink;
         let _operation = prepared.operation.lock().await;
         let (proven, message) = self
             .store_locked(project, prepared, objects, active, lookup)

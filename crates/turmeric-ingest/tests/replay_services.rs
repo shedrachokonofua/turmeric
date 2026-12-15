@@ -718,23 +718,32 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         kid: "rk1".into(),
         key: KEK_KEY,
     };
+    let kek_lookup = lookup();
+    let sink = turmeric_ingest::replay_quota::ReplaySink {
+        objects: &storage,
+        active: &active,
+        lookup: &kek_lookup,
+        js: &js,
+        max_payload: 65536,
+    };
     // A real storage success followed by a rejected oversized index must retain usage.
     assert!(
         adapter
-            .store_and_publish(project, &a, &storage, &active, &lookup(), &js, 1)
+            .store_and_publish(
+                project,
+                &a,
+                &turmeric_ingest::replay_quota::ReplaySink {
+                    max_payload: 1,
+                    ..sink
+                },
+            )
             .await
             .is_err()
     );
     assert!(adapter.cancel(project, &a).await.is_err());
-    adapter
-        .store_and_publish(project, &b, &storage, &active, &lookup(), &js, 65536)
-        .await
-        .unwrap();
+    adapter.store_and_publish(project, &b, &sink).await.unwrap();
     consume_index(&js, &clickhouse, &ch).await;
-    adapter
-        .store_and_publish(project, &a, &storage, &active, &lookup(), &js, 65536)
-        .await
-        .unwrap();
+    adapter.store_and_publish(project, &a, &sink).await.unwrap();
     let exact = upper - 300;
     assert_eq!(
         evaluator
@@ -754,15 +763,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     assert_eq!(recovered.decision(), Decision::Accepted);
     assert_eq!(recovered.chunk().first_ts, second.first_ts);
     fresh_retry
-        .store_and_publish(
-            project,
-            &recovered,
-            &storage,
-            &active,
-            &lookup(),
-            &js,
-            65536,
-        )
+        .store_and_publish(project, &recovered, &sink)
         .await
         .unwrap();
     evaluator.refresh(project, &ch).await.unwrap();
@@ -803,7 +804,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     adapter.cancel(project, &cancel).await.unwrap();
     assert!(
         adapter
-            .store_and_publish(project, &cancel, &storage, &active, &lookup(), &js, 65536)
+            .store_and_publish(project, &cancel, &sink)
             .await
             .is_err()
     );
@@ -848,7 +849,14 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     let offline = storage_from_env("http://127.0.0.1:1".into());
     assert!(
         adapter
-            .store_and_publish(project, &prepared, &offline, &active, &lookup(), &js, 65536)
+            .store_and_publish(
+                project,
+                &prepared,
+                &turmeric_ingest::replay_quota::ReplaySink {
+                    objects: &offline,
+                    ..sink
+                },
+            )
             .await
             .is_err()
     );
@@ -856,7 +864,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     js.delete_stream(STREAM_NAME).await.unwrap();
     assert!(
         adapter
-            .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
+            .store_and_publish(project, &prepared, &sink)
             .await
             .is_err()
     );
@@ -882,7 +890,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     .await
     .unwrap();
     adapter
-        .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
+        .store_and_publish(project, &prepared, &sink)
         .await
         .unwrap();
     let meta = storage.head(&key).await.unwrap();
@@ -897,7 +905,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     );
     // Recover after a chunk PUT whose success was not observed by its caller.
     adapter
-        .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
+        .store_and_publish(project, &prepared, &sink)
         .await
         .unwrap();
     assert_eq!(
@@ -923,19 +931,19 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     let (winner, loser) = (winner.unwrap(), loser.unwrap());
     assert_eq!(loser.decision(), Decision::Accepted);
     adapter
-        .store_and_publish(project, &winner, &storage, &active, &lookup(), &js, 65536)
+        .store_and_publish(project, &winner, &sink)
         .await
         .unwrap();
+    let loser_offline = storage_from_env("http://127.0.0.1:1".into());
     assert!(
         adapter
             .store_and_publish(
                 project,
                 &loser,
-                &storage_from_env("http://127.0.0.1:1".into()),
-                &active,
-                &lookup(),
-                &js,
-                65536
+                &turmeric_ingest::replay_quota::ReplaySink {
+                    objects: &loser_offline,
+                    ..sink
+                },
             )
             .await
             .is_err()
@@ -958,7 +966,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         .unwrap();
     assert_eq!(loser.decision(), Decision::Accepted);
     recovered
-        .store_and_publish(project, &loser, &storage, &active, &lookup(), &js, 65536)
+        .store_and_publish(project, &loser, &sink)
         .await
         .unwrap();
     let total = settled + winner_bytes + loser_bytes;
@@ -1087,8 +1095,19 @@ async fn concurrent_publication_after_eviction_is_serialized() {
         let js = js.clone();
         let active = active.clone();
         async move {
+            let kek_lookup = lookup();
             adapter
-                .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
+                .store_and_publish(
+                    project,
+                    &prepared,
+                    &turmeric_ingest::replay_quota::ReplaySink {
+                        objects: &storage,
+                        active: &active,
+                        lookup: &kek_lookup,
+                        js: &js,
+                        max_payload: 65536,
+                    },
+                )
                 .await
         }
     };
@@ -1388,16 +1407,16 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         kid: "rk1".into(),
         key: KEK_KEY,
     };
+    let kek_lookup = lookup();
+    let sink = turmeric_ingest::replay_quota::ReplaySink {
+        objects: &storage,
+        active: &active,
+        lookup: &kek_lookup,
+        js: &js,
+        max_payload: 65536,
+    };
     let Err(error) = adapter_a
-        .store_and_publish(
-            project,
-            &late_prepared,
-            &storage,
-            &active,
-            &lookup(),
-            &js,
-            65536,
-        )
+        .store_and_publish(project, &late_prepared, &sink)
         .await
     else {
         panic!("a shredded session was stored");
@@ -1417,15 +1436,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
     // The release is terminal for the quota, but a retry of the same chunk
     // must still see the tombstone and answer 410, not a retryable 503.
     let Err(retry) = adapter_a
-        .store_and_publish(
-            project,
-            &late_prepared,
-            &storage,
-            &active,
-            &lookup(),
-            &js,
-            65536,
-        )
+        .store_and_publish(project, &late_prepared, &sink)
         .await
     else {
         panic!("a shredded retry was stored");

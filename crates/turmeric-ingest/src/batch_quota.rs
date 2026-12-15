@@ -54,6 +54,19 @@ use crate::{
     retention::{BatchRetained, Entry, Key, RecordRetained, Retained, Retention},
 };
 
+struct AdmitBatch<'a> {
+    project: Uuid,
+    ch_project: &'a str,
+    input: Validated,
+    facts: RequestFacts<'a>,
+    received_at: DateTime<Utc>,
+    max_payload: usize,
+    fingerprint: Fingerprint,
+    batch_id: String,
+    probe: String,
+    now: DateTime<Utc>,
+}
+
 /// One admitted batch. Its channels are the first preparation's normalized
 /// payload, or a matching retry's re-normalization under the retained
 /// projection, so callers may not alter them after admission.
@@ -433,9 +446,9 @@ impl Adapter {
                         .await
                     }
                     None => {
-                        self.admit_new(
+                        self.admit_new(AdmitBatch {
                             project,
-                            &ch_project,
+                            ch_project: &ch_project,
                             input,
                             facts,
                             received_at,
@@ -444,7 +457,7 @@ impl Adapter {
                             batch_id,
                             probe,
                             now,
-                        )
+                        })
                         .await
                     }
                 }
@@ -466,20 +479,19 @@ impl Adapter {
     /// A first preparation, or a retry whose retained projection and
     /// evaluator decision are both gone: normalize under the first-delivery
     /// horizon, order the projection from the day's limits, and admit it.
-    #[allow(clippy::too_many_arguments)]
-    async fn admit_new(
-        &self,
-        project: Uuid,
-        ch_project: &str,
-        input: Validated,
-        facts: RequestFacts<'_>,
-        received_at: DateTime<Utc>,
-        max_payload: usize,
-        fingerprint: Fingerprint,
-        batch_id: String,
-        probe: String,
-        now: DateTime<Utc>,
-    ) -> Result<Prepared> {
+    async fn admit_new(&self, req: AdmitBatch<'_>) -> Result<Prepared> {
+        let AdmitBatch {
+            project,
+            ch_project,
+            input,
+            facts,
+            received_at,
+            max_payload,
+            fingerprint,
+            batch_id,
+            probe,
+            now,
+        } = req;
         // Every request probes while the window is open. The shipped SDK
         // replays a batch that left the page on unload still at attempt 1
         // (delivery.ts mints it at 1; transport.ts increments only after a

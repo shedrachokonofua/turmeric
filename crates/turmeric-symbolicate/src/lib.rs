@@ -580,17 +580,15 @@ impl Symbolicator {
             entry
         });
         let max_age = self.max_age;
-        let mut expired = None;
-        if let Some(entry) = cached {
-            #[allow(clippy::collapsible_if)]
-            if entry.loaded_at.elapsed() < max_age {
+        let mut expired = match cached {
+            Some(entry) if entry.loaded_at.elapsed() < max_age => {
                 self.metrics.record_symbolication_cache(true);
                 let original = lookup(&entry, line, column - 1, budget);
                 self.insert_cached(entry);
                 return original;
             }
-            expired = Some(entry);
-        }
+            other => other,
+        };
         if budget
             .uncached
             .as_ref()

@@ -145,7 +145,6 @@ fn chunk_body(
     .to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn accepted(
     ch: &str,
     session: &str,
@@ -342,7 +341,17 @@ async fn store_replay(
     js: &jetstream::Context,
 ) {
     adapter
-        .store_and_publish(project, prepared, storage, &kex.0, &kex.1, js, 1024 * 1024)
+        .store_and_publish(
+            project,
+            prepared,
+            &turmeric_ingest::replay_quota::ReplaySink {
+                objects: storage,
+                active: &kex.0,
+                lookup: &kex.1,
+                js,
+                max_payload: 1024 * 1024,
+            },
+        )
         .await
         .expect("replay stores and publishes");
 }
@@ -544,11 +553,13 @@ async fn batch_and_replay_share_project_day_accounting() {
             .store_and_publish(
                 project,
                 &replay_three,
-                &offline,
-                &kek_active,
-                &kek_lookup,
-                &js,
-                1024 * 1024,
+                &turmeric_ingest::replay_quota::ReplaySink {
+                    objects: &offline,
+                    active: &kek_active,
+                    lookup: &kek_lookup,
+                    js: &js,
+                    max_payload: 1024 * 1024,
+                },
             )
             .await
             .is_err()

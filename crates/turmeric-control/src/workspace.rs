@@ -139,6 +139,41 @@ fn validate_nonempty(field: &str, value: &str, max_len: usize) -> Result<String>
     Ok(trimmed.to_owned())
 }
 
+pub struct NewAnnotation<'a> {
+    pub project_id: Uuid,
+    pub dashboard_id: Option<Uuid>,
+    pub ts: DateTime<Utc>,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub kind: &'a str,
+    pub created_by: &'a str,
+}
+
+pub struct NewScanner<'a> {
+    pub project_id: Uuid,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub prompt: &'a str,
+    pub executor: &'a str,
+    pub model: &'a str,
+    pub enabled: bool,
+    pub sample_rate: f64,
+    pub max_budget_cents: i32,
+}
+
+pub struct NewScannerResult<'a> {
+    pub scanner_id: Uuid,
+    pub project_id: Uuid,
+    pub session_id: &'a str,
+    pub score: f64,
+    pub severity: &'a str,
+    pub title: &'a str,
+    pub summary: &'a str,
+    pub evidence: Value,
+    pub pii_redacted: bool,
+    pub cost_cents: i32,
+}
+
 impl Control {
     // ---- Saved Insights ----
 
@@ -386,20 +421,10 @@ impl Control {
             .collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_annotation(
-        &self,
-        project_id: Uuid,
-        dashboard_id: Option<Uuid>,
-        ts: DateTime<Utc>,
-        title: &str,
-        body: &str,
-        kind: &str,
-        created_by: &str,
-    ) -> Result<Annotation> {
-        let title = validate_nonempty("title", title, 160)?;
-        let kind = if matches!(kind, "manual" | "release" | "alert") {
-            kind
+    pub async fn create_annotation(&self, input: NewAnnotation<'_>) -> Result<Annotation> {
+        let title = validate_nonempty("title", input.title, 160)?;
+        let kind = if matches!(input.kind, "manual" | "release" | "alert") {
+            input.kind
         } else {
             "manual"
         };
@@ -410,13 +435,13 @@ impl Control {
              RETURNING id, project_id, dashboard_id, ts, title, body, kind, created_by, created_at",
         )
         .bind(id)
-        .bind(project_id)
-        .bind(dashboard_id)
-        .bind(ts)
+        .bind(input.project_id)
+        .bind(input.dashboard_id)
+        .bind(input.ts)
         .bind(&title)
-        .bind(body.trim())
+        .bind(input.body.trim())
         .bind(kind)
-        .bind(created_by)
+        .bind(input.created_by)
         .fetch_one(&self.pool)
         .await?;
         Ok(Annotation {
@@ -567,7 +592,6 @@ impl Control {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_alert(
         &self,
         project_id: Uuid,
@@ -742,22 +766,10 @@ impl Control {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_scanner(
-        &self,
-        project_id: Uuid,
-        name: &str,
-        kind: &str,
-        prompt: &str,
-        executor: &str,
-        model: &str,
-        enabled: bool,
-        sample_rate: f64,
-        max_budget_cents: i32,
-    ) -> Result<AiScanner> {
-        let name = validate_nonempty("name", name, 128)?;
+    pub async fn create_scanner(&self, input: NewScanner<'_>) -> Result<AiScanner> {
+        let name = validate_nonempty("name", input.name, 128)?;
         if !matches!(
-            kind,
+            input.kind,
             "breakage" | "frustration" | "summary" | "funnel_usability" | "custom"
         ) {
             return Err(Error::Invalid(
@@ -765,13 +777,13 @@ impl Control {
                     .into(),
             ));
         }
-        if !matches!(executor, "direct" | "daimyo") {
+        if !matches!(input.executor, "direct" | "daimyo") {
             return Err(Error::Invalid(
                 "scanner executor must be direct or daimyo".into(),
             ));
         }
-        let sample_rate = sample_rate.clamp(0.0, 1.0);
-        let max_budget_cents = max_budget_cents.clamp(0, 100_000);
+        let sample_rate = input.sample_rate.clamp(0.0, 1.0);
+        let max_budget_cents = input.max_budget_cents.clamp(0, 100_000);
         let id = Uuid::new_v4();
         let r = sqlx::query(
             "INSERT INTO ai_scanners (id, project_id, name, kind, prompt, executor, model, enabled, sample_rate, max_budget_cents)
@@ -779,13 +791,13 @@ impl Control {
              RETURNING id, project_id, name, kind, prompt, executor, model, enabled, sample_rate, max_budget_cents, created_at, updated_at",
         )
         .bind(id)
-        .bind(project_id)
+        .bind(input.project_id)
         .bind(&name)
-        .bind(kind)
-        .bind(prompt.trim())
-        .bind(executor)
-        .bind(model.trim())
-        .bind(enabled)
+        .bind(input.kind)
+        .bind(input.prompt.trim())
+        .bind(input.executor)
+        .bind(input.model.trim())
+        .bind(input.enabled)
         .bind(sample_rate)
         .bind(max_budget_cents)
         .fetch_one(&self.pool)
@@ -818,19 +830,9 @@ impl Control {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn insert_scanner_result(
         &self,
-        scanner_id: Uuid,
-        project_id: Uuid,
-        session_id: &str,
-        score: f64,
-        severity: &str,
-        title: &str,
-        summary: &str,
-        evidence: Value,
-        pii_redacted: bool,
-        cost_cents: i32,
+        input: NewScannerResult<'_>,
     ) -> Result<AiScannerResult> {
         let id = Uuid::new_v4();
         let r = sqlx::query(
@@ -840,16 +842,16 @@ impl Control {
              RETURNING id, scanner_id, project_id, session_id, score, severity, title, summary, evidence, pii_redacted, cost_cents, calibration_rating, created_at",
         )
         .bind(id)
-        .bind(scanner_id)
-        .bind(project_id)
-        .bind(session_id)
-        .bind(score)
-        .bind(severity)
-        .bind(title)
-        .bind(summary)
-        .bind(&evidence)
-        .bind(pii_redacted)
-        .bind(cost_cents)
+        .bind(input.scanner_id)
+        .bind(input.project_id)
+        .bind(input.session_id)
+        .bind(input.score)
+        .bind(input.severity)
+        .bind(input.title)
+        .bind(input.summary)
+        .bind(&input.evidence)
+        .bind(input.pii_redacted)
+        .bind(input.cost_cents)
         .fetch_one(&self.pool)
         .await?;
         Ok(AiScannerResult {

@@ -7,19 +7,34 @@ subchart. The image must be a digest; the chart renders no `Secret`, CNPG
 ## Required values
 
 - `image.repository` and `image.digest`: an untagged repository and `sha256:`
-  digest.
+  digest. Set `image.pullSecrets` when pulling from a private registry.
 - `control.existingSecret`: a Secret with the key `TURMERIC_DATABASE_URL`.
 - `objectStorage.existingSecret`: a Secret with `access-key-id` and
   `secret-access-key`.
 - `secrets.name`: a Secret with the ClickHouse writer password and replay KEKs.
+- `projectReaders.existingSecret`: a Secret holding `credentials.json`, the
+  `version: 2` ClickHouse reader document mounted by the API role.
 - `turmeric.nats.existingSecret`: a Secret with one NATS connection URL per
   role. The keys default to `ingest-url`, `worker-url` and `api-url` under
   `turmeric.nats.keys`.
 - `config.clickhouse.url`, `objectStorage.endpoint` and
   `objectStorage.bucket`.
 
-See `values.yaml` for the complete list and `values-example.yaml` for a
-renderable example.
+CI publishes this chart as an OCI artifact (`0.1.0-g<commit-sha>`) to the
+project's container registry on `main`. See `values.yaml` for the complete
+list and `values-example.yaml` for a renderable example.
+
+## OIDC browser SSO & Bearer JWT issuers
+
+- `oidc.existingSecret`: optional Secret injected into the `api` container via
+  `envFrom` for OIDC PKCE browser SSO (`/auth/login`, `/auth/callback`). Leave
+  empty when using API tokens only.
+- `config.api.jwtIssuers`: optional list rendered as `[[api.jwt_issuers]]`
+  blocks in `turmeric.toml` for asymmetric OIDC (`kind: oidc_user`) and
+  workload (`kind: workload`) Bearer JWT verification. Each entry requires
+  `issuer`, `audience`, and `kind`, and supports `clients`,
+  `catalogServiceAccounts`, `orgs`, `defaultRole`, `defaultScopes`, and
+  per-agent `agentGrants`.
 
 ## NATS connection URLs
 
@@ -63,10 +78,20 @@ back to `in-chart` when the in-chart service is the broker again. If the old
 broker requires credentials, the nonsecret fallback cannot carry them; stop
 those old replicas before the cutover.
 
-This wiring only transports connection credentials. It does not enable broker
-authentication, authorization or TLS; the production deployment still owns the
-Turmeric-only NATS account, OpenBao credential provisioning and the Cilium
-network boundary (spec §8.2 and §19).
+### NATS TLS / mTLS client certificates
+
+Set `turmeric.nats.tls.secrets.ingest`, `.worker`, and `.api` to per-role
+Kubernetes Secrets (for example cert-manager `StepIssuer` Secrets) to mount
+client certificates at `/etc/turmeric/nats-tls` and export
+`TURMERIC_NATS_CA_FILE`, `TURMERIC_NATS_CLIENT_CERT_FILE`, and
+`TURMERIC_NATS_CLIENT_KEY_FILE`. Key names default to `ca.crt`, `tls.crt`, and
+`tls.key` (`turmeric.nats.tls.caKey`, `.certKey`, `.keyKey`). Leaving a role's
+secret name empty omits both the mount and those environment variables.
+
+The URL Secret wiring transports connection credentials only; the production
+deployment still owns the Turmeric-only NATS account, OpenBao credential
+provisioning, broker TLS configuration, and the Cilium network boundary (spec
+§8.2 and §19).
 
 ## Migrations
 

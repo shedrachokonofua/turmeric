@@ -121,7 +121,7 @@
     },
     "securitySchemes": {
       "bearerAuth": {
-        "bearerFormat": "Turmeric API token",
+        "bearerFormat": "Turmeric API token or OIDC/workload JWT",
         "scheme": "bearer",
         "type": "http"
       },
@@ -935,6 +935,52 @@
         ]
       }
     },
+    "/api/v1/projects/{project}/ai/scanners/results": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Scanner results"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List recent AI scanner findings",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/ai/scanners/results/{id}/rate": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Rated finding"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Submit calibration rating for an AI scanner finding",
+        "tags": [
+          "AI"
+        ]
+      }
+    },
     "/api/v1/projects/{project}/ai/scanners/{id}": {
       "delete": {
         "responses": {
@@ -1043,6 +1089,29 @@
         "summary": "Prioritized 'What to Watch' AI triage feed",
         "tags": [
           "AI"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/alert-events": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Alert events"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "List recent fired alert events",
+        "tags": [
+          "Alerts"
         ]
       }
     },
@@ -1217,6 +1286,29 @@
           }
         },
         "summary": "Create annotation",
+        "tags": [
+          "Workspace"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/annotations/{id}": {
+      "delete": {
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Delete annotation",
         "tags": [
           "Workspace"
         ]
@@ -1681,6 +1773,29 @@
         ]
       }
     },
+    "/api/v1/projects/{project}/erasures/{id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Erasure job"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read GDPR/CCPA erasure job status",
+        "tags": [
+          "Compliance"
+        ]
+      }
+    },
     "/api/v1/projects/{project}/errors": {
       "get": {
         "responses": {
@@ -1951,6 +2066,50 @@
         ]
       }
     },
+    "/api/v1/projects/{project}/queries/{id}": {
+      "delete": {
+        "responses": {
+          "200": {
+            "description": "Cancelled"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Cancel a queued or running async query job",
+        "tags": [
+          "Analytics"
+        ]
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Query job"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Poll async M5 Insight query job state and result",
+        "tags": [
+          "Analytics"
+        ]
+      }
+    },
     "/api/v1/projects/{project}/releases/compare": {
       "get": {
         "responses": {
@@ -2154,6 +2313,29 @@
         ]
       }
     },
+    "/api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Asset bytes"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Fetch a content-addressed replay asset referenced by the session",
+        "tags": [
+          "Debugging"
+        ]
+      }
+    },
     "/api/v1/projects/{project}/sessions/{session_id}/repro-bundle": {
       "get": {
         "responses": {
@@ -2218,6 +2400,94 @@
           }
         },
         "summary": "List edge HMAC signing keys",
+        "tags": [
+          "Edge"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/signing-keys/{kid}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Signing key"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Read edge HMAC signing key metadata",
+        "tags": [
+          "Edge"
+        ]
+      },
+      "patch": {
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Update edge HMAC signing key metadata",
+        "tags": [
+          "Edge"
+        ]
+      },
+      "put": {
+        "responses": {
+          "200": {
+            "description": "Upserted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Upsert edge HMAC signing key (IaC)",
+        "tags": [
+          "Edge"
+        ]
+      }
+    },
+    "/api/v1/projects/{project}/signing-keys/{kid}/revoke": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Revoked"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "RFC 9457 Problem Details"
+          }
+        },
+        "summary": "Revoke edge HMAC signing key",
         "tags": [
           "Edge"
         ]
@@ -2332,7 +2602,7 @@
             "description": "RFC 9457 Problem Details"
           }
         },
-        "summary": "Derived UX diagnostics: form analytics, third-party script tax, dead elements, hydration mismatches",
+        "summary": "Derived UX diagnostics: form analytics, third-party script tax, dead elements, hydration mismatches, and Responsive Ergonomics",
         "tags": [
           "Debugging"
         ]
@@ -2521,7 +2791,7 @@
             "description": "JSON-RPC 2.0 response"
           }
         },
-        "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (14 debugging & analytics tools)",
+        "summary": "Streamable HTTP MCP JSON-RPC 2.0 server (37 debugging, analytics, AI, and workspace tools)",
         "tags": [
           "MCP"
         ]
