@@ -1,8 +1,8 @@
 # Turmeric
 
-**Self-hosted, multi-tenant product analytics, session intelligence, and AI frontend debugging in Rust — zero-touch capture through your edge proxy, unsampled encrypted replay, a single ClickHouse query compiler joined directly to backend OpenTelemetry traces, a 14-tool MCP server, and an OpenTofu provider.**
+**Self-hosted, multi-tenant product analytics, session intelligence, and AI frontend debugging in a single Rust binary — zero-touch capture through your edge proxy, unsampled encrypted replay, automatic Responsive Ergonomics, a ClickHouse query compiler joined directly to backend OpenTelemetry traces, a 37-tool MCP server, and an OpenTofu provider.**
 
-Put Turmeric in front of any React, Svelte, Vue, or server-rendered web app behind Caddy and you get autocapture, frustration signals, Core Web Vitals & LoAF, console logs, symbolicated frontend errors, same-origin network capture with W3C `traceparent` propagation, and unsampled `rrweb` session replay — **without adding a single line of code to the app**.
+Put Turmeric in front of any React, Svelte, Vue, or server-rendered web app behind Caddy and you get any-element autocapture, 12 off-main-thread frustration signals, automatic mobile Responsive Ergonomics detection, Core Web Vitals attribution & LoAF, console logs, symbolicated frontend errors, same-origin network capture (with bodies and W3C `traceparent` propagation), and unsampled `rrweb` session replay — **without adding a single line of code to the app**.
 
 ```caddyfile
 app.example.com {
@@ -22,24 +22,42 @@ app.example.com {
 }
 ```
 
-The Caddy module streams the SDK bootstrap into `<head>`, reads authenticated identity from your auth proxy headers, mints short-lived session-bound HMAC ingest tokens, handles consent and CSP nonces/hashes, proxies `/_turmeric/*` same-origin, and fails open on any error so your app never notices if analytics is down.
-
-> **Status:** Complete (`1.0`). Every phase of [`docs/spec.md`](docs/spec.md) is implemented and verified — zero-touch Caddy capture, browser SDK, encrypted replay, server-side sourcemap symbolication, multi-tenant Postgres control plane, ClickHouse native tenant isolation, M5 query compiler, derived session intelligence (`turmeric-derive`), 14-tool Streamable HTTP MCP server (`/mcp`), 9-tab Exploration UI v1 + OIDC SSO, AI scanners/scouts with PII output gate, OpenAPI 3.1 (`spec/openapi.json`), Go OpenTofu provider (`terraform-provider-turmeric`), and Grafana operations dashboard.
+The Caddy module streams the hashed, SRI-verified SDK bootstrap into `<head>`, inherits authenticated identity from your `forward_auth` headers (never trusting client-claimed user IDs), stamps the release, mirrors `<meta name="traceparent">`, sets `Document-Policy: js-profiling`, mints short-lived session-bound HMAC ingest tokens, enforces cookieless pre-consent & CSP nonces/hashes, proxies `/_turmeric/*` same-origin, and fails open on any error so your app never notices if analytics is down.
 
 ---
 
-## Why Turmeric
+## Why Turmeric: How It Compares
 
-Most self-hosted product analytics tools force a trade-off: either a toy counter with no replay/debugging depth, or a sprawling ~10-service stack whose SSO, access controls, and enterprise features stay locked behind a cloud tier.
+Most analytics and RUM tools force you to choose between a shallow counter, a SaaS bill with enterprise-gated basics, or a 10-service open-source stack whose SSO, RBAC, and multi-tenancy are Cloud-only. **No existing product combines zero-touch edge capture, deep replay + RUM + backend OTel trace join, retroactive product analytics, AI debugging over MCP, and production multi-tenant self-hosting.**
 
-Turmeric takes a different path:
+Every cell below is synthesized from primary-source research across 20+ tools in [`docs/research/README.md`](docs/research/README.md) and [`docs/research/gaps/README.md`](docs/research/gaps/README.md):
 
-- **Zero-touch capture and identity at the edge.** A thin Go Caddy module (`edge/caddy`) injects the browser SDK, inherits authenticated identity from `forward_auth` headers (never trusting client-claimed user IDs), and propagates `traceparent` so a frustrated click or JS exception joins straight to backend spans in `otel.otel_traces`.
-- **Built for AI-assisted frontend debugging.** Every captured session compiles into a compact, citeable **AI Session Dossier**, a **Click-to-Root-Cause causal chain** (frustrated click -> failing fetch/XHR -> backend OTel span -> JS exception), and a portable **Repro Bundle** (HAR 1.2 + DOM actions + symbolicated stacks + Web Vitals + backend traces) — all queryable directly by coding agents over Streamable HTTP MCP at `POST /mcp`.
-- **Unsampled by default, bounded by design.** Every session records events, frustration signals, Web Vitals/LoAF, console/errors, network, and `rrweb` replay. Cost is controlled with content-addressed asset deduplication, ZSTD compression, per-project TTLs, and an ordered quota degradation ladder (`replay -> bodies -> console -> events`) rather than blind sampling.
-- **Privacy and encryption baked into the wire format.** A non-overridable header, URL, and body PII redaction floor runs identically in both TypeScript and Rust (enforced by shared test vectors). Replay chunks are envelope-encrypted with per-session keys — shredding a session key makes its replay immediately unreadable. AI scanner outputs pass through a strict server-side PII output gate.
-- **Database-enforced multi-tenancy.** Tenant isolation does not rely on application-layer `WHERE` clauses. `turmeric-chaccess` provisions per-project and per-access-policy ClickHouse users with native row policies, withheld column grants, and hidden JSON key sanitization, backed by a versioned reader manifest reloaded live.
-- **One query compiler for every surface.** `turmeric-query` compiles a typed JSON insight spec (`spec/insight.schema.json`) into guarded ClickHouse SQL for Trends, Funnels, Retention, Stickiness, Lifecycle, and Paths — with retroactive virtual events, property rules, lookup tables, formulas, breakdowns, and read-time identity resolution. The UI, API, alerts, and MCP agents all read the exact same numbers.
+| Capability | **Turmeric** | **PostHog** | **FullStory** | **LogRocket** | **Datadog RUM** | **Sentry** | **OpenReplay** | **Clarity** |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Zero-touch edge injection + proxy-header identity** | **Yes** (`edge/caddy`, `forward_auth` identity) | No (snippet + `identify()`) | No (snippet + `identify()`) | No (snippet + `identify()`) | Partial (proxy module, no auth identity) | No (SDK + `setUser()`) | No (snippet + `setUserID()`) | No (snippet + `identify()`) |
+| **Any-element autocapture & retroactive events** | **Yes** (all elements, query-time virtual events) | Partial (interactive tag allowlist) | Yes | Partial | Partial (click labels) | No | Partial | Partial |
+| **Frustration & mobile Responsive Ergonomics** | **Yes** (12 signals + 6 responsive checks) | Partial | Yes (no responsive checks) | Yes (no responsive checks) | Yes (no responsive checks) | Partial | Yes (no responsive checks) | Partial |
+| **Unsampled DOM replay + default network bodies** | **Yes** (encrypted, deduped, bodies on by default) | Partial (bodies opt-in) | Partial (bodies opt-in) | Yes (bodies on by default) | Partial (bodies opt-in) | Partial (bodies opt-in) | Partial (bodies opt-in) | No bodies (30d replay) |
+| **Web Vitals attribution, LoAF & JS profiling** | **Yes** (attribution, LoAF, `Document-Policy`) | Partial (headline vitals) | Partial | Yes | Yes | Partial | Partial | Partial |
+| **W3C `traceparent` → backend OTel traces** | **Yes** (same-origin default → `otel.otel_traces`) | Partial | No | Partial | Yes | Yes (`sentry-trace`) | Partial | No |
+| **Product analytics (Funnels, Retention, Paths) + SQL** | **Yes** (single ClickHouse compiler + raw SQL) | Yes (Cloud; reduced in OSS) | Yes (SQL `$`) | Yes (SQL partial) | `$` / Partial | No | Partial | Partial / No SQL |
+| **AI debugging & coding-agent MCP** | **Yes** (37-tool MCP, Dossiers, Repro Bundles, Scanners) | Yes (Cloud) | `$` | `$` | Yes | Yes | No | Yes (summaries) |
+| **Production multi-tenant self-host (SSO, RBAC, audit)** | **Yes** (1 Rust binary, `<100 MiB`/role, ClickHouse row policies) | Hobby MIT only (single box, ~10 services, no SSO/RBAC) | No (SaaS only) | `$` (enterprise on-prem) | No (SaaS only) | Yes (FSL, heavy stack) | Yes (AGPL) | No (SaaS only) |
+| **Declarative IaC provider** | **Yes** (OpenTofu provider, `If-Match` ETags, `managed_by`) | Partial | No | No | Yes | Partial | No | No |
+
+> **What Turmeric deliberately leaves out:** feature flags, A/B experiments, in-app surveys/tours, warehouse/CDP reverse ETL, revenue/ad attribution, mobile/server SDKs, and general log/metric/LLM observability. Keeping separate products out of scope is what lets Turmeric deliver full web session intelligence + product analytics in a single `< 100 MiB` Rust binary instead of a 10-service monolith.
+
+---
+
+## What Makes Turmeric Different
+
+- **Zero-touch capture and cryptographic identity at the edge.** `edge/caddy` injects the browser SDK (`~16.7 KiB` gzipped startup), derives authenticated identity directly from `forward_auth` headers, mints short-lived session-bound `tmt1.` HMAC tokens, injects `<meta name="traceparent">` so frontend clicks and JS exceptions join straight to backend spans in `otel.otel_traces`, and emits `Document-Policy: js-profiling` — all with fail-open guarantees.
+- **Built for AI-assisted frontend debugging — not just charts.** Every captured session compiles into a compact, citeable **AI Session Dossier**, a **Click-to-Root-Cause causal chain** (frustrated click → failing fetch/XHR → backend OTel error span → symbolicated JS exception), and a portable **Repro Bundle** (HAR 1.2 + ordered DOM actions + symbolicated stacks + Web Vitals + backend traces). Coding agents can also decrypt and inspect `rrweb` replays directly via `inspect_replay` (`summary`, `timeline`, or semantic `dom_snapshot`) over the **37-tool Streamable HTTP MCP server** at `POST /mcp`.
+- **Automatic UX & Responsive Ergonomics detection.** Beyond 12 off-main-thread frustration signals (`$rageclick`, `$dead_click`, `$slow_click`, `$error_click`, `$api_error_click`, `$mouse_thrash`, `$excessive_scroll`, `$hover_thrash`, `$field_thrash`, `$zero_click_page`, `$inactivity`, `$back_and_forth`), the SDK automatically detects mobile and narrow-viewport layout defects — `horizontal_overflow`, `chrome_crowding` (sticky/fixed bars eating viewport), `small_tap_target` (`<36px`), `crowded_tap_targets` (`<6px` gap), `pinch_zoom` (`>=1.25x`), `input_auto_zoom` (`<16px` focused inputs), and `keyboard_occlusion` — surfacing them in `ux_diagnostics`, Session Dossiers, MCP, and the UI.
+- **Unsampled by default, bounded by design.** Every session records events, frustration, Responsive Ergonomics, Web Vitals/LoAF, console/errors, same-origin network headers/bodies, and `rrweb` replay (with idle-pause capture, sanitized canvas frames, and cross-origin iframe support). Storage stays bounded via content-addressed asset deduplication, ZSTD compression, per-project TTLs, and an ordered quota degradation ladder (`replay → bodies → console → events`) rather than blind sampling.
+- **Privacy & encryption baked into the wire format.** A non-overridable header, URL, and body PII redaction floor runs identically in TypeScript and Rust (enforced by shared test vectors in `spec/redaction-vectors.json`). Replay chunks are envelope-encrypted with per-session keys so crypto-shredding via the Erasure API makes a session immediately unreadable. AI scanner outputs pass through a strict server-side PII output gate.
+- **Database-enforced multi-tenancy & modern auth.** Tenant and access-policy isolation does not rely on application-layer `WHERE` clauses. `turmeric-chaccess` provisions per-project and per-access-policy ClickHouse users with native row policies, withheld column grants, and materialized JSON-key sanitizers, backed by a versioned reader manifest reloaded live without restarts. Auth supports scoped API tokens, **OIDC PKCE browser SSO**, and **OIDC / workload Bearer JWT verification** (asymmetric-only `RS*`/`PS*`/`ES*`/`EdDSA` with cached JWKS discovery, multi-org principals, per-agent workload grants, and `catalog_only` MCP federation accounts).
+- **One query compiler for every surface.** `turmeric-query` compiles a typed JSON insight spec (`spec/insight.schema.json`) into guarded ClickHouse SQL for **Trends, Funnels, Retention, Stickiness, Lifecycle, and Paths** — with retroactive virtual events, property rules, lookup tables, endpoint patterns, bot/AI-agent taxonomy, formulas, breakdowns, and read-time identity resolution. The UI, REST API, Alerts, and MCP agents always compute the exact same numbers.
 
 ---
 
@@ -47,24 +65,24 @@ Turmeric takes a different path:
 
 ```mermaid
 flowchart TB
-  subgraph Client["Any Web App (React, Svelte, SSR, 3rd-party)"]
-    SDK["@turmeric/browser SDK\n(autocapture, frustration worker, vitals,\nfetch/XHR + traceparent, errors, rrweb)"]
+  subgraph Client["Any Web App (React, Svelte, Vue, SSR, 3rd-party)"]
+    SDK["@turmeric/browser SDK (~16.7 KiB gz)\n(autocapture, 12 frustration + 6 responsive checks,\nWeb Vitals + LoAF, fetch/XHR + traceparent, errors, lazy rrweb)"]
   end
 
   subgraph Edge["Edge Proxy (Caddy)"]
-    CADDY["edge/caddy module\n(HTML head injection, forward_auth identity,\nHMAC token minting, CSP & consent, fail-open)"]
+    CADDY["edge/caddy module\n(streaming <head> injection, forward_auth identity,\nHMAC tokens, SRI + CSP, consent, js-profiling, fail-open)"]
   end
 
   subgraph Core["Turmeric Single Rust Binary (bins/turmeric)"]
     INGEST["turmeric ingest\n(token verify, redaction floor, quota ladder)"]
     WORKER["turmeric worker\n(JetStream consumer, sourcemap symbolication,\nreplay envelope encryption & asset dedupe)"]
-    API["turmeric api\n(M5 Insights, ClickHouse SQL, Debug & Derive,\nMCP /mcp, AI Scanners, OIDC, Embedded UI /app)"]
+    API["turmeric api\n(M5 Insights, ClickHouse SQL, Debug & Derive,\n37-tool MCP /mcp, AI Scanners, OIDC/JWT, Embedded UI /app)"]
   end
 
   subgraph Data["Data & Observability"]
-    NATS["NATS JetStream (R3)"]
+    NATS["NATS JetStream (R3, mTLS)"]
     CH["ClickHouse\n(turmeric.* + otel.otel_traces)"]
-    PG["PostgreSQL 17\n(control plane, workspace, OIDC, AI)"]
+    PG["PostgreSQL 17\n(control plane, RBAC, workspace, AI, OCSF audit)"]
     S3["S3 Object Storage\n(encrypted replay, deduped assets, sourcemaps)"]
   end
 
@@ -82,9 +100,9 @@ flowchart TB
 
 ---
 
-## AI Frontend Debugging & MCP Server (`/mcp`)
+## AI Frontend Debugging & 37-Tool MCP Server (`/mcp`)
 
-Point Claude Code, Cursor, Antigravity, or any MCP-compatible agent at `POST https://turmeric.example.com/mcp` with a scoped Bearer token:
+Point Claude Code, Cursor, Antigravity, or any MCP-compatible agent or federation gateway at `POST https://turmeric.example.com/mcp` using either a scoped API token or an OIDC / workload Bearer JWT:
 
 ```json
 {
@@ -99,46 +117,39 @@ Point Claude Code, Cursor, Antigravity, or any MCP-compatible agent at `POST htt
 }
 ```
 
-### Curated MCP Tools (14)
+Every tool carries explicit MCP read-only / mutation annotations, enforces org/project RBAC + ClickHouse row policies, and logs MCP-originated actions in the OCSF audit trail:
 
-| Tool | Purpose |
-| --- | --- |
-| `list_projects` | Discover organizations and projects accessible to the token |
-| `find_sessions` | Filter sessions by frustration score, notability, errors, replay, URL, or user |
-| `session_dossier` | Generate a compact, citeable chronological Markdown & structured timeline for a session |
-| `root_cause` | Correlate frustrated clicks -> failing network calls -> backend `otel.otel_traces` spans -> JS exceptions |
-| `repro_bundle` | Export a portable bug bundle (`spec/repro-bundle.schema.json`) with HAR 1.2, DOM actions, symbolicated errors, vitals, and traces |
-| `list_errors` | List grouped frontend errors and console failures ranked by occurrences and affected sessions |
-| `error_issue` | Inspect symbolicated stack frames, release history, and sample occurrences for an error fingerprint |
-| `get_trace` | Fetch tenant-verified backend OpenTelemetry waterfall spans from `otel.otel_traces` |
-| `patterns` | Cluster error messages, console logs, or failed API endpoints into Drain3 templates |
-| `ux_diagnostics` | Surface form abandonment, third-party script latency tax, dead/frustrating UI elements, and React/Svelte SSR hydration mismatches |
-| `compare_windows` | Release Guard before/after comparison (crash-free rate, frustration, Web Vitals P75, new & spiking error fingerprints) |
-| `query_insight` | Run any M5 structured insight (Trends, Funnels, Retention, Stickiness, Lifecycle, Paths) |
-| `raw_sql` | Execute read-only ClickHouse SQL against the project's row-policy-isolated reader |
-| `describe_schema` | Inspect Turmeric's ClickHouse tables, columns, and aggregation combinators |
+| Domain | Tools | Capabilities |
+| --- | --- | --- |
+| **Discovery & Ops Health (7)** | `list_orgs`, `list_projects`, `get_project`, `project_usage`, `list_warnings`, `list_sourcemaps`, `list_audit` | Multi-org discovery, project/remote-SDK config, daily metered usage, ingestion/quota warnings, sourcemap coverage, OCSF audit log |
+| **Session Intelligence, Replay & Debugging (12)** | `find_sessions`, `get_session`, `session_dossier`, `inspect_replay`, `list_errors`, `error_issue`, `root_cause`, `repro_bundle`, `get_trace`, `patterns`, `ux_diagnostics`, `compare_windows` | Frustration/notability search, chronological AI dossiers, safe decrypted `rrweb` inspection (`summary` / `timeline` / semantic `dom_snapshot` + random-access `chunk_seq`), symbolicated error issues, click-to-root-cause chains, HAR 1.2 repro bundles, tenant-verified `otel.otel_traces` waterfalls, Drain3 clustering, form/3P-tax/hydration/Responsive Ergonomics diagnostics, Release Guard comparisons |
+| **Product & Web Analytics, People & SQL (8)** | `web_analytics`, `heatmaps`, `list_people`, `get_person`, `list_events`, `query_insight`, `raw_sql`, `describe_schema` | Traffic + bot/AI-agent breakdown + Web Vitals P75/P95, click/rage/dead/scroll heatmaps, merged user profiles, raw event cursor search, M5 structured insights, row-policy-isolated ClickHouse SQL |
+| **AI Watch, Investigator & Scanners (5)** | `ai_watch`, `ai_investigate`, `list_scanners`, `manage_scanner`, `run_scanner` | Prioritized "What to Watch" triage feed, evidence-grounded NL investigation with citations, CRUD/rating/execution of budget-capped AI scanners & scouts |
+| **Workspace Objects & Retroactive Definitions (5)** | `list_workspace_objects`, `save_workspace_object`, `simulate_alert`, `list_definitions`, `put_definition` | Saved insights, dashboards, deploy/incident annotations, cohorts, threshold alerts + 7-day dry-run simulation, and query-time `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns` (with `dry_run` + `If-Match` ETags) |
 
 ---
 
-## Exploration UI v1 (`/app`)
+## Embedded Exploration UI (`/app`)
 
-Turmeric embeds its full SvelteKit 5 + Tailwind v4 + ECharts 6 static SPA directly into the Rust binary via `rust-embed`, supporting both **OIDC PKCE SSO** (`/auth/login`) and **Bearer API token** authentication:
+Turmeric embeds its SvelteKit 5 + Bits UI (Radix) + Tailwind v4 + ECharts 6 static SPA directly into the Rust binary via `rust-embed`, with light/dark/system themes, deep-linkable routes (`/sessions/[id]`, `/errors/[fingerprint]`, `/people/[id]`), **OIDC PKCE SSO** (`/auth/login`), and Bearer token sign-in:
 
-1. **Sessions & Replay** — Frustration/notability queue, AI Session Dossier, Click-to-Root-Cause chain, decrypted `rrweb` NDJSON timeline scrubber, synced Network + Errors + OTel Trace tabs, and 1-click Repro Bundle JSON download.
-2. **Errors & Patterns** — Fingerprinted Errors Inbox with symbolicated stacks alongside Drain3 clustered log/error/network templates.
-3. **AI Hub** — Natural-language AI Frontend Investigator, copy-paste MCP config snippet, prioritized **"What to Watch"** triage feed, and configurable **AI Scanners & Scouts** (LiteLLM/OpenAI-compatible `direct`, `daimyo`, or deterministic fallback, PII output gate, Good/Bad calibration).
-4. **Insights Studio** — Visual M5 query builder for Trends, Funnels, Retention, Stickiness, Lifecycle, and Paths with ECharts visualization and Saved Insights library.
-5. **SQL Editor** — Read-only ClickHouse SQL workbench with one-click debugging templates and CSV export.
-6. **Web Analytics & Heatmaps** — Traffic KPIs, top routes, referrers, Core Web Vitals P75/P95 (LCP/INP/CLS/TTFB), click hotspots, and scroll-depth distribution.
-7. **People** — Identified user directory with profile properties and full session history.
-8. **Dashboards & Alerts** — Multi-panel Dashboards, release/incident Annotations, and threshold Alerts with historical simulation.
-9. **Live & Release Guard** — Live event stream, Ingestion Warnings monitor, and before/after Release Comparison.
+1. **Sessions & Replay** (`/sessions`) — Frustration/notability queue, human-readable AI Session Dossier, Click-to-Root-Cause chain, interactive decrypted `rrweb` player (`ReplayPlayer`), poll-grouped & failure-prioritized Network + Errors + OTel Trace tabs, and 1-click HAR 1.2 Repro Bundle export.
+2. **Errors & Patterns** (`/errors`) — Fingerprinted Errors Inbox with symbolicated stacks, Drain3 clustered error/console/network templates, and Responsive Ergonomics / UX Diagnostics tables.
+3. **AI Hub** (`/ai`) — Evidence-grounded AI Frontend Investigator, copy-paste MCP setup, prioritized **"What to Watch"** feed, and **AI Scanners & Scouts** (`direct` LiteLLM/OpenAI-compatible, `daimyo`, or deterministic fallback, server-side PII output gate, and calibration ratings).
+4. **Insights Studio** (`/insights`) — Visual M5 query builder for Trends, Funnels, Retention, Stickiness, Lifecycle, and Paths with ECharts visualization and Saved Insights library.
+5. **SQL Editor** (`/sql`) — Read-only ClickHouse SQL workbench under the tenant's row-policy reader with debugging templates and CSV export.
+6. **Web Analytics & Heatmaps** (`/web`) — Traffic KPIs, bot/AI-agent breakdown, top routes, referrers, Core Web Vitals P75/P95 (LCP/INP/CLS/TTFB), click/frustration hotspots, and scroll-depth distribution.
+7. **People** (`/people`) — Identified user directory with merged profile properties and 30-day session history.
+8. **Dashboards & Alerts** (`/dashboards`) — Multi-panel Dashboards, deploy/incident Annotations, Cohorts, and threshold Alerts with 7-day historical simulation.
+9. **Live & Release Guard** (`/live`) — Live event stream, Ingestion Warnings monitor, and before/after Release Guard comparison.
 
 ---
 
 ## Infrastructure as Code (`terraform-provider-turmeric`) & OpenAPI 3.1
 
-Every control-plane and workspace resource supports idempotent `PUT`, `If-Match` ETag optimistic concurrency, `managed_by` ownership tracking, and RFC 9457 Problem Details errors. The live OpenAPI 3.1.0 contract is served at `GET /api/v1/openapi.json` and drift-checked against [`spec/openapi.json`](spec/openapi.json).
+Every control-plane and workspace resource supports idempotent `PUT`, `If-Match` ETag optimistic concurrency (`428` on missing precondition), `managed_by` ownership tracking (so IaC never clobbers UI-created resources without an explicit prune), and RFC 9457 Problem Details errors. The live OpenAPI 3.1.0 contract is served at `GET /api/v1/openapi.json` and drift-checked in CI against [`spec/openapi.json`](spec/openapi.json).
+
+`terraform-provider-turmeric` manages 7 resources (`turmeric_project`, `turmeric_definition`, `turmeric_member`, `turmeric_api_token`, `turmeric_edge_credential`, `turmeric_alert`, `turmeric_scanner`) and 2 data sources (`turmeric_project`, `turmeric_event_schema`):
 
 ```hcl
 provider "turmeric" {
@@ -178,6 +189,21 @@ resource "turmeric_scanner" "checkout_friction" {
 
 ---
 
+## Engineering Budgets & Invariants
+
+Turmeric enforces explicit operational budgets and cross-language invariants in CI ([`e2e/budgets.json`](e2e/budgets.json), [`sdk/browser/size-cap.json`](sdk/browser/size-cap.json), [`docs/spec.md`](docs/spec.md) §23):
+
+| Budget / Invariant | Verified Target / Cap |
+| --- | --- |
+| **Idle memory per role** | `< 100 MiB` RSS each for `ingest`, `worker`, and `api` |
+| **Ingest p99 latency** | `< 250 ms` across 200 concurrent batches (100 events + mapped error each) with JetStream R3 `PubAck` |
+| **SDK startup bundle** | `~16.7 KiB` gzipped injected entry (`< 18.4 KiB` cap; ESM `< 19.5 KiB`); lazy `rrweb` recorder + gzip worker `< 75 KiB` cap |
+| **Worker symbolication bounds** | Max 8 map fetches, 8 map parses (`<= 16 MiB` each), and `512 KiB` symbolicated output per batch |
+| **Cross-language contract drift** | Rust, Go, and TypeScript validate against the same JSON schemas (`openapi.json`, `insight.schema.json`, `repro-bundle.schema.json`, `wire.schema.json`) and shared token/redaction/remote-config test vectors in CI |
+| **Packaging & operations** | Single multi-role container image, published OCI Helm chart (`0.1.0-g<sha>`) with NATS JetStream mTLS support, `rust-otel-kit` self-telemetry, and Grafana operations dashboard |
+
+---
+
 ## Repository Layout
 
 ### Rust Workspace (`bins/` & `crates/`)
@@ -187,44 +213,30 @@ resource "turmeric_scanner" "checkout_friction" {
 | `bins/turmeric` | Single multi-role binary (`ingest`, `worker`, `api`, `migrate`, `bootstrap`, `clickhouse-sync`) |
 | `crates/turmeric-protocol` | Wire schema (`spec/wire.schema.json`), shared PII redaction floor, channel validation |
 | `crates/turmeric-token` | Short-lived HMAC-SHA256 session-bound ingest tokens (`tmt1.`) |
-| `crates/turmeric-ingest` | High-throughput `/_turmeric/e` HTTP ingest, quota degradation ladder, NATS R3 publish |
-| `crates/turmeric-store` | ClickHouse schema migrations, JetStream batch writer, replay encryption & asset dedupe |
+| `crates/turmeric-ingest` | High-throughput `/_turmeric/e` HTTP ingest, streaming quota evidence & degradation ladder, NATS R3 publish |
+| `crates/turmeric-store` | ClickHouse schema migrations, JetStream batch writer, replay envelope encryption, index reconciliation & asset dedupe |
 | `crates/turmeric-symbolicate` | Bounded server-side sourcemap fetcher, cache, and stack frame symbolicator |
-| `crates/turmeric-control` | PostgreSQL 17 control plane, RBAC, scoped tokens, OCSF audit, IaC ETags, workspace & AI tables |
-| `crates/turmeric-chaccess` | Native ClickHouse per-project & per-access-policy row-policy/grant reconciler |
+| `crates/turmeric-control` | PostgreSQL 17 control plane, multi-org RBAC, scoped tokens, access policies, OCSF audit, IaC ETags, workspace & AI tables |
+| `crates/turmeric-chaccess` | Native ClickHouse per-project & per-access-policy row-policy, column grant, and JSON-key sanitizer reconciler |
 | `crates/turmeric-query` | Typed M5 insight spec (`spec/insight.schema.json`) & ClickHouse SQL compiler |
-| `crates/turmeric-derive` | Deterministic Session Dossier, Repro Bundle (HAR 1.2), Root Cause, Drain3 Patterns, Release Guard, UX Diagnostics |
-| `crates/turmeric-api` | REST API, Debug APIs, Streamable HTTP MCP (`/mcp`), OpenAPI 3.1, AI Scanners, OIDC, embedded UI |
+| `crates/turmeric-derive` | Deterministic Session Dossier, Repro Bundle (HAR 1.2), Root Cause, Drain3 Patterns, Release Guard, UX & Responsive Ergonomics Diagnostics |
+| `crates/turmeric-api` | REST API, Debug APIs, 37-tool Streamable HTTP MCP (`/mcp`), OIDC & workload Bearer JWT auth, OpenAPI 3.1, AI Scanners, embedded UI |
 | `crates/turmeric-objects` | S3-compatible object store abstraction with envelope encryption |
-| `crates/turmeric-telemetry` | OpenTelemetry traces & `turmeric.*` metrics |
+| `crates/turmeric-telemetry` | OpenTelemetry lifecycle, HTTP spans, and NATS trace propagation (`rust-otel-kit`) |
 
 ### Edge, SDK, UI, IaC & Deployment
 
 | Path | Description |
 | --- | --- |
-| `sdk/browser/` | TypeScript browser SDK (`@turmeric/browser`): autocapture, frustration Web Worker, Web Vitals + LoAF, fetch/XHR + `traceparent`, console/errors, lazy `rrweb` recorder, gzip worker, IndexedDB outbox |
-| `edge/caddy/` | Go Caddy module (`http.handlers.turmeric`): streaming `<head>` injection, CSP nonce/hash rewriting, consent, `/_turmeric/renew`, `/_turmeric/*` proxy, fail-open guarantees |
-| `ui/` | Embedded SvelteKit 5 + Tailwind v4 + ECharts 6 Exploration UI v1 served at `/app` |
+| `sdk/browser/` | TypeScript browser SDK (`@turmeric/browser`): autocapture, 12 frustration + 6 Responsive Ergonomics checks, Web Vitals + LoAF, fetch/XHR + `traceparent`, console/errors, idle-pause, lazy `rrweb` recorder, gzip worker, IndexedDB outbox |
+| `edge/caddy/` | Go Caddy module (`http.handlers.turmeric`): streaming `<head>` injection, SRI + CSP nonce/hash rewriting, `forward_auth` identity, consent, `Document-Policy: js-profiling`, `/_turmeric/renew`, `/_turmeric/*` proxy, fail-open guarantees |
+| `ui/` | Embedded SvelteKit 5 + Bits UI + Tailwind v4 + ECharts 6 Exploration UI served at `/app` |
 | `terraform-provider-turmeric/` | Go OpenTofu/Terraform provider (`terraform-plugin-framework`) for projects, members, tokens, edge credentials, definitions, alerts, scanners, and data sources |
 | `schema/` | ClickHouse SQL schema (`events`, `sessions`, `network`, `errors`, `vitals`, `replay_index`, `person_distinct_id`, `definitions`, `usage`, `ingestion_warnings`) |
-| `spec/` | Cross-language JSON schemas & test vectors (`openapi.json`, `wire.schema.json`, `insight.schema.json`, `repro-bundle.schema.json`, `token-vectors.json`, `redaction-vectors.json`, etc.) |
-| `deploy/helm/turmeric/` | Production Helm chart with NATS 2.11 JetStream subchart, pre-upgrade migration hook, and render tests |
+| `spec/` | Cross-language JSON schemas & test vectors (`openapi.json`, `wire.schema.json`, `insight.schema.json`, `repro-bundle.schema.json`, `token-vectors.json`, `redaction-vectors.json`, `remote-config-vectors.json`) |
+| `deploy/helm/turmeric/` | Production OCI Helm chart with NATS 2.11 JetStream subchart (mTLS), OIDC secrets, pre-upgrade migration hook, and render tests |
 | `deploy/grafana/turmeric-operations.json` | Production Grafana operations dashboard for ingest, NATS lag, ClickHouse inserts/queries, replay dedupe, and cache hit rates |
 | `e2e/` | Playwright end-to-end suite through real `xcaddy`-built Caddy, ingest, NATS, worker, ClickHouse, Postgres, S3, and API |
-
----
-
-## Engineering Budgets & Invariants
-
-Turmeric enforces explicit operational budgets in CI (`e2e/budgets.json`, `docs/spec.md` §23):
-
-| Budget | Target / Cap |
-| --- | --- |
-| Idle memory per role | `< 100 MiB` RSS each for `ingest`, `worker`, and `api` |
-| Ingest p99 latency | `< 250 ms` across 200 concurrent batches (100 events + mapped error each) with JetStream R3 `PubAck` |
-| SDK core bundle | Gzipped core size cap verified in CI; `rrweb` recorder is lazy-loaded |
-| Worker symbolication bounds | Max 8 map fetches, 8 map parses (<= 16 MiB each), and 512 KiB symbolicated output per batch |
-| Cross-language contract drift | Rust, Go, and TypeScript all execute the same JSON schemas (`openapi.json`, `insight.schema.json`, `repro-bundle.schema.json`, `wire.schema.json`) and token/redaction vectors in CI |
 
 ---
 
@@ -252,20 +264,10 @@ cd .. && helm lint deploy/helm/turmeric
 
 ---
 
-## Roadmap (100% Complete)
-
-- [x] **M1 — End-to-end event pipeline:** Wire contract, HMAC tokens, Rust `ingest`/`worker`/`api`, ClickHouse schema, NATS JetStream, browser SDK autocapture, embedded UI shell, Playwright E2E.
-- [x] **M2 — Zero-touch Edge & Packaging:** Go Caddy module (streaming HTML injection, auth-header identity, consent, CSP, `/_turmeric/renew`, fail-open), embedded hashed SDK serving, Helm chart + NATS subchart.
-- [x] **M3 — Deep Capture, Replay & Budgets:** Network + `traceparent`, Web Vitals/LoAF/profiling, frustration Web Worker, console/errors, server-side sourcemap symbolication, envelope-encrypted `rrweb` replay with content-addressed asset dedupe, runtime & storage budgets.
-- [x] **M4 — Multi-Tenancy, Control Plane & Quotas:** Postgres control plane (`turmeric-control`), scoped API tokens, OCSF audit log, ClickHouse per-project row-policy isolation (`turmeric-chaccess`), quota engine & degradation ladder, metering API, M4 security audit.
-- [x] **M5 — Query Engine, Identity, Access Policies & IaC API:** Insight spec contract, read-time identity, Trends, Funnels (core, strict, repeated-step), Retention, Stickiness, Lifecycle, Paths, retroactive definitions, materialized property columns, sampling, async query job queue, query result cache, raw ClickHouse SQL endpoint, bot taxonomy & test-account filtering, secured `ReadCapability` (`Access-04`), IaC ETag/`If-Match` rules, Erasure API.
-- [x] **M6 — AI Frontend Debugging Core & MCP Server:** `turmeric-derive` (AI Session Dossier, Repro Bundle + HAR 1.2, Click-to-Root-Cause chain, Drain3 Patterns, Release Guard, UX Diagnostics), 15 Debug Read APIs with tenant-verified `otel.otel_traces` join, 14-tool Streamable HTTP MCP server at `POST /mcp`.
-- [x] **M7 — Exploration UI v1, AI Hub, OpenTofu Provider & Ops:** 9-tab SvelteKit 5 + ECharts 6 Exploration UI, OIDC PKCE browser sessions, Saved Insights / Dashboards / Annotations / Cohorts / Alerts + historical simulation, AI Scanners & Scouts with PII output gate & calibration, OpenAPI 3.1 (`spec/openapi.json`), Go OpenTofu provider (`terraform-provider-turmeric`), Grafana operations dashboard (`deploy/grafana/turmeric-operations.json`).
-
----
-
 ## Documentation
 
+- [`docs/research/README.md`](docs/research/README.md) — Primary-source landscape matrix across 20+ product analytics, replay, RUM, OSS, and collection tools
+- [`docs/research/gaps/README.md`](docs/research/gaps/README.md) — Full competitor gap sweep & PostHog surface comparison
 - [`docs/spec.md`](docs/spec.md) — Authoritative design specification
 - [`docs/decisions.md`](docs/decisions.md) — Architectural decision log (decisions 1–25)
 - [`docs/security/m4-security-audit.md`](docs/security/m4-security-audit.md) — Whole-repository M4 security audit report
@@ -273,4 +275,4 @@ cd .. && helm lint deploy/helm/turmeric
 - [`edge/caddy/README.md`](edge/caddy/README.md) — Caddy edge module behavior, CSP/consent rules, and directive reference
 - [`deploy/helm/turmeric/README.md`](deploy/helm/turmeric/README.md) — Helm chart values and production deployment contract
 - [`e2e/README.md`](e2e/README.md) — Running Playwright E2E and budget benchmarks
-- [`spec/`](spec/) — Cross-language JSON schemas (`openapi.json`, `insight.schema.json`, `repro-bundle.schema.json`, `wire.schema.json`) and test vectors
+- [`spec/`](spec/) — Cross-language JSON schemas and test vectors
