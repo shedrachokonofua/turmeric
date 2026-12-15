@@ -1283,6 +1283,7 @@ pub(crate) async fn inspect_session_replay(
                     full_snapshots += 1;
                     nodes.clear();
                     dom.reset(&data["node"]);
+                    dom.position(0,&serde_json::json!({"x":data["initialOffset"]["left"],"y":data["initialOffset"]["top"]}));
                     if let Some(root) = data.get("node") {
                         let mut outline = Vec::new();
                         let mut budget = max_bytes;
@@ -1371,9 +1372,10 @@ pub(crate) async fn inspect_session_replay(
                         3 => {
                             scrolls += 1;
                             let id = data.get("id").and_then(Value::as_i64).unwrap_or(0);
+                            dom.position(id, data);
                             push_timeline(serde_json::json!({
                                 "ts": ts,
-                                "kind": "scroll",
+                                "kind": if params.diff_only{"dom_scroll"}else{"scroll"},
                                 "node_id": id,
                                 "x": data.get("x").and_then(Value::as_i64),
                                 "y": data.get("y").and_then(Value::as_i64),
@@ -1396,6 +1398,7 @@ pub(crate) async fn inspect_session_replay(
                             inputs += 1;
                             let id = data.get("id").and_then(Value::as_i64).unwrap_or(0);
                             let target = nodes.get(&id);
+                            let state = dom.input(id, data);
                             let text_len = data
                                 .get("text")
                                 .and_then(Value::as_str)
@@ -1403,7 +1406,7 @@ pub(crate) async fn inspect_session_replay(
                                 .unwrap_or(0);
                             push_timeline(serde_json::json!({
                                 "ts": ts,
-                                "kind": "input",
+                                "kind": if params.diff_only{"dom_input"}else{"input"},"state":state,
                                 "node_id": id,
                                 "selector": target.map(DomNodeInfo::selector),
                                 "is_checked": data.get("isChecked").and_then(Value::as_bool),
@@ -1460,6 +1463,8 @@ pub(crate) async fn inspect_session_replay(
         out["snapshot_ts_ms"] = serde_json::json!(latest_snapshot_ts);
         out["dom_elements"] = Value::Array(latest_outline);
         out["html"] = dom.html(params, max_bytes);
+        out["scroll"] = dom.positions();
+        out["controls"] = dom.semantic();
     }
 
     out["coverage"] = serde_json::json!({"missing_snapshot":full_snapshots==0,"partial":dom.partial||!gaps.runs.is_empty()||gaps.truncated,"limited":selected_rows.len()>=params.max_chunks.unwrap_or(8).clamp(1,24)});
@@ -1467,6 +1472,8 @@ pub(crate) async fn inspect_session_replay(
     // Budget the full encoded response, including metadata and JSON escaping.
     if out.to_string().len() > max_bytes {
         out["truncated"] = true.into();
+        out["controls"] = Value::Null;
+        out["scroll"] = Value::Null;
         for field in [
             "urls",
             "dom_elements",

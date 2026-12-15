@@ -19,8 +19,8 @@ pub(super) async fn dispatch_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, Problem> {
-    if principal.client_id.as_deref() == Some("turmeric-investigator") {
-        if name != "get_evidence" {
+    if crate::agent::investigator(principal) {
+        if !crate::agent::TOOLS.contains(&name) {
             return Err(Problem::forbidden());
         }
         let project = require_project_id(&args)?;
@@ -30,7 +30,14 @@ pub(super) async fn dispatch_tool(
             .control
             .resolve_project(project, principal, Role::Viewer, Scope::EventsRead)
             .await?;
-        let grant=sqlx::query("UPDATE investigations SET calls=calls+1 WHERE id=$1 AND project_id=$2 AND session_id=$3 AND status IN ('queued','running') AND deadline>now() AND calls<12").bind(run).bind(project).bind(session).execute(state.control.pool()).await.map_err(|_|Problem::internal())?;
+        let turmeric_control::Actor::Workload(sub) = &principal.actor else {
+            return Err(Problem::forbidden());
+        };
+        let task = sub
+            .strip_prefix("task:")
+            .and_then(|v| v.rsplit('/').next())
+            .ok_or_else(Problem::forbidden)?;
+        let grant=sqlx::query("UPDATE investigations SET calls=calls+1 WHERE id=$1 AND project_id=$2 AND session_id=$3 AND status IN ('queued','running') AND deadline>now() AND calls<12 AND external_run_id=$4 AND workload_prefix||external_run_id=$5 AND runtime_kind='daimyo'").bind(run).bind(project).bind(session).bind(task).bind(sub).execute(state.control.pool()).await.map_err(|_|Problem::internal())?;
         if grant.rows_affected() == 0 {
             return Err(Problem::forbidden());
         }
@@ -207,12 +214,57 @@ pub(super) async fn dispatch_tool(
             let b = debug::load_session_bundle(state, principal, id, &sid).await?;
             if name == "inspect_interaction" {
                 let key = require_uuid(&args, "interaction_id")?.to_string();
-                return Ok(
-                    json!({"provenance":"directly_linked","coverage":{"events_loaded":b.events.len(),"replay_chunks":b.summary.replay_chunks},
- "events":b.events.iter().filter(|e|e.properties["$interaction_id"]==key).take(100).map(|e|json!({"uuid":e.uuid,"ts":e.ts,"event":e.event})).collect::<Vec<_>>(),
- "network":b.network.iter().filter(|e|e.interaction_id==key).take(100).map(|e|json!({"uuid":e.uuid,"ts":e.ts,"status":e.status})).collect::<Vec<_>>(),
- "errors":b.errors.iter().filter(|e|e.interaction_id==key).take(100).map(|e|e.uuid).collect::<Vec<_>>()}),
-                );
+                let events: Vec<_> = b
+                    .events
+                    .iter()
+                    .filter(|e| e.properties["$interaction_id"] == key)
+                    .take(100)
+                    .collect();
+                let requests: Vec<_> = b
+                    .network
+                    .iter()
+                    .filter(|e| e.interaction_id == key)
+                    .take(100)
+                    .collect();
+                let errors: Vec<_> = b
+                    .errors
+                    .iter()
+                    .filter(|e| e.interaction_id == key)
+                    .take(100)
+                    .collect();
+                let traces:Vec<_>=b.traces.iter().filter(|t|!t.trace_id.is_empty()&&(
+                    requests.iter().any(|r|r.trace_id==t.trace_id)||errors.iter().any(|e|e.trace_id==t.trace_id)
+                )).take(50).map(|t|json!({"trace_id":t.trace_id,"span_id":t.span_id,"parent":t.parent_span_id,"service":t.service_name,"ms":t.duration_ms,"status":t.status_code})).collect();
+                let mut changes = Value::Null;
+                if b.summary.replay_chunks > 0
+                    && let Some(event) = events.first()
+                {
+                    let start = event.ts.timestamp_millis();
+                    let params = replay::ReplayInspectParams {
+                        mode: Some("timeline".into()),
+                        diff_only: true,
+                        since_ms: Some(start),
+                        until_ms: Some(start + 5000),
+                        max_items: Some(40),
+                        max_bytes: Some(8192),
+                        ..Default::default()
+                    };
+                    if let Ok(Ok(view)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        replay::inspect_session_replay(state, principal, id, &sid, &params),
+                    )
+                    .await
+                    {
+                        changes = json!({"provenance":"correlated","changes":view["timeline"],"coverage":view["coverage"],"truncated":view["truncated"]});
+                    }
+                }
+                return Ok(json!({
+                    "provenance":"directly_linked","coverage":{"events_loaded":b.events.len(),"replay_chunks":b.summary.replay_chunks,"dom_available":!changes.is_null()},
+                    "events":events.iter().map(|e|json!({"uuid":e.uuid,"ts":e.ts,"event":e.event})).collect::<Vec<_>>(),
+                    "network":requests.iter().map(|e|json!({"uuid":e.uuid,"ts":e.ts,"status":e.status,"duration_ms":e.duration_ms,"trace_id":e.trace_id})).collect::<Vec<_>>(),
+                    "errors":errors.iter().map(|e|json!({"uuid":e.uuid,"ts":e.ts,"trace_id":e.trace_id})).collect::<Vec<_>>(),
+                    "spans":traces,"dom":changes
+                }));
             }
             let evidence = turmeric_derive::evidence::EvidenceBundle::session(&b);
             if args.get("uuid").is_some() {
@@ -528,6 +580,8 @@ pub(super) async fn dispatch_tool(
                 &question,
                 None,
                 session_id.as_deref(),
+                serde_json::from_value(args.get("mode").cloned().unwrap_or(json!("investigate")))
+                    .map_err(|_| Problem::bad_request("invalid mode"))?,
             )
             .await
         }

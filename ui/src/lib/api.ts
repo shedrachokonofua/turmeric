@@ -643,19 +643,19 @@ export function createApi(
     dismissFinding(projectId: string, id: string): Promise<unknown> {
       return request(`projects/${projectId}/findings/${id}`, new URLSearchParams(), undefined, 'DELETE');
     },
-    findings(projectId:string):Promise<{capabilities:{runtime:string;enabled:boolean};findings:Array<{id:string;session_id:string|null;category:string;release:string;status:string;impact:{affected:number;exposed:number;baseline_affected:number;baseline_exposed:number;at_ms?:number}}>}> {
+    findings(projectId:string):Promise<{capabilities:{runtime:string;enabled:boolean};findings:Array<{id:string;session_id:string|null;category:string;release:string;status:string;impact:{baseline?:string;expected_sessions?:number;p75_ms?:number;median_ms?:number;previous_release?:string;affected:number;exposed:number;baseline_affected:number;baseline_exposed:number;at_ms?:number}}>}> {
       return request(`projects/${projectId}/findings`,new URLSearchParams());
     },
-    investigation(projectId:string,id:string):Promise<{status:string;verified:boolean;report_json?:{report?:{summary?:string;citations?:{uuid:string;channel:string}[]};unsupported_citations?:unknown[]}}> {
+    investigation(projectId:string,id:string):Promise<{status:string;verified:boolean;report_json?:{report?:{summary?:string;limitations?:string;reproduction?:string;citations?:{uuid:string;channel:string}[]};unsupported_citations?:unknown[]}}> {
       return request(`projects/${projectId}/investigations/${id}`,new URLSearchParams());
     },
     aiInvestigate(
       projectId: string,
       question: string,
       sessionId?: string,
-    findingId?:string): Promise<{id:string;status:string;runtime:string}> {
+    findingId?:string,mode:"explain"|"investigate"|"reproduce"="investigate"): Promise<{id:string;status:string;runtime:string}> {
       return request(`projects/${projectId}/ai/investigate`, new URLSearchParams(), undefined, 'POST', {
-        question,finding_id:findingId,
+        question,mode,finding_id:findingId,
         session_id: sessionId || undefined,
       });
     },

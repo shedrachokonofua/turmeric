@@ -454,8 +454,7 @@ async fn require_bearer(
     if let Some(token) = presented {
         return match state.authenticate_bearer(token).await {
             Ok(principal) => {
-                if (principal.catalog_only
-                    || principal.client_id.as_deref() == Some("turmeric-investigator"))
+                if (principal.catalog_only || agent::investigator(&principal))
                     && request.uri().path() != "/mcp"
                 {
                     return Problem::forbidden().into_response();

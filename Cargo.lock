@@ -3841,6 +3841,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "futures-util",
+ "hmac 0.13.0",
  "http-body-util",
  "jsonwebtoken",
  "otel-kit-axum",

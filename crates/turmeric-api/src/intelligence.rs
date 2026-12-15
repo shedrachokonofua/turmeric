@@ -158,7 +158,7 @@ async fn configure(
             settings[key] = json!(v);
         }
     }
-    sqlx::query("INSERT INTO otel_export(project_id,settings) VALUES($1,$2) ON CONFLICT(project_id) DO UPDATE SET settings=excluded.settings").bind(id).bind(&settings).execute(s.control.pool()).await.map_err(db_err)?;
+    sqlx::query("INSERT INTO otel_export(project_id,settings) VALUES($1,$2) ON CONFLICT(project_id) DO UPDATE SET settings=excluded.settings,counters=CASE WHEN otel_export.settings=excluded.settings THEN otel_export.counters ELSE '{}'::jsonb END").bind(id).bind(&settings).execute(s.control.pool()).await.map_err(db_err)?;
     Ok(Json(settings))
 }
 pub async fn background(s: AppState) {
@@ -166,6 +166,9 @@ pub async fn background(s: AppState) {
     loop {
         if let Err(e) = agent::poll(&s).await {
             tracing::warn!(error=%e,"runtime polling")
+        }
+        if let Err(err) = deliver_signal(&s).await {
+            tracing::warn!(error=%err,"finding signal pending retry");
         }
         let hour = chrono::Utc::now().timestamp() / 3600;
         if hour != evaluated {
@@ -180,17 +183,8 @@ pub async fn background(s: AppState) {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 }
-#[derive(clickhouse::Row, serde::Deserialize)]
-struct Rate {
-    category: String,
-    total: u64,
-    affected: u64,
-    baseline: u64,
-    prior: u64,
-    release: String,
-    sid: String,
-    at_ms: i64,
-}
+mod baseline;
+use baseline::{Hour, QUERY, assess};
 async fn detect(s: &AppState) -> anyhow::Result<()> {
     let db = s.control.pool();
     let window = chrono::Utc::now().timestamp() / 3600 * 3600;
@@ -201,33 +195,25 @@ async fn detect(s: &AppState) -> anyhow::Result<()> {
         let Ok(reader) = s.project_reader(&ch) else {
             continue;
         };
-        let sql="WITH toDateTime(?) AS stop,stop-INTERVAL 1 HOUR AS pivot,? AS project
- SELECT category,countIf(recent) AS total,countIf(recent AND moment>toDateTime(0)) AS affected,countIf(NOT recent) AS baseline,countIf(NOT recent AND moment>toDateTime(0)) AS prior,if(uniqExactIf(ver,recent)=1,anyIf(ver,recent),'') AS release,argMaxIf(session_id,moment,recent AND moment>toDateTime(0)) AS sid,toUnixTimestamp64Milli(maxIf(moment,recent AND moment>toDateTime(0))) AS at_ms
- FROM (SELECT session_id,ts>=pivot AS recent,max(ts) AS t,argMax(release,ts) AS ver,
- maxIf(ts,event IN ('$error_click','$api_error_click','$exception')) AS errors,
- maxIf(ts,event IN ('$rageclick','$dead_click','$slow_click')) AS friction,
- countIf(event='$outcome')>0 AS attempted,maxIf(ts,event='$outcome' AND JSONHas(properties,'ok') AND NOT JSONExtractBool(properties,'ok')) AS failed,
- maxIf(ts,event='$responsive_issue') AS responsive,
- if(empty(ver),t,maxIf(ts,event IN ('$coverage','$replay_blocked'))) AS degraded
- FROM (SELECT session_id,ts,event,properties,release FROM turmeric.events WHERE project_id=project AND ts>=pivot-INTERVAL 24 HOUR AND ts<stop
- UNION ALL SELECT session_id,ts,'$exception','{}',release FROM turmeric.errors WHERE project_id=project AND ts>=pivot-INTERVAL 24 HOUR AND ts<stop AND (kind!='console' OR level='error'))
- WHERE session_id!='' GROUP BY session_id,recent)
- ARRAY JOIN ['error_spike','frustration_spike','action_failure','responsive','instrumentation'] AS category,[errors,friction,failed,responsive,degraded] AS moment
- WHERE category!='action_failure' OR attempted GROUP BY category";
-        let rates = reader
-            .client()
-            .query(sql)
-            .bind(window)
-            .bind(&ch)
-            .fetch_all::<Rate>()
-            .await?;
-        for r in rates {
+        let history = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            reader
+                .client()
+                .query(QUERY)
+                .bind(window)
+                .bind(&ch)
+                .fetch_all::<Hour>(),
+        )
+        .await;
+        let Ok(Ok(history)) = history else {
+            tracing::warn!(project=%id,"detector history unavailable");
+            continue;
+        };
+        for r in assess(history, window) {
             let key = Uuid::new_v4();
-            let impact = json!({"affected":r.affected,"exposed":r.total,"baseline_affected":r.prior,"baseline_exposed":r.baseline,"window_end":window,"at_ms":r.at_ms});
-            let enough = r.total >= 30 && r.baseline >= 30;
-            let active = enough
-                && r.affected >= 3
-                && r.affected as f64 / r.total as f64 > 1.5 * r.prior as f64 / r.baseline as f64;
+            let impact = &r.impact;
+            let enough = r.enough;
+            let active = r.active;
             let mut tx = db.begin().await?;
             let enabled=sqlx::query_scalar::<_,bool>("INSERT INTO detectors(project_id,kind) VALUES($1,$2) ON CONFLICT(project_id,kind) DO UPDATE SET kind=excluded.kind RETURNING enabled").bind(id).bind(&r.category).fetch_one(&mut *tx).await?;
             if !enabled {
@@ -245,9 +231,22 @@ async fn detect(s: &AppState) -> anyhow::Result<()> {
                 continue;
             }
             let (fid, status, release) = old.unwrap_or((key, "detected".into(), r.release.clone()));
-            let next = transition(&status, key == fid, enough, active, &release, &r.release);
-            sqlx::query("INSERT INTO findings(id,project_id,category,status,impact,release,session_id) VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,'')) ON CONFLICT(project_id,category) DO UPDATE SET status=$4,impact=$5,updated_at=now(),session_id=coalesce(excluded.session_id,findings.session_id),release=CASE WHEN $8 THEN $6 ELSE findings.release END WHERE findings.impact->>'window_end' IS DISTINCT FROM ($5::jsonb)->>'window_end'").bind(fid).bind(id).bind(&r.category).bind(next).bind(&impact).bind(&r.release).bind(&r.sid).bind(active).execute(&mut *tx).await?;
-            let fresh=sqlx::query("INSERT INTO finding_occurrences VALUES($1,to_timestamp($2),$3) ON CONFLICT DO NOTHING").bind(fid).bind(window as f64).bind(&impact).execute(&mut *tx).await?.rows_affected()>0;
+            let next =
+                if r.category == "telemetry_gap" && status == "monitoring" && enough && !active {
+                    "resolved"
+                } else {
+                    transition(&status, key == fid, enough, active, &release, &r.release)
+                };
+            sqlx::query("INSERT INTO findings(id,project_id,category,status,impact,release,session_id) VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,'')) ON CONFLICT(project_id,category) DO UPDATE SET status=$4,impact=CASE WHEN $8 THEN $5 ELSE $5::jsonb || jsonb_build_object('at_ms',findings.impact->'at_ms') END,updated_at=now(),session_id=CASE WHEN $8 THEN excluded.session_id ELSE findings.session_id END,release=CASE WHEN $8 AND $6<>'' THEN $6 ELSE findings.release END WHERE (findings.impact->>'window_end')::bigint < ($5::jsonb->>'window_end')::bigint").bind(fid).bind(id).bind(&r.category).bind(next).bind(impact).bind(&r.release).bind(&r.sid).bind(active).execute(&mut *tx).await?;
+            let fresh=sqlx::query("INSERT INTO finding_occurrences VALUES($1,to_timestamp($2),$3) ON CONFLICT DO NOTHING").bind(fid).bind(window as f64).bind(impact).execute(&mut *tx).await?.rows_affected()>0;
+            if fresh
+                && active
+                && matches!(next, "detected" | "reopened")
+                && std::env::var_os("TURMERIC_SIGNAL_URL").is_some()
+            {
+                let body = json!({"source":"turmeric","project_id":id,"finding_id":fid,"category":r.category,"release":r.release,"impact":impact,"status":next});
+                sqlx::query("INSERT INTO finding_deliveries(finding_id,window_end,body) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(fid).bind(window).bind(body).execute(&mut *tx).await?;
+            }
             tx.commit().await?;
             if fresh && active && matches!(next, "detected" | "reopened") {
                 for a in s.control.list_alerts(id).await?.into_iter().filter(|a| {
@@ -255,7 +254,7 @@ async fn detect(s: &AppState) -> anyhow::Result<()> {
                         && a.kind == r.category
                         && r.affected as f64 >= a.config["threshold"].as_f64().unwrap_or(5.)
                 }) {
-                    sqlx::query("INSERT INTO alert_events(id,project_id,alert_id,summary,payload) VALUES($1,$2,$3,$4,$5)").bind(Uuid::new_v4()).bind(id).bind(a.id).bind(&r.category).bind(&impact).execute(db).await?;
+                    sqlx::query("INSERT INTO alert_events(id,project_id,alert_id,summary,payload) VALUES($1,$2,$3,$4,$5)").bind(Uuid::new_v4()).bind(id).bind(a.id).bind(&r.category).bind(impact).execute(db).await?;
                     if !a.webhook_url.is_empty() {
                         let delivered = async {
                             reqwest::Client::builder()
@@ -346,4 +345,57 @@ fn recovery_needs_a_new_known_release() {
         transition("dismissed", false, true, true, "v1", "v2"),
         "dismissed"
     );
+}
+
+async fn deliver_signal(s: &AppState) -> anyhow::Result<()> {
+    use hmac::{Hmac, KeyInit, Mac};
+    let (Ok(url), Ok(key)) = (
+        std::env::var("TURMERIC_SIGNAL_URL"),
+        std::env::var("TURMERIC_SIGNAL_KEY"),
+    ) else {
+        return Ok(());
+    };
+    anyhow::ensure!(!key.is_empty(), "empty signal key");
+    let db = s.control.pool();
+    let Some((fid,end,body))=sqlx::query_as::<_,(Uuid,i64,Value)>(
+        "UPDATE finding_deliveries SET attempts=attempts+1,retry_at=now()+interval '15 seconds'*(1<<attempts)
+         WHERE (finding_id,window_end)=(SELECT finding_id,window_end FROM finding_deliveries
+            WHERE attempts<5 AND retry_at<=now() ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING finding_id,window_end,body"
+    ).fetch_optional(db).await? else{return Ok(())};
+    let bytes = serde_json::to_vec(&body)?;
+    let timestamp = chrono::Utc::now().timestamp().to_string();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid signal key"))?;
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(&bytes);
+    use std::fmt::Write;
+    let mut signature = String::from("sha256=");
+    for byte in mac.finalize().into_bytes() {
+        write!(signature, "{byte:02x}")?;
+    }
+    let response = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("X-Daimyo-Timestamp", timestamp)
+        .header("X-Daimyo-Signature", signature)
+        .header("Idempotency-Key", format!("{fid}-{end}"))
+        .body(bytes)
+        .send()
+        .await?;
+    anyhow::ensure!(
+        response.status().is_success() || response.status().as_u16() == 409,
+        "signal rejected"
+    );
+    sqlx::query("DELETE FROM finding_deliveries WHERE finding_id=$1 AND window_end=$2")
+        .bind(fid)
+        .bind(end)
+        .execute(db)
+        .await?;
+    Ok(())
 }

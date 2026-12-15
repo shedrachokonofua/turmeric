@@ -22,7 +22,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     let wr_mut = write_annotations(true, false);
     let wr_idem = write_annotations(false, true);
 
-    vec![
+    let mut tools = vec![
         // --- 1. Discovery, Config & Ops Health ---
         json!({
             "name": "list_orgs",
@@ -641,5 +641,19 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
-    ]
+    ];
+    for tool in &mut tools {
+        if tool["name"]
+            .as_str()
+            .is_some_and(|name| crate::agent::TOOLS.contains(&name))
+        {
+            tool["inputSchema"]["properties"]["investigation_id"] =
+                json!({"type":"string","format":"uuid"});
+        }
+        if tool["name"] == "ai_investigate" {
+            tool["inputSchema"]["properties"]["mode"] =
+                json!({"type":"string","enum":["explain","investigate","reproduce"]});
+        }
+    }
+    tools
 }

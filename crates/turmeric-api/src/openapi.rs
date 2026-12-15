@@ -431,6 +431,14 @@ pub fn document() -> Value {
     paths
         .get_mut("/api/v1/projects/{project}/ai/investigate")
         .unwrap()["post"]["responses"]["501"] = json!({"description":"Runtime disabled"});
+    paths
+        .get_mut("/api/v1/projects/{project}/ai/investigate")
+        .unwrap()["post"]["requestBody"] = json!({
+        "required":true,"content":{"application/json":{"schema":{
+            "type":"object","required":["question"],
+            "properties":{"question":{"type":"string","maxLength":4096},"session_id":{"type":"string"},"finding_id":{"type":"string","format":"uuid"},"mode":{"type":"string","enum":["explain","investigate","reproduce"],"default":"investigate"}}
+        }}}
+    });
     // MCP Server
     paths.insert("/mcp".into(), json!({
         "post": {

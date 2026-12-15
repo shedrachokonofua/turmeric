@@ -52,9 +52,11 @@ config:
     user: default
   api:
     jwtIssuers: []
+    signals: { url: "", existingSecret: "" }
     agentRuntime:
       kind: none
       daimyo:
+        oauthUrl: ""
         endpoint: ""
         org: personal
         project: turmeric

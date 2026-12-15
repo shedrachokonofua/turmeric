@@ -49,11 +49,40 @@ impl Config {
                 Ok(Arc::new(DaimyoRuntime {
                     c,
                     token,
+                    cache: Default::default(),
                     http: DaimyoRuntime::client()?,
                 }))
             }
         }
     }
+}
+pub const TOOLS: &[&str] = &[
+    "get_evidence",
+    "inspect_interaction",
+    "inspect_replay",
+    "diff_dom",
+    "root_cause",
+];
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Explain,
+    #[default]
+    Investigate,
+    Reproduce,
+}
+impl Mode {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Explain => "-explain",
+            Self::Investigate => "",
+            Self::Reproduce => "-reproduce",
+        }
+    }
+}
+pub fn investigator(p: &Principal) -> bool {
+    matches!(&p.actor,turmeric_control::Actor::Workload(sub) if sub.split('/').nth(2).is_some_and(|v|v.starts_with("turmeric-investigator")))
+        || p.client_id.as_deref() == Some("turmeric-investigator")
 }
 pub type RunHandle = String;
 pub struct RunStatus {
@@ -69,6 +98,9 @@ pub trait AgentRuntime: Send + Sync {
     fn kind(&self) -> &'static str;
     fn timeout_secs(&self) -> u64 {
         120
+    }
+    fn workload_prefix(&self, _: Mode) -> Option<String> {
+        None
     }
     fn capabilities(&self) -> Value {
         json!({"runtime":self.kind(),"enabled":self.kind()!="none","mcp":"/mcp"})
@@ -99,6 +131,7 @@ pub struct DaimyoRuntime {
     c: DaimyoConfig,
     http: reqwest::Client,
     token: String,
+    cache: tokio::sync::Mutex<Option<(std::time::Instant, String)>>,
 }
 impl DaimyoRuntime {
     fn client() -> anyhow::Result<reqwest::Client> {
@@ -108,9 +141,49 @@ impl DaimyoRuntime {
             .redirect(reqwest::redirect::Policy::none())
             .build()?)
     }
+    async fn bearer(&self) -> anyhow::Result<String> {
+        let Ok(url) = std::env::var("TURMERIC_DAIMYO_OAUTH_URL") else {
+            return Ok(self.token.clone());
+        };
+        let mut cache = self.cache.lock().await;
+        if let Some((until, token)) = &*cache
+            && *until > std::time::Instant::now()
+        {
+            return Ok(token.clone());
+        }
+        anyhow::ensure!(url.starts_with("https://"), "Daimyo OAuth requires HTTPS");
+        let response = self
+            .http
+            .post(url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", "turmeric-runtime"),
+                ("client_secret", &self.token),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let token = response["access_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing access token"))?
+            .to_owned();
+        let ttl = response["expires_in"]
+            .as_u64()
+            .unwrap_or(60)
+            .min(300)
+            .saturating_sub(20);
+        *cache = Some((
+            std::time::Instant::now() + Duration::from_secs(ttl),
+            token.clone(),
+        ));
+        Ok(token)
+    }
     async fn send(&self, r: reqwest::RequestBuilder) -> anyhow::Result<Value> {
         let mut resp = r
-            .bearer_auth(&self.token)
+            .bearer_auth(self.bearer().await?)
             .send()
             .await?
             .error_for_status()?;
@@ -123,6 +196,15 @@ impl DaimyoRuntime {
     }
 }
 impl AgentRuntime for DaimyoRuntime {
+    fn workload_prefix(&self, mode: Mode) -> Option<String> {
+        Some(format!(
+            "task:{}/{}/{}{}/",
+            self.c.org,
+            self.c.project,
+            self.c.agent,
+            mode.suffix()
+        ))
+    }
     fn timeout_secs(&self) -> u64 {
         self.c.timeout_secs
     }
@@ -132,22 +214,36 @@ impl AgentRuntime for DaimyoRuntime {
     fn submit_investigation(&self, req: InvestigationRequest) -> RuntimeResult<'_, RunHandle> {
         Box::pin(async move {
             let c = &self.c;
+            let mode =
+                serde_json::from_value::<Mode>(req.input["mode"].clone()).unwrap_or_default();
             let url = format!(
-                "{}/v1/orgs/{}/projects/{}/agents/{}/operations/{}/tasks",
+                "{}/v1/orgs/{}/projects/{}/agents/{}{}/operations/{}/tasks",
                 c.endpoint.trim_end_matches('/'),
                 c.org,
                 c.project,
                 c.agent,
+                mode.suffix(),
                 c.operation
             );
-            let doc = self
-                .send(
-                    self.http
-                        .post(url)
-                        .header("Idempotency-Key", req.id.to_string())
-                        .json(&json!({"input":req.input,"deadline":format!("{}s",c.timeout_secs)})),
-                )
-                .await?;
+            let request = || {
+                self.http
+                    .post(&url)
+                    .header("Idempotency-Key", req.id.to_string())
+                    .json(&json!({"input":req.input,"deadline":format!("{}s",c.timeout_secs)}))
+            };
+            let doc = match self.send(request()).await {
+                Err(e)
+                    if e.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+                        err.is_timeout()
+                            || err.is_connect()
+                            || err.status().is_some_and(|code| code.is_server_error())
+                    }) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    self.send(request()).await?
+                }
+                other => other?,
+            };
             Ok(doc["id"]
                 .as_str()
                 .filter(|id| id.len() == 26 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -202,6 +298,7 @@ pub async fn submit(
     question: &str,
     finding: Option<Uuid>,
     sid: Option<&str>,
+    mode: Mode,
 ) -> Result<Value, Problem> {
     s.control
         .resolve_project(project, p, Role::Member, Scope::QueryWrite)
@@ -255,26 +352,28 @@ pub async fn submit(
         bundle.impact = impact;
     }
     sqlx::query(
-        "INSERT INTO investigations(deadline,finding_id,id,project_id,session_id,question,runtime_kind,status,evidence_refs)
-         VALUES(now()+make_interval(secs => $8),$7,$1,$2,$3,$4,$5,'queued',$6)"
+        "INSERT INTO investigations(mode,workload_prefix,deadline,finding_id,id,project_id,session_id,question,runtime_kind,status,evidence_refs)
+         VALUES($9,$10,now()+make_interval(secs => $8),$7,$1,$2,$3,$4,$5,'queued',$6)"
     )
     .bind(id).bind(project).bind(&session).bind(question).bind(rt.kind())
-    .bind(json!(bundle.evidence_refs)).bind(finding).bind(rt.timeout_secs() as f64)
+    .bind(json!(bundle.evidence_refs)).bind(finding).bind(rt.timeout_secs() as f64).bind(json!(mode).as_str()).bind(rt.workload_prefix(mode))
     .execute(db).await.map_err(|_|Problem::internal())?;
-    let input = json!({
+    let mut input = json!({
+        "mode":mode,
         "question":question,
         "bundle":bundle,
         "budget":{"max_calls":12},
         "mcp":{
             "server":"turmeric",
-            "client_id":"turmeric-investigator",
+            "workload":rt.workload_prefix(mode),
             "session_id":session,
             "project_id":project,
-            "tools":["get_evidence"],
+            "tools":TOOLS,
             "read_only":true,
             "investigation_id":id
         }
     });
+    input["prompt"] = json!(serde_json::to_string(&input).map_err(|_| Problem::internal())?);
     let result = rt
         .submit_investigation(InvestigationRequest { id, input })
         .await;
@@ -409,6 +508,7 @@ async fn daimyo_task_contract() {
             timeout_secs: 120,
         },
         token: "fixture".into(),
+        cache: Default::default(),
         http: DaimyoRuntime::client().unwrap(),
     };
     let handle = runtime

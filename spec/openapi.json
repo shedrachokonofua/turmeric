@@ -1035,6 +1035,41 @@
     },
     "/api/v1/projects/{project}/ai/investigate": {
       "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "finding_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "mode": {
+                    "default": "investigate",
+                    "enum": [
+                      "explain",
+                      "investigate",
+                      "reproduce"
+                    ],
+                    "type": "string"
+                  },
+                  "question": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "question"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Queued investigation"

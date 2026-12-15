@@ -609,6 +609,8 @@ impl Control {
                 | "release_regression"
                 | "frustration_spike"
                 | "action_failure"
+                | "lcp_latency"
+                | "telemetry_gap"
                 | "responsive"
                 | "instrumentation"
         ) {

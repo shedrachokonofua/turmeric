@@ -357,6 +357,8 @@ pub(super) async fn ai_watch_feed(
 
 #[derive(Deserialize)]
 pub(super) struct InvestigateBody {
+    #[serde(default)]
+    mode: crate::agent::Mode,
     finding_id: Option<Uuid>,
     question: String,
     session_id: Option<String>,
@@ -376,6 +378,7 @@ pub(super) async fn ai_investigate(
             &body.question,
             body.finding_id,
             body.session_id.as_deref(),
+            body.mode,
         )
         .await?,
     ))

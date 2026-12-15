@@ -466,6 +466,15 @@ impl JwtVerifier {
                     .get("agent")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
+                if agent.is_some_and(|a| a.starts_with("turmeric-investigator"))
+                    && (!sub.starts_with("task:")
+                        || sub.split('/').nth(2) != agent
+                        || claims["operation"] != "investigate")
+                {
+                    return Err(JwtError::Forbidden(
+                        "expected investigator task identity".into(),
+                    ));
+                }
                 let (role_str, scope_strs, org_slugs) =
                     match agent.and_then(|a| cfg.agent_grants.get(a)) {
                         Some(override_cfg) => (

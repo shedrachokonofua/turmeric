@@ -8,6 +8,7 @@
   let error=$state('');
   let busy=$state(false);
   let question=$state('What explains this regression? Cite the evidence and identify missing data.');
+  let mode=$state<'explain'|'investigate'|'reproduce'>('investigate');
   let generation=0;
   $effect(()=>{
     const id=projectId;
@@ -30,7 +31,7 @@
     const token=generation,id=projectId;
     busy=true;error='';report=undefined;
     try{
-      const run=await api.aiInvestigate(id,question,sid,fid);
+      const run=await api.aiInvestigate(id,question,sid,fid,mode);
       for(let i=0;i<90 && token===generation;i++){
         const next=await api.investigation(id,run.id);
         if(token!==generation)return;
@@ -51,6 +52,14 @@
   {#if error}<p role="alert" class="alert-warn">{error}</p>{/if}
   {#if inbox}
     {#if inbox.capabilities.enabled}
+      <label>Mode
+        <select class="input" bind:value={mode} disabled={busy}>
+          <option value="explain">Explain from evidence</option>
+          <option value="investigate">Investigate code and traces</option>
+          <option value="reproduce">Reproduce in Deskplane</option>
+        </select>
+      </label>
+      {#if mode==='reproduce'}<p>Uses a fresh browser sandbox. Include a test URL and safe steps.</p>{/if}
       <label>Investigation question<input class="input w-full" maxlength="4096" bind:value={question} /></label>
     {:else}
       <p>Deterministic detection is active. Connect an MCP client to <code>/mcp</code> with a scoped bearer token to inspect evidence.</p>
@@ -60,6 +69,8 @@
         <h2>Investigation · {report.status}</h2>
         {#if report.status==='completed'}
           <p>{report.report_json?.report?.summary ?? 'No summary returned.'}</p>
+          {#if report.report_json?.report?.limitations}<p>{report.report_json.report.limitations}</p>{/if}
+          {#if report.report_json?.report?.reproduction}<p>{report.report_json.report.reproduction}</p>{/if}
           <strong>{report.verified?'Citations verified':'Citations missing or unsupported'}</strong>
           {#each Array.isArray(report.report_json?.report?.citations) ? report.report_json.report.citations : [] as ref}
             <div class="font-mono text-xs">{ref?.channel} · {ref?.uuid}</div>
@@ -74,7 +85,14 @@
       <article class="panel p-4 space-y-2">
         <div class="eyebrow">{f.status} · {f.release || 'Release unknown'}</div>
         <h2 class="font-semibold">{f.category.replaceAll('_',' ')}</h2>
+        {#if f.category==='telemetry_gap'}
+          <p>{f.impact.exposed} sessions recorded · typically {f.impact.expected_sessions} this hour</p>
+        {:else if f.category==='lcp_latency'}
+          <p>75th percentile LCP {Math.round(f.impact.p75_ms ?? 0)} ms · typical {Math.round(f.impact.median_ms ?? 0)} ms</p>
+        {:else}
         <p>{f.impact.affected} of {f.impact.exposed} sessions affected · baseline {f.impact.baseline_affected} of {f.impact.baseline_exposed}</p>
+        {/if}
+        <div class="text-xs text-muted">Baseline {f.impact.baseline ?? 'prior day'} {f.impact.previous_release ? '· previous release '+f.impact.previous_release : ''}</div>
         {#if f.status !== 'dismissed'}
           <button class="btn" onclick={()=>dismiss(f.id)}>Dismiss</button>
         {/if}
@@ -86,7 +104,7 @@
         {/if}
       </article>
     {:else}
-      <p>No findings yet. Detection requires at least 30 sessions in both windows.</p>
+      <p>No findings yet. Rate detection needs five current sessions and 30 historical sessions across at least three hours.</p>
     {/each}
   {/if}
 </section>

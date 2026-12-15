@@ -163,11 +163,26 @@ orgs = {{ . | toJson }}
   {{- if eq .role "api" }}
   {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}
     {{- if eq .root.Values.config.api.agentRuntime.kind "daimyo" }}
+    {{- with .root.Values.config.api.agentRuntime.daimyo.oauthUrl }}
+    - name: TURMERIC_DAIMYO_OAUTH_URL
+      value: {{ . | quote }}
+    {{- end }}
     - name: TURMERIC_DAIMYO_TOKEN
       valueFrom:
         secretKeyRef:
           name: {{ required "Daimyo token secret required" .root.Values.config.api.agentRuntime.daimyo.existingSecret }}
           key: token
+    {{- end }}
+    {{- with .root.Values.config.api.signals }}
+    {{- if .url }}
+    - name: TURMERIC_SIGNAL_URL
+      value: {{ .url | quote }}
+    - name: TURMERIC_SIGNAL_KEY
+      valueFrom:
+        secretKeyRef:
+          name: {{ required "Signal secret required" .existingSecret }}
+          key: key
+    {{- end }}
     {{- end }}
     - name: TURMERIC_CLICKHOUSE_READERS
       value: /etc/turmeric/readers/credentials.json

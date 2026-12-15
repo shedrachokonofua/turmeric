@@ -164,8 +164,8 @@ async fn export(
 ) -> Result<()> {
     // Serialize a project's exporters across replicas. Never advance on rejection.
     let mut tx = control.pool().begin().await?;
-    let Some((cfg, project)) = sqlx::query_as::<_, (Value, String)>(
-        "SELECT settings,ch_project_id FROM otel_export JOIN projects ON projects.id=project_id
+    let Some((cfg, project, mut counters)) = sqlx::query_as::<_, (Value, String,Value)>(
+        "SELECT settings,ch_project_id,counters FROM otel_export JOIN projects ON projects.id=project_id
          WHERE project_id=$1 AND settings->>'enabled'='true'
          AND (last_window IS NULL OR last_window<to_timestamp($2))
          FOR UPDATE OF otel_export SKIP LOCKED",
@@ -183,19 +183,61 @@ async fn export(
     )
     .await??;
     if !rows.is_empty() {
+        let mut data = payload(id, &cfg, end, rows);
+        accumulate(&mut data, &mut counters, end);
         http.post(endpoint)
-            .json(&payload(id, &cfg, end, rows))
+            .json(&data)
             .send()
             .await?
             .error_for_status()?;
     }
-    sqlx::query("UPDATE otel_export SET last_window=to_timestamp($2) WHERE project_id=$1")
-        .bind(id)
-        .bind(end as f64)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE otel_export SET last_window=to_timestamp($2),counters=$3 WHERE project_id=$1",
+    )
+    .bind(id)
+    .bind(end as f64)
+    .bind(counters)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
+}
+
+// Augur differences monotonic sums. Keep histogram buckets as minute deltas.
+fn accumulate(data: &mut Value, counters: &mut Value, end: i64) {
+    for resource in data["resourceMetrics"].as_array_mut().into_iter().flatten() {
+        for metric in resource["scopeMetrics"][0]["metrics"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            let name = metric["name"].clone();
+            let Some(sum) = metric.get_mut("sum") else {
+                continue;
+            };
+            sum["aggregationTemporality"] = json!(2);
+            for point in sum["dataPoints"].as_array_mut().into_iter().flatten() {
+                let key = json!([name, point["attributes"]]).to_string();
+                let state = &mut counters[&key];
+                let n = state["n"].as_u64().unwrap_or(0).saturating_add(
+                    point["asInt"]
+                        .as_str()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                );
+                let start = state["start"].as_i64().unwrap_or(end - 60);
+                *state = json!({"n":n,"start":start,"seen":end});
+                point["startTimeUnixNano"] = json!(format!("{start}000000000"));
+                point["asInt"] = json!(n.to_string());
+            }
+        }
+    }
+    if let Some(map) = counters.as_object_mut() {
+        map.retain(|_, v| v["seen"].as_i64().unwrap_or_default() > end - 86400);
+        if map.len() > 2048 {
+            map.retain(|_, v| v["seen"] == end)
+        }
+    }
 }
 
 #[test]
@@ -226,4 +268,13 @@ fn product_resource_and_delta_buckets() {
         json!(["0", "0", "1", "2", "0", "0"])
     );
     assert!(!p.to_string().contains("session_id"));
+    let mut state = json!({});
+    let mut first = p.clone();
+    accumulate(&mut first, &mut state, 120);
+    let mut second = p;
+    accumulate(&mut second, &mut state, 180);
+    let metrics = &second["resourceMetrics"][0]["scopeMetrics"][0]["metrics"];
+    assert_eq!(metrics[1]["sum"]["aggregationTemporality"], 2);
+    assert_eq!(metrics[1]["sum"]["dataPoints"][0]["asInt"], "6");
+    assert_eq!(metrics[0]["histogram"]["dataPoints"][0]["count"], "3");
 }
