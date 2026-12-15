@@ -1,3 +1,5 @@
+import { minify } from "terser";
+import { graph } from "./graph.ts";
 import type { BuildOutput } from "bun";
 import { rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -33,7 +35,7 @@ const result = await Bun.build({
     build.onResolve({ filter: /^\.\/load\.ts$/ }, () => ({ path: join(process.cwd(), "src/load.classic.ts") }));
   } }],
 });
-const entry = await publish(result);
+const entry = await publish(result, true);
 // Keep the historical manually included classic entry, byte-identical to the
 // injected entry; only SHA-named outputs belong in the ingest catalog.
 await Bun.write(join(outdir, "turmeric.iife.js"), await Bun.file(join(outdir, entry)).arrayBuffer());
@@ -47,15 +49,29 @@ const esm = await Bun.build({
   } }],
 });
 if (!esm.success) throw new AggregateError(esm.logs, "ESM build failed");
+// Compress only the startup graph. Keep the deferred recorder and workers untouched.
+for (const name of graph(outdir, ["turmeric.js"])) {
+  const path = join(outdir, name);
+  await Bun.write(path, await compact(await Bun.file(path).text(), true));
+}
 await writeFile(join(outdir, "manifest.json"), `${JSON.stringify({ entry, assets, outputs }, null, 2)}\n`);
 await Bun.write(join(outdir, "classic/manifest.json"), await Bun.file(join(outdir, "manifest.json")).arrayBuffer());
 for (const name of outputs) await Bun.write(join(outdir, "classic", name), await Bun.file(join(outdir, name)).arrayBuffer());
 console.log(`built injected ${entry}; optional ${Object.values(assets).join(", ")}`);
 
-async function publish(result: BuildOutput): Promise<string> {
+async function compact(source: string, module: boolean): Promise<string> {
+  const { code } = await minify(source, { module, ecma: 2020, compress: { passes: 2 } });
+  if (!code) throw new Error("empty SDK entry after minification");
+  return code;
+}
+
+async function publish(result: BuildOutput, startup = false): Promise<string> {
   if (!result.success) throw new AggregateError(result.logs, "classic build failed");
   if (result.outputs.length !== 1) throw new Error("classic assets must be standalone");
-  const bytes = await result.outputs[0]!.arrayBuffer();
+  const output = result.outputs[0]!;
+  const bytes = startup
+    ? new TextEncoder().encode(await compact(await output.text(), false)).buffer
+    : await output.arrayBuffer();
   const name = `${createHash("sha256").update(new Uint8Array(bytes)).digest("hex").slice(0, 16)}.js`;
   await Bun.write(join(outdir, name), bytes);
   outputs.push(name);

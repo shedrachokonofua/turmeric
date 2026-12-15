@@ -1931,7 +1931,15 @@ async fn restricted_readers() {
         .collect();
     assert_eq!(
         replay_columns,
-        vec!["project_id", "session_id", "seq", "chunk", "asset_refs"],
+        vec![
+            "project_id",
+            "session_id",
+            "seq",
+            "chunk",
+            "first_ts",
+            "last_ts",
+            "asset_refs"
+        ],
         "the replay projection is the closed metadata set"
     );
 
