@@ -167,11 +167,52 @@ pub(super) fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name":"diff_dom","description":"Observed DOM mutations in epoch milliseconds","annotations":ro,"inputSchema":{"type": "object", "required": ["project_id", "session_id", "since_ms", "until_ms"], "properties": {"project_id": {"type": "string"}, "session_id": {"type": "string"}, "since_ms": {"type": "integer"}, "until_ms": {"type": "integer"}}}}),
-        json!({"name":"inspect_interaction","description":"Linked event, network and error IDs","annotations":ro,"inputSchema":{"type": "object", "required": ["project_id", "session_id", "interaction_id"], "properties": {"project_id": {"type": "string"}, "session_id": {"type": "string"}, "interaction_id": {"type": "string"}}}}),
-        json!({"name":"get_evidence","description":"Session evidence bundle or reference by UUID","annotations":ro,"inputSchema":{"type": "object", "required": ["project_id", "session_id"], "properties": {"project_id": {"type": "string"}, "session_id": {"type": "string"}, "uuid": {"type": "string"},"investigation_id":{"type":"string","format":"uuid"}}}}),
-        json!({"name": "inspect_replay",
-            "description": "Decrypt and inspect a session's rrweb replay chunks safely with PII scrubbing and size caps. Supports mode='summary' (URLs, viewport, gaps, interaction counts), 'timeline' (clicks/inputs/scrolls/DOM text with resolved selectors), or 'dom_snapshot' (semantic outline of visible UI elements).",
+            "name": "diff_dom",
+            "description": "List observed DOM mutations (added/removed nodes, text changes, attribute changes) between two epoch millisecond timestamps with PII masking.",
+            "annotations": ro,
+            "inputSchema": {
+                "type": "object",
+                "required": ["project_id", "session_id", "since_ms", "until_ms"],
+                "properties": {
+                    "project_id": { "type": "string", "format": "uuid" },
+                    "session_id": { "type": "string" },
+                    "since_ms": { "type": "integer" },
+                    "until_ms": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "inspect_interaction",
+            "description": "Inspect all events, network requests, and frontend errors sharing a single $interaction_id within a session.",
+            "annotations": ro,
+            "inputSchema": {
+                "type": "object",
+                "required": ["project_id", "session_id", "interaction_id"],
+                "properties": {
+                    "project_id": { "type": "string", "format": "uuid" },
+                    "session_id": { "type": "string" },
+                    "interaction_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_evidence",
+            "description": "Fetch a session's portable EvidenceBundle (with provenance links and coverage flags) or dereference a specific observation by UUID.",
+            "annotations": ro,
+            "inputSchema": {
+                "type": "object",
+                "required": ["project_id", "session_id"],
+                "properties": {
+                    "project_id": { "type": "string", "format": "uuid" },
+                    "session_id": { "type": "string" },
+                    "uuid": { "type": "string" },
+                    "investigation_id": { "type": "string", "format": "uuid" }
+                }
+            }
+        }),
+        json!({
+            "name": "inspect_replay",
+            "description": "Decrypt and inspect a session's rrweb replay chunks safely with PII scrubbing and size caps. Supports mode='summary' (URLs, viewport, gaps, interaction counts), 'timeline' (clicks/inputs/scrolls/DOM text with resolved selectors), or 'dom_snapshot' (semantic outline or point-in-time HTML reconstruction at at_ms with node_id/selector/search_text zoom).",
             "annotations": ro,
             "inputSchema": {
                 "type": "object",
@@ -180,7 +221,13 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "project_id": { "type": "string", "format": "uuid" },
                     "session_id": { "type": "string" },
                     "mode": { "type": "string", "enum": ["summary", "timeline", "dom_snapshot"], "description": "Inspection view (default summary)" },
-                    "at_ms":{"type":"integer"},"node_id":{"type":"integer"},"selector":{"type":"string","description":"tag, #id or .class"},"search_text":{"type":"string"},"ancestor_levels":{"type":"integer"},"max_depth":{"type":"integer"},"chunk_seq": { "type": "integer", "minimum": 0, "description": "Optional specific replay chunk sequence number" },
+                    "at_ms": { "type": "integer", "description": "Target epoch timestamp in ms for point-in-time DOM reconstruction" },
+                    "node_id": { "type": "integer", "description": "Target rrweb DOM node ID to zoom around" },
+                    "selector": { "type": "string", "description": "Simple CSS selector: tag, #id, .class, tag#id, tag.class, [attr], or [attr=\"val\"]" },
+                    "search_text": { "type": "string", "description": "Case-insensitive visible text substring to locate in the reconstructed DOM" },
+                    "ancestor_levels": { "type": "integer", "description": "Parent levels to include above a matched DOM node" },
+                    "max_depth": { "type": "integer", "description": "Max subtree depth to render in compact HTML" },
+                    "chunk_seq": { "type": "integer", "minimum": 0, "description": "Optional specific replay chunk sequence number" },
                     "since_ms": { "type": "integer", "description": "Optional start epoch timestamp in ms (timeline mode)" },
                     "until_ms": { "type": "integer", "description": "Optional end epoch timestamp in ms (timeline mode)" },
                     "max_chunks": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Max chunks to decrypt (default 8)" },
