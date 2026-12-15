@@ -23,6 +23,9 @@ stages:
   - images
 
 include:
+  - component: $CI_SERVER_FQDN/so/ci-templates/rust-cache@8fdbc599b3f48329ea5aa3d4db0bbea3ab70b94a
+    inputs:
+      mold: true
   - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
   - component: $CI_SERVER_FQDN/so/ci-templates/ci-image@1
     inputs:
@@ -250,15 +253,29 @@ fmt:
   script:
     - cargo fmt --all --check
 
+# Missing rerun-if-changed inputs force both embed build scripts to run on
+# every checkout. Only stabilize absent assets in jobs that never build them.
+.rust-only:
+  extends: .aether-rust-cache
+  before_script:
+    - !reference [.aether-rust-cache, before_script]
+    - |
+      for dir in ui/build sdk/browser/dist; do
+        if [ ! -e "$dir" ]; then
+          mkdir -p "$dir"
+          touch -t 200001010000 "$dir"
+        fi
+      done
+
 clippy:
   stage: check
-  extends: [.cargo-job, .on-rust]
+  extends: [.cargo-job, .on-rust, .rust-only]
   script:
     - cargo clippy --workspace --all-targets --locked -- -D warnings
 
 build:
   stage: check
-  extends: [.cargo-job, .on-rust]
+  extends: [.cargo-job, .on-rust, .rust-only]
   script:
     - cargo build --workspace --locked
 
