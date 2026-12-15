@@ -65,38 +65,56 @@ Every cell below is synthesized from primary-source research across 20+ tools in
 
 ```mermaid
 flowchart TB
-  subgraph Client["Any Web App (React, Svelte, Vue, SSR, 3rd-party)"]
-    SDK["@turmeric/browser SDK (~16.7 KiB gz)\n(autocapture, 12 frustration + 6 responsive checks,\nWeb Vitals + LoAF, fetch/XHR + traceparent, errors, lazy rrweb)"]
+  SDK["<b>Browser + @turmeric/browser</b><br/>~16.7 KiB gz · autocapture · rrweb · vitals · responsive"]:::ext
+  CADDY["<b>Caddy + edge/caddy</b><br/>HTML inject · forward_auth identity · HMAC tokens · CSP · fail-open"]:::turmeric
+
+  APP["<b>Your Web App</b><br/>React · Svelte · Vue · SSR"]:::ext
+  OTEL["<b>OTel Collector</b><br/>backend traces"]:::ext
+
+  INGEST["<b>turmeric ingest</b><br/>token verify · PII floor · quota ladder"]:::turmeric
+  NATS[("<b>NATS JetStream</b><br/>R3 · mTLS")]:::store
+  WORKER["<b>turmeric worker</b><br/>symbolication · encryption · asset dedupe"]:::turmeric
+
+  subgraph Data["Data & State"]
+    CH[("<b>ClickHouse</b><br/>turmeric.* + otel.otel_traces<br/>per-project row policies")]:::store
+    S3[("<b>S3 Object Storage</b><br/>encrypted replay · deduped assets<br/>sourcemaps")]:::store
+    PG[("<b>PostgreSQL 17</b><br/>control plane · RBAC<br/>workspace · OCSF audit")]:::store
   end
 
-  subgraph Edge["Edge Proxy (Caddy)"]
-    CADDY["edge/caddy module\n(streaming <head> injection, forward_auth identity,\nHMAC tokens, SRI + CSP, consent, js-profiling, fail-open)"]
-  end
+  API["<b>turmeric api</b><br/>M5 query compiler · derive · AI scanners · OIDC / workload JWT"]:::turmeric
 
-  subgraph Core["Turmeric Single Rust Binary (bins/turmeric)"]
-    INGEST["turmeric ingest\n(token verify, redaction floor, quota ladder)"]
-    WORKER["turmeric worker\n(JetStream consumer, sourcemap symbolication,\nreplay envelope encryption & asset dedupe)"]
-    API["turmeric api\n(M5 Insights, ClickHouse SQL, Debug & Derive,\n37-tool MCP /mcp, AI Scanners, OIDC/JWT, Embedded UI /app)"]
-  end
+  UI(["<b>Exploration UI</b><br/>/app · OIDC SSO"]):::consumer
+  MCP(["<b>Coding Agents</b><br/>/mcp · 37 tools"]):::consumer
+  IAC(["<b>OpenTofu / REST</b><br/>/api/v1 · OpenAPI 3.1"]):::consumer
 
-  subgraph Data["Data & Observability"]
-    NATS["NATS JetStream (R3, mTLS)"]
-    CH["ClickHouse\n(turmeric.* + otel.otel_traces)"]
-    PG["PostgreSQL 17\n(control plane, RBAC, workspace, AI, OCSF audit)"]
-    S3["S3 Object Storage\n(encrypted replay, deduped assets, sourcemaps)"]
-  end
-
-  SDK --> CADDY
+  SDK <-->|"HTML · /_turmeric/*"| CADDY
+  CADDY -->|"reverse_proxy + traceparent"| APP
   CADDY -->|"/_turmeric/e"| INGEST
-  CADDY -->|"/_turmeric/s/*.js"| API
-  INGEST --> NATS
+
+  APP --> OTEL
+  OTEL -.->|"shared trace_id"| CH
+
+  INGEST -->|"PubAck R3"| NATS
   NATS --> WORKER
   WORKER --> CH
   WORKER --> S3
-  API --> CH
-  API --> PG
-  API --> S3
+
+  CH --> API
+  S3 --> API
+  PG <--> API
+
+  API --> UI
+  API --> MCP
+  API <--> IAC
+
+  classDef turmeric fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#451a03
+  classDef ext fill:#f1f5f9,stroke:#64748b,stroke-width:1.5px,color:#0f172a
+  classDef store fill:#e0f2fe,stroke:#0284c7,stroke-width:1.5px,color:#0c4a6e
+  classDef consumer fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
+  style Data fill:transparent,stroke:#94a3b8,stroke-dasharray:4 4
 ```
+
+> `turmeric ingest`, `turmeric worker`, and `turmeric api` all run from one multi-role Rust binary (`bins/turmeric`); `edge/caddy` also proxies hashed SDK assets from `/_turmeric/s/*.js`.
 
 ---
 
