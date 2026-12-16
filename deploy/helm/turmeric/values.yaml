@@ -1,6 +1,8 @@
 image:
   repository: ""
+  tag: ""
   digest: ""
+  pullPolicy: ""
   pullSecrets: []
 telemetry:
   # OTLP/HTTP endpoint of aether's collector; empty keeps export off and
@@ -118,6 +120,10 @@ turmeric:
   migrate:
     resources: {}
     ttlSecondsAfterFinished: 300
+    # Run `turmeric migrate` as an initContainer on every role Deployment so
+    # image-only rollouts (e.g. aether-k8s-roller on :main) apply schema
+    # changes before the new binary serves traffic. Serialized via pg_advisory_lock.
+    initContainer: false
 ingress:
   enabled: false
   className: ""

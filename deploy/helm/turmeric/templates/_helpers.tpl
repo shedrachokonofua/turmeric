@@ -1,10 +1,23 @@
 {{- define "turmeric.image" -}}
 {{- $repo := required "image.repository is required" .Values.image.repository -}}
-{{- $digest := required "image.digest is required" .Values.image.digest -}}
-{{- if or (not (regexMatch "^sha256:[a-f0-9]{64}$" $digest)) (contains "@" $repo) (contains ":" (last (splitList "/" $repo))) -}}
-{{- fail "image must be an untagged repository and a sha256 digest" -}}
+{{- $digest := .Values.image.digest | default "" -}}
+{{- $tag := .Values.image.tag | default "" -}}
+{{- if or (contains "@" $repo) (contains ":" (last (splitList "/" $repo))) -}}
+{{- fail "image.repository must be an untagged repository" -}}
+{{- end -}}
+{{- if $digest -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) -}}
+{{- fail "image.digest must be a sha256 digest" -}}
 {{- end -}}
 {{- printf "%s@%s" $repo $digest -}}
+{{- else if $tag -}}
+{{- if not (regexMatch "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" $tag) -}}
+{{- fail "image.tag must be a valid OCI tag" -}}
+{{- end -}}
+{{- printf "%s:%s" $repo $tag -}}
+{{- else -}}
+{{- fail "image.digest or image.tag is required" -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "turmeric.config" -}}
@@ -111,6 +124,9 @@ orgs = {{ . | toJson }}
 {{- define "turmeric.container" -}}
 - name: {{ .role }}
   image: {{ include "turmeric.image" .root | quote }}
+  {{- with .root.Values.image.pullPolicy }}
+  imagePullPolicy: {{ . }}
+  {{- end }}
   args: ["--config", "/etc/turmeric/turmeric.toml", {{ .role | quote }}]
   env:
   {{- $keys := .root.Values.secrets.keys }}

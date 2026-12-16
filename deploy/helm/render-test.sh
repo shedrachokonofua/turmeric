@@ -214,7 +214,20 @@ END {
     failures=$((failures + 1))
 fi
 if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set image.digest= >/dev/null 2>&1; then
-    printf '%s\n' 'FAIL: rendering without an image digest must fail' >&2
+    printf '%s\n' 'FAIL: rendering without an image digest or tag must fail' >&2
+    failures=$((failures + 1))
+fi
+if ! tagged=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set image.digest= --set image.tag=main --set image.pullPolicy=Always --set turmeric.migrate.initContainer=true); then
+    printf '%s\n' 'FAIL: tag + pullPolicy + migrate initContainer must render' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$tagged" | grep -q 'image: "example.test/turmeric:main"'; then
+    printf '%s\n' 'FAIL: image.tag=main must render repository:main' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$tagged" | grep -q 'imagePullPolicy: Always'; then
+    printf '%s\n' 'FAIL: image.pullPolicy=Always must render imagePullPolicy' >&2
+    failures=$((failures + 1))
+elif [ "$(printf '%s\n' "$tagged" | grep -c '^ *initContainers:$')" -ne 3 ]; then
+    printf '%s\n' 'FAIL: turmeric.migrate.initContainer=true must render an initContainer on all 3 role Deployments' >&2
     failures=$((failures + 1))
 fi
 if ! empty=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set telemetry.otlpEndpoint=); then

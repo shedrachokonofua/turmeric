@@ -36,6 +36,10 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if $.Values.turmeric.migrate.initContainer }}
+      initContainers:
+        {{- include "turmeric.container" (dict "root" $ "role" "migrate") | nindent 8 }}
+      {{- end }}
       containers:
         {{- include "turmeric.container" (dict "root" $ "role" $role) | nindent 8 }}
       volumes:
