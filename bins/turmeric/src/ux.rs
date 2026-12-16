@@ -6,9 +6,9 @@ use turmeric_control::Control;
 use uuid::Uuid;
 
 const QUERY: &str = r#"
-WITH ? AS project, toDateTime(?) AS stop, stop - INTERVAL 1 MINUTE AS start,
+WITH ? AS project, toDateTime(?) AS stop, stop - INTERVAL 1 MINUTE AS ux_window_start,
 versions AS (SELECT session_id,argMax(release,ts) AS rev FROM turmeric.events
-WHERE project_id=project AND ts>=start AND ts<stop GROUP BY session_id),
+WHERE project_id=project AND ts>=ux_window_start AND ts<stop GROUP BY session_id),
 allowed AS (SELECT rev FROM versions WHERE match(rev,'^[A-Za-z0-9_.-]{1,48}$') GROUP BY rev ORDER BY count() DESC,rev LIMIT 8)
 SELECT metric,if(ver IN (SELECT rev FROM allowed),ver,'') AS version,label,count() AS n,sum(x) AS total,
  countIf(x<=0.1) AS a,countIf(x<=1) AS b,countIf(x<=100) AS c,countIf(x<=500) AS d,countIf(x<=2500) AS e
@@ -16,19 +16,19 @@ FROM (
 SELECT 'sessions' AS metric,rev AS ver,'' AS label,0. AS x FROM versions WHERE session_id!='' AND session_id IN
  (SELECT session_id FROM turmeric.sessions AS s WHERE project_id=project
   AND session_id IN (SELECT session_id FROM versions) GROUP BY session_id
-  HAVING minMerge(s.start)>=stop-INTERVAL 1 MINUTE AND minMerge(s.start)<stop)
+  HAVING minMerge(s.start)>=ux_window_start AND minMerge(s.start)<stop)
 UNION ALL
 SELECT if(event IN ('$coverage','$replay_blocked'),'capture.coverage','frustration.signals'),release,
  multiIf(event='$replay_blocked','replay_blocked',event!='$coverage',event,
  JSONExtractString(properties,'reason') IN ('replay_blocked','idle_paused','network_body_truncated','errors_rate_capped'),JSONExtractString(properties,'reason'),'other'),0.
- FROM turmeric.events WHERE project_id=project AND ts>=start AND ts<stop AND event IN ('$coverage','$replay_blocked','$rageclick','$dead_click','$slow_click','$error_click','$api_error_click','$responsive_issue','$mouse_thrash','$excessive_scroll','$hover_thrash','$field_thrash','$zero_click_page','$inactivity','$back_and_forth')
+ FROM turmeric.events WHERE project_id=project AND ts>=ux_window_start AND ts<stop AND event IN ('$coverage','$replay_blocked','$rageclick','$dead_click','$slow_click','$error_click','$api_error_click','$responsive_issue','$mouse_thrash','$excessive_scroll','$hover_thrash','$field_thrash','$zero_click_page','$inactivity','$back_and_forth')
 UNION ALL
-SELECT 'errors',release,if(kind IN ('exception','console','unhandledrejection'),kind,'other'),0. FROM turmeric.errors WHERE project_id=project AND ts>=start AND ts<stop
+SELECT 'errors',release,if(kind IN ('exception','console','unhandledrejection'),kind,'other'),0. FROM turmeric.errors WHERE project_id=project AND ts>=ux_window_start AND ts<stop
 UNION ALL
 SELECT 'network.duration',rev,if(ifNull(status,0) BETWEEN 100 AND 599,concat(toString(intDiv(ifNull(status,0),100)),'xx'),'unknown'),duration
- FROM turmeric.network LEFT ANY JOIN versions USING(session_id) WHERE project_id=project AND ts>=start AND ts<stop AND isFinite(duration)
+ FROM turmeric.network LEFT ANY JOIN versions USING(session_id) WHERE project_id=project AND ts>=ux_window_start AND ts<stop AND isFinite(duration)
 UNION ALL
-SELECT concat('vitals.',lower(name)),release,'',value FROM turmeric.vitals WHERE project_id=project AND ts>=start AND ts<stop AND lower(name) IN ('lcp','inp','cls','ttfb') AND isFinite(value)
+SELECT concat('vitals.',lower(name)),release,'',value FROM turmeric.vitals WHERE project_id=project AND ts>=ux_window_start AND ts<stop AND lower(name) IN ('lcp','inp','cls','ttfb') AND isFinite(value)
 ) GROUP BY metric,version,label"#;
 
 #[derive(clickhouse::Row, serde::Deserialize)]
@@ -277,4 +277,5 @@ fn product_resource_and_delta_buckets() {
     assert_eq!(metrics[1]["sum"]["aggregationTemporality"], 2);
     assert_eq!(metrics[1]["sum"]["dataPoints"][0]["asInt"], "6");
     assert_eq!(metrics[0]["histogram"]["dataPoints"][0]["count"], "3");
+    assert!(!QUERY.contains("AS start"));
 }
