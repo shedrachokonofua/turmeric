@@ -52,3 +52,17 @@ describe("redactUrl", () => {
   }
 });
 
+describe("redactText linear performance", () => {
+  test("stays linear on large double-escaped JSON bodies with many escaped quotes", () => {
+    const inner = JSON.stringify({
+      items: Array.from({ length: 3000 }, (_, i) => ({ k: `key${i}`, v: `val_${i}_hello_world` })),
+    });
+    const doubled = JSON.stringify([inner]);
+    const started = performance.now();
+    const out = redactText(doubled);
+    const elapsed = performance.now() - started;
+    expect(out).toBe(doubled);
+    expect(elapsed).toBeLessThan(100);
+  });
+});
+

@@ -36,18 +36,43 @@ function oddSlash(s: string, at: number): boolean {
   while (s[--at] === "\\") n++;
   return n % 2 === 1;
 }
-// One quote pass: every `"key": "value"` whose key is a credential parameter.
-// The value class retries escaped quotes only inside a matched pair, and the
-// corpus and the opaque-header smoke pin its runtime.
-const JSON_OAUTH = /("(?:[^"\\]|\\.)*")([ \t\n\r]*:[ \t\n\r]*)"(?:[^"\\]|\\.)*"/g;
+// Linear single-pass scan for `"key": "value"` pairs whose key is a credential
+// parameter. Avoids O(N^2) regex backtracking on large bodies with escaped quotes.
+function jsonStringEnd(s: string, start: number): number {
+  for (let i = start + 1; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\\") i++;
+    else if (c === '"') return i;
+  }
+  return -1;
+}
 function redactJsonOAuth(s: string): string {
-  return s.replace(JSON_OAUTH, (m, key: string, sep: string) => {
-    try {
-      return Object.hasOwn(OAUTH_PARAMS, JSON.parse(key)) ? key + sep + '"[REDACTED:oauth]"' : m;
-    } catch {
-      return m;
+  let out = "", copied = 0, i = 0;
+  while ((i = s.indexOf('"', i)) !== -1) {
+    const end = jsonStringEnd(s, i);
+    if (end < 0) break;
+    let sep = end + 1;
+    while (sep < s.length && WS.includes(s[sep]!)) sep++;
+    if (s[sep] === ":") {
+      let val = sep + 1;
+      while (val < s.length && WS.includes(s[val]!)) val++;
+      if (s[val] === '"') {
+        const valEnd = jsonStringEnd(s, val);
+        if (valEnd < 0) break;
+        const key = s.slice(i, end + 1);
+        let redact = false;
+        try { redact = Object.hasOwn(OAUTH_PARAMS, JSON.parse(key)); } catch {}
+        if (redact) {
+          out += s.slice(copied, val) + '"[REDACTED:oauth]"';
+          copied = valEnd + 1;
+        }
+        i = valEnd + 1;
+        continue;
+      }
     }
-  });
+    i = end + 1;
+  }
+  return copied ? out + s.slice(copied) : s;
 }
 
 // The text floor: JSON credential fields, then the OAuth value spans, then the
