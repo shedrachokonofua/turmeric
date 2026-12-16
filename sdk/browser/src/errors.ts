@@ -1,5 +1,5 @@
 import {interaction} from "./interaction.ts";
-import { redactErrorRecord, redactText } from "./redact.ts";
+import { redactErrorRecord, redactText, redactUrl } from "./redact.ts";
 import type { ConsoleLevel, ErrorRecord, StackFrame } from "./wire.gen.ts";
 
 /**
@@ -186,7 +186,7 @@ function patchTarget(current: State, target: EventTarget): void {
   try {
     target.addEventListener("securitypolicyviolation",event=>{
       const v=event as SecurityPolicyViolationEvent;
-      if(current.options?.errors&&!(v.effectiveDirective==="worker-src"&&(!v.blockedURI||v.blockedURI==="blob"||v.blockedURI.startsWith("blob:")||v.blockedURI.includes("/_turmeric/"))))captureException(current,current.options,null,{message:"CSP "+v.effectiveDirective},"exception");
+      if(current.options?.errors&&!(v.effectiveDirective==="worker-src"&&(!v.blockedURI||v.blockedURI==="blob"||v.blockedURI.startsWith("blob:")||v.blockedURI.includes("/_turmeric/"))))captureException(current,current.options,null,{message:"CSP "+v.effectiveDirective+(v.blockedURI?" ("+redactUrl(v.blockedURI).split(/[?#]/)[0]!.slice(0,80)+")":"")},"exception");
     });
     target.addEventListener("error", (event: Event) => handleError(current, target, event),true);
     target.addEventListener("unhandledrejection", (event: Event) => handleRejection(current, event));

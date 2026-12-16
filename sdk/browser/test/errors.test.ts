@@ -113,6 +113,14 @@ test("resource errors are recorded", () => {
   s.target.dispatchEvent(event); flushErrorCapture();
   expect(s.rows[0]?.message).toBe("Failed resource img");
 });
+test("CSP violations include redacted blockedURI and ignore own worker-src probes", () => {
+  const s = setup();
+  s.target.dispatchEvent(Object.assign(new Event("securitypolicyviolation"), { effectiveDirective: "worker-src", blockedURI: "blob" }));
+  s.target.dispatchEvent(Object.assign(new Event("securitypolicyviolation"), { effectiveDirective: "script-src", blockedURI: "eval" }));
+  s.target.dispatchEvent(Object.assign(new Event("securitypolicyviolation"), { effectiveDirective: "script-src", blockedURI: "https://cdn.example/app.js?token=secret" }));
+  flushErrorCapture();
+  expect(s.rows.map(r => r.message)).toEqual(["CSP script-src (eval)", "CSP script-src (https://cdn.example/app.js)"]);
+});
 test("init delivers coalesced console records through diagnostics on explicit flush", async () => {
   const bodies: string[] = [];
   const instance = await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.test", outbox: createMemoryOutbox(), gzip: false, fetch: async (_url, options) => { bodies.push(String(options?.body)); return new Response(null, { status: 200 }); }, setInterval: () => 0, lifecycle: { on() {} }, features: { console: true, errors: true, network: false, navigation: false, autocapture: false } });
