@@ -185,7 +185,8 @@ function patchTarget(current: State, target: EventTarget): void {
   current.targets.add(target);
   try {
     target.addEventListener("securitypolicyviolation",event=>{
-      if(current.options?.errors)captureException(current,current.options,null,{message:"CSP "+(event as SecurityPolicyViolationEvent).effectiveDirective},"exception");
+      const v=event as SecurityPolicyViolationEvent;
+      if(current.options?.errors&&!(v.effectiveDirective==="worker-src"&&(!v.blockedURI||v.blockedURI==="blob"||v.blockedURI.startsWith("blob:")||v.blockedURI.includes("/_turmeric/"))))captureException(current,current.options,null,{message:"CSP "+v.effectiveDirective},"exception");
     });
     target.addEventListener("error", (event: Event) => handleError(current, target, event),true);
     target.addEventListener("unhandledrejection", (event: Event) => handleRejection(current, event));
