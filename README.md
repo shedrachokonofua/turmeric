@@ -355,6 +355,7 @@ cd .. && helm lint deploy/helm/turmeric
 
 - [`docs/research/README.md`](docs/research/README.md) — Primary-source landscape matrix across 20+ product analytics, replay, RUM, OSS, and collection tools
 - [`docs/research/gaps/README.md`](docs/research/gaps/README.md) — Full competitor gap sweep & PostHog surface comparison
+- [`docs/roadmap.md`](docs/roadmap.md) — Proposed integrations and acceptance tests
 - [`docs/spec.md`](docs/spec.md) — Core platform design specification
 - [`docs/spec-v2.md`](docs/spec-v2.md) — v2 specification: 10/10 capture, point-in-time DOM replay, portable `EvidenceBundle`, continuous Findings, pluggable `AgentRuntime`, and per-product OTel UX export
 - [`docs/decisions.md`](docs/decisions.md) — Architectural decision log (decisions 1–25)
