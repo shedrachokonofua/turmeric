@@ -54,9 +54,13 @@ config:
     user: default
   api:
     # Opt-in internal `/api/v1/internal/edge/snapshot` endpoint for
-    # `aether-edge-telemetry`. Enable only when L7 mTLS / AuthorizationPolicy
-    # isolates that path to the edge-telemetry puller service account.
+    # `aether-edge-telemetry`. Authenticated keylessly via projected Kubernetes
+    # ServiceAccount JWT (issuer + audience + exact subject required).
     enableEdgeSnapshot: false
+    edgeSnapshotJwt:
+      issuer: ""
+      audience: "turmeric-edge-snapshot"
+      subject: ""
     jwtIssuers: []
     signals: { url: "", existingSecret: "" }
     agentRuntime:

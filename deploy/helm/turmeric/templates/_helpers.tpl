@@ -203,8 +203,15 @@ orgs = {{ . | toJson }}
     - name: TURMERIC_CLICKHOUSE_READERS
       value: /etc/turmeric/readers/credentials.json
     {{- if .root.Values.config.api.enableEdgeSnapshot }}
+    {{- $snapJwt := .root.Values.config.api.edgeSnapshotJwt | default dict }}
     - name: TURMERIC_ENABLE_EDGE_SNAPSHOT
       value: "1"
+    - name: TURMERIC_EDGE_SNAPSHOT_JWT_ISSUER
+      value: {{ required "config.api.edgeSnapshotJwt.issuer is required when config.api.enableEdgeSnapshot is true" $snapJwt.issuer | quote }}
+    - name: TURMERIC_EDGE_SNAPSHOT_JWT_AUDIENCE
+      value: {{ default "turmeric-edge-snapshot" $snapJwt.audience | quote }}
+    - name: TURMERIC_EDGE_SNAPSHOT_JWT_SUBJECT
+      value: {{ required "config.api.edgeSnapshotJwt.subject is required when config.api.enableEdgeSnapshot is true" $snapJwt.subject | quote }}
     {{- end }}
   {{- end }}
   {{- if and (eq .role "ingest") .root.Values.config.ingest.trustEdgeReceivedAt }}

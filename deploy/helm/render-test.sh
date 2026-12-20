@@ -430,6 +430,8 @@ elif printf '%s\n' "$tls_migrate" | grep -q 'TURMERIC_NATS_'; then
 fi
 if ! edge_deploy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
     --set config.api.enableEdgeSnapshot=true \
+    --set-string config.api.edgeSnapshotJwt.issuer=https://oidc.k8s.example \
+    --set-string config.api.edgeSnapshotJwt.subject=system:serviceaccount:turmeric:aether-edge-telemetry \
     --set config.ingest.trustEdgeReceivedAt=true \
     --set-string 'turmeric.api.serviceLabels.istio\.io/use-waypoint=turmeric-waypoint'); then
     printf '%s\n' 'FAIL: rendering edge snapshot / trustEdgeReceivedAt / serviceLabels' >&2
@@ -437,6 +439,14 @@ if ! edge_deploy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmer
 else
     if [ "$(printf '%s\n' "$edge_deploy" | grep -c 'name: TURMERIC_ENABLE_EDGE_SNAPSHOT')" -ne 1 ]; then
         printf '%s\n' 'FAIL: expected exactly one TURMERIC_ENABLE_EDGE_SNAPSHOT env var' >&2
+        failures=$((failures + 1))
+    fi
+    if [ "$(printf '%s\n' "$edge_deploy" | grep -c 'name: TURMERIC_EDGE_SNAPSHOT_JWT_ISSUER')" -ne 1 ]; then
+        printf '%s\n' 'FAIL: expected exactly one TURMERIC_EDGE_SNAPSHOT_JWT_ISSUER env var' >&2
+        failures=$((failures + 1))
+    fi
+    if [ "$(printf '%s\n' "$edge_deploy" | grep -c 'name: TURMERIC_EDGE_SNAPSHOT_JWT_SUBJECT')" -ne 1 ]; then
+        printf '%s\n' 'FAIL: expected exactly one TURMERIC_EDGE_SNAPSHOT_JWT_SUBJECT env var' >&2
         failures=$((failures + 1))
     fi
     if [ "$(printf '%s\n' "$edge_deploy" | grep -c 'name: TURMERIC_TRUST_EDGE_RECEIVED_AT')" -ne 1 ]; then

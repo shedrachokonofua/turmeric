@@ -1,6 +1,7 @@
 //! Database-backed edge configuration selected by `X-Turmeric-Project`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Request, State},
@@ -14,7 +15,7 @@ use turmeric_control::Error as ControlError;
 use turmeric_token::remote_config::{RemoteConfigClaims, sign as sign_remote_config};
 use uuid::Uuid;
 
-use crate::{AppState, Problem};
+use crate::{AppState, Problem, jwt};
 
 /// The header that selects the project when the route reads the control plane.
 pub const PROJECT_HEADER: &str = "x-turmeric-project";
@@ -76,16 +77,87 @@ fn snapshot_enabled() -> bool {
     )
 }
 
+struct SnapshotJwtConfig {
+    issuer: String,
+    audience: String,
+    subject: String,
+}
+
+fn snapshot_jwt_config() -> Option<SnapshotJwtConfig> {
+    if !snapshot_enabled() {
+        return None;
+    }
+    let issuer = std::env::var("TURMERIC_EDGE_SNAPSHOT_JWT_ISSUER")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let subject = std::env::var("TURMERIC_EDGE_SNAPSHOT_JWT_SUBJECT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let audience = std::env::var("TURMERIC_EDGE_SNAPSHOT_JWT_AUDIENCE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "turmeric-edge-snapshot".to_owned());
+    Some(SnapshotJwtConfig {
+        issuer,
+        audience,
+        subject,
+    })
+}
+
+fn snapshot_jwks() -> Option<&'static (jwt::JwksCache, reqwest::Client)> {
+    static CACHE: OnceLock<Option<(jwt::JwksCache, reqwest::Client)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .ok()
+                .map(|http| (jwt::JwksCache::default(), http))
+        })
+        .as_ref()
+}
+
 /// Internal snapshot endpoint for `aether-edge-telemetry` KV/R2 sync.
-/// Disabled by default unless `TURMERIC_ENABLE_EDGE_SNAPSHOT=1` is set; when
-/// enabled, restrict access strictly to the puller ServiceAccount via Istio
-/// Ambient mTLS `AuthorizationPolicy` and `CiliumNetworkPolicy`.
+///
+/// Keyless, fail-closed authentication: disabled (`404`) unless
+/// `TURMERIC_ENABLE_EDGE_SNAPSHOT=1` AND both `TURMERIC_EDGE_SNAPSHOT_JWT_ISSUER`
+/// and `TURMERIC_EDGE_SNAPSHOT_JWT_SUBJECT` are set. Requires a valid asymmetric
+/// Kubernetes projected ServiceAccount Bearer JWT matching issuer, audience, and
+/// exact subject (`401` missing/invalid, `403` wrong subject).
 ///
 /// Uses a deterministic `iat` derived from `remote_config_version` so unchanged
 /// projects hash identically across 30s polls without churning Cloudflare KV.
-pub async fn snapshot_route(State(state): State<AppState>) -> Response {
-    if !snapshot_enabled() {
+pub async fn snapshot_route(State(state): State<AppState>, request: Request) -> Response {
+    let Some(jwt_cfg) = snapshot_jwt_config() else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(token) = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Problem::unauthorized().into_response();
+    };
+    let Some((jwks, http)) = snapshot_jwks() else {
+        return Problem::internal().into_response();
+    };
+    if let Err(problem) = jwt::verify_service_jwt(
+        jwks,
+        http,
+        token,
+        &jwt_cfg.issuer,
+        &jwt_cfg.audience,
+        &jwt_cfg.subject,
+    )
+    .await
+    {
+        return problem.into_response();
     }
     let entries = match state.control.edge_snapshot().await {
         Ok(entries) => entries,

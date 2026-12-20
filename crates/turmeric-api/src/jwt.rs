@@ -282,6 +282,10 @@ async fn fetch_keys(
     };
     let set: JwkSet = http
         .get(&jwks_uri)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/jwk-set+json, application/json, */*",
+        )
         .send()
         .await
         .map_err(|e| JwtError::Upstream(format!("JWKS fetch failed: {e}")))?
@@ -538,6 +542,86 @@ impl JwtVerifier {
             }
         }
     }
+}
+
+/// Verifies an asymmetric OIDC / Kubernetes ServiceAccount Bearer JWT against
+/// a single expected issuer, audience, and exact subject (keyless internal auth).
+pub async fn verify_service_jwt(
+    jwks: &JwksCache,
+    http: &reqwest::Client,
+    token: &str,
+    expected_issuer: &str,
+    expected_audience: &str,
+    expected_subject: &str,
+) -> Result<(), Problem> {
+    verify_service_jwt_inner(
+        jwks,
+        http,
+        token,
+        expected_issuer,
+        expected_audience,
+        expected_subject,
+    )
+    .await
+    .map_err(JwtError::into_problem)
+}
+
+async fn verify_service_jwt_inner(
+    jwks: &JwksCache,
+    http: &reqwest::Client,
+    token: &str,
+    expected_issuer: &str,
+    expected_audience: &str,
+    expected_subject: &str,
+) -> Result<(), JwtError> {
+    if !looks_like_jwt(token) {
+        return Err(JwtError::Unauthorized);
+    }
+    let header = decode_header(token).map_err(|_| JwtError::Unauthorized)?;
+    if !ALLOWED_ALGORITHMS.contains(&header.alg) {
+        return Err(JwtError::Unauthorized);
+    }
+
+    let unverified = peek_claims(token)?;
+    let raw_iss = unverified
+        .get("iss")
+        .and_then(Value::as_str)
+        .ok_or(JwtError::Unauthorized)?;
+    let normalized_expected = expected_issuer.trim().trim_end_matches('/');
+    if raw_iss.trim_end_matches('/') != normalized_expected {
+        return Err(JwtError::Unauthorized);
+    }
+
+    let jwk = jwks
+        .key_for(http, normalized_expected, header.kid.as_deref())
+        .await?;
+
+    if let Some(pinned) = jwk.common.key_algorithm
+        && pinned != KeyAlgorithm::from(header.alg)
+    {
+        return Err(JwtError::Unauthorized);
+    }
+
+    let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|_| JwtError::Unauthorized)?;
+    let mut validation = Validation::new(header.alg);
+    validation.set_issuer(&[raw_iss]);
+    validation.set_audience(&[expected_audience]);
+    validation.set_required_spec_claims(&["exp", "aud", "iss", "sub"]);
+    validation.leeway = 60;
+
+    let verified =
+        decode::<Value>(token, &decoding_key, &validation).map_err(|_| JwtError::Unauthorized)?;
+    let sub = verified
+        .claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if sub != expected_subject {
+        return Err(JwtError::Forbidden(
+            "service account subject is not authorized for edge snapshot".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns true if a bearer token has the 3-segment compact JWS shape (`a.b.c`).
