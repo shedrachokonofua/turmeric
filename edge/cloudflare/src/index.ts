@@ -39,9 +39,15 @@ const REPLAY_PATH = "/_turmeric/r";
 const RENEW_PATH = "/_turmeric/renew";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export interface InjectedConsent {
+  analytics: boolean;
+  replay: boolean;
+  network: boolean;
+}
+
 interface ConsentState {
   mode: "full" | "cookieless" | "declined";
-  categories: { analytics: boolean; replay: boolean; network: boolean };
+  categories: InjectedConsent;
 }
 
 function getCookie(request: Request, name: string): { value: string; present: boolean } {
@@ -143,7 +149,7 @@ async function injectHead(
   const sdk = loaded.config.sdk;
   if (!sdk) return response;
 
-  const traceparent = request.headers.get("traceparent");
+  const traceparent = response.headers.get("traceparent") ?? request.headers.get("traceparent");
   const metaTag = traceparent
     ? `<meta name="traceparent" content="${escapeAttr(traceparent)}">`
     : "";

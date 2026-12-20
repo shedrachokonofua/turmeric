@@ -315,6 +315,38 @@ caddy-build:
     - /tmp/caddy list-modules | awk '$0 == "http.handlers.turmeric" { found=1 } END { exit !found }'
     - TURMERIC_E2E_PROJECT_ID=00000000-0000-0000-0000-000000000000 TURMERIC_E2E_EDGE_CREDENTIAL=ci-adapt TURMERIC_E2E_PROJECT_B_ID=00000000-0000-0000-0000-000000000001 TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL=ci-adapt-b /tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile
 
+edge-cloudflare:
+  stage: check
+  extends: .on-edge
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - cd edge/cloudflare && bun install --frozen-lockfile && bun run typecheck && bun test && bun run build
+
+publish:edge-cloudflare:
+  stage: images
+  needs:
+    - job: build:ci
+      optional: true
+    - job: edge-cloudflare
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+  script:
+    - cd edge/cloudflare
+    - bun install --frozen-lockfile
+    - bun run build
+    - PKG_VERSION=$(bun -e 'console.log(JSON.parse(await Bun.file("package.json").text()).version)')
+    - REGISTRY_URL="https://${CI_SERVER_FQDN}/api/v4/projects/${CI_PROJECT_ID}/packages/npm"
+    - |
+      if curl -fsS -H "JOB-TOKEN: ${CI_JOB_TOKEN}" "${REGISTRY_URL}/@turmeric%2Fcloudflare" | grep -q "\"${PKG_VERSION}\""; then
+        echo "@turmeric/cloudflare@${PKG_VERSION} already published; skipping."
+        exit 0
+      fi
+    - printf '@turmeric:registry=%s/\nregistry=%s/\n//%s/api/v4/projects/%s/packages/npm/:_authToken=%s\n' "$REGISTRY_URL" "$REGISTRY_URL" "$CI_SERVER_FQDN" "$CI_PROJECT_ID" "$CI_JOB_TOKEN" > .npmrc
+    - bun publish --access public
+
 helm-test:
   stage: check
   extends: .on-helm

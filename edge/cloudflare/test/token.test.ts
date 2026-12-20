@@ -41,7 +41,7 @@ describe("tmt1 shared corpus (spec/token-vectors.json)", () => {
       } else {
         expect(result.ok).toBe(false);
         if (!result.ok) {
-          expect(result.error).toBe(tc.expect);
+          expect(result.error as string).toBe(tc.expect);
         }
       }
     });

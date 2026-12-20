@@ -1,15 +1,30 @@
 {
-  "name": "@turmeric/edge-cloudflare",
+  "name": "@turmeric/cloudflare",
   "version": "0.1.0",
-  "private": true,
+  "description": "Cloudflare Workers edge middleware for Turmeric RUM injection, token signing, and ingest proxying.",
   "type": "module",
+  "files": ["dist"],
   "exports": {
-    ".": "./src/index.ts",
-    "./token": "./src/token.ts",
-    "./config": "./src/config.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./token": {
+      "types": "./dist/token.d.ts",
+      "import": "./dist/token.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    }
   },
   "scripts": {
+    "build": "rm -rf dist && bun build ./src/index.ts ./src/token.ts ./src/config.ts --outdir ./dist --target browser --format esm && bunx tsc -p tsconfig.build.json",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
   }
 }

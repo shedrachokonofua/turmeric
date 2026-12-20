@@ -45,7 +45,13 @@ async function signRemoteConfig(keyBytes: Uint8Array, overrides?: Record<string,
       }),
     ),
   );
-  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes.buffer.slice(keyBytes.byteOffset, keyBytes.byteOffset + keyBytes.byteLength) as ArrayBuffer,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
   const sig = new Uint8Array(
     await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`tmc1.${payload}`)),
   );
@@ -303,5 +309,27 @@ describe("createTurmericEdge", () => {
     );
     expect(sdk.status).toBe(200);
     expect(await sdk.text()).toBe("/* sdk */");
+  });
+
+  test("propagates response traceparent into <meta name=\"traceparent\"> when request omits it", async () => {
+    const { fetcher } = mockTelemetryEdge();
+    const edge = createTurmericEdge({
+      projectId: PROJECT_UUID,
+      credential: "cred-1",
+      telemetryEdge: fetcher,
+      nowMs: () => NOW_MS,
+      newSessionId: () => SESSION_UUID,
+    });
+    const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const res = await edge.handle(
+      new Request(`${ORIGIN}/`),
+      async () =>
+        new Response("<!doctype html><html><head><title>App</title></head><body>ok</body></html>", {
+          headers: { "content-type": "text/html; charset=utf-8", traceparent },
+        }),
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(`<meta name="traceparent" content="${traceparent}">`);
   });
 });
