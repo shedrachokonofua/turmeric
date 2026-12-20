@@ -53,6 +53,10 @@ config:
     url: ""
     user: default
   api:
+    # Opt-in internal `/api/v1/internal/edge/snapshot` endpoint for
+    # `aether-edge-telemetry`. Enable only when L7 mTLS / AuthorizationPolicy
+    # isolates that path to the edge-telemetry puller service account.
+    enableEdgeSnapshot: false
     jwtIssuers: []
     signals: { url: "", existingSecret: "" }
     agentRuntime:
@@ -67,6 +71,9 @@ config:
         timeoutSeconds: 120
         existingSecret: ""
   ingest:
+    # Trust `X-Edge-Received-At` from buffered edge relays (`aether-edge-telemetry`).
+    # Enable only when ingest is isolated behind trusted cluster/mesh network policy.
+    trustEdgeReceivedAt: false
     # Downgrade fence (spec §7 step 4). Turn off to let an older release run
     # after the claims of probing replicas have expired.
     legacyProbe: true
@@ -111,12 +118,14 @@ turmeric:
   ingest:
     replicas: 2
     resources: {}
+    serviceLabels: {}
   worker:
     replicas: 2
     resources: {}
   api:
     replicas: 2
     resources: {}
+    serviceLabels: {}
   migrate:
     resources: {}
     ttlSecondsAfterFinished: 300

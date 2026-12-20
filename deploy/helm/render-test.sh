@@ -428,6 +428,26 @@ elif printf '%s\n' "$tls_migrate" | grep -q 'TURMERIC_NATS_'; then
     printf '%s\n' 'FAIL: migrate job must not receive NATS TLS env vars' >&2
     failures=$((failures + 1))
 fi
+if ! edge_deploy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set config.api.enableEdgeSnapshot=true \
+    --set config.ingest.trustEdgeReceivedAt=true \
+    --set-string 'turmeric.api.serviceLabels.istio\.io/use-waypoint=turmeric-waypoint'); then
+    printf '%s\n' 'FAIL: rendering edge snapshot / trustEdgeReceivedAt / serviceLabels' >&2
+    failures=$((failures + 1))
+else
+    if [ "$(printf '%s\n' "$edge_deploy" | grep -c 'name: TURMERIC_ENABLE_EDGE_SNAPSHOT')" -ne 1 ]; then
+        printf '%s\n' 'FAIL: expected exactly one TURMERIC_ENABLE_EDGE_SNAPSHOT env var' >&2
+        failures=$((failures + 1))
+    fi
+    if [ "$(printf '%s\n' "$edge_deploy" | grep -c 'name: TURMERIC_TRUST_EDGE_RECEIVED_AT')" -ne 1 ]; then
+        printf '%s\n' 'FAIL: expected exactly one TURMERIC_TRUST_EDGE_RECEIVED_AT env var' >&2
+        failures=$((failures + 1))
+    fi
+    if ! printf '%s\n' "$edge_deploy" | grep -q 'istio.io/use-waypoint: turmeric-waypoint'; then
+        printf '%s\n' 'FAIL: expected istio.io/use-waypoint label on api Service' >&2
+        failures=$((failures + 1))
+    fi
+fi
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi

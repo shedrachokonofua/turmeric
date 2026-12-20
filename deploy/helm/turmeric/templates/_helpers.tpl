@@ -202,6 +202,14 @@ orgs = {{ . | toJson }}
     {{- end }}
     - name: TURMERIC_CLICKHOUSE_READERS
       value: /etc/turmeric/readers/credentials.json
+    {{- if .root.Values.config.api.enableEdgeSnapshot }}
+    - name: TURMERIC_ENABLE_EDGE_SNAPSHOT
+      value: "1"
+    {{- end }}
+  {{- end }}
+  {{- if and (eq .role "ingest") .root.Values.config.ingest.trustEdgeReceivedAt }}
+    - name: TURMERIC_TRUST_EDGE_RECEIVED_AT
+      value: "1"
   {{- end }}
   {{- with .root.Values.telemetry.otlpEndpoint }}
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
