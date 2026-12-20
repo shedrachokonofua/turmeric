@@ -21,7 +21,26 @@ export type VerifyResult =
   | { ok: false; error: TokenError };
 
 export const TOKEN_PREFIX = "tmt1";
+export const REMOTE_CONFIG_PREFIX = "tmc1";
 export const LEEWAY_SECS = 60;
+
+export interface InjectedRemoteConfig {
+  autocapture: boolean;
+  canvas: boolean;
+  console: boolean;
+  errors: boolean;
+  flush_interval_ms: number;
+  frustration: boolean;
+  mask_all_text: boolean;
+  navigation: boolean;
+  network: boolean;
+  network_bodies: boolean;
+  profiling: boolean;
+  replay: boolean;
+  sample_rate: number;
+  vitals: boolean;
+  version: number;
+}
 const MIN_KEY_LEN = 32;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 
@@ -206,4 +225,81 @@ export async function verifyToken(
   }
 
   return { ok: true, claims };
+}
+
+/**
+ * Verifies a signed `tmc1.<payload>.<sig>` remote config envelope with HMAC-SHA256
+ * and flattens it to the `sdk-config.schema.json` `remote_config` object.
+ */
+export async function verifyRemoteConfig(
+  signed: string,
+  keyBytes: Uint8Array,
+): Promise<InjectedRemoteConfig | null> {
+  const parts = signed.split(".");
+  if (parts.length !== 3 || parts[0] !== REMOTE_CONFIG_PREFIX || !parts[1] || !parts[2]) {
+    return null;
+  }
+  const payloadBytes = base64UrlDecode(parts[1]);
+  const sigBytes = base64UrlDecode(parts[2]);
+  if (!payloadBytes || !sigBytes) return null;
+
+  const expectedSig = await hmacSha256(keyBytes, new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  if (!constantTimeEqual(sigBytes, expectedSig)) return null;
+
+  let parsed: { version?: unknown; config?: Record<string, unknown> };
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as {
+      version?: unknown;
+      config?: Record<string, unknown>;
+    };
+  } catch {
+    return null;
+  }
+  const c = parsed.config;
+  if (
+    !c ||
+    typeof parsed.version !== "number" ||
+    !Number.isSafeInteger(parsed.version) ||
+    parsed.version < 0 ||
+    parsed.version > 4294967295 ||
+    typeof c.autocapture !== "boolean" ||
+    typeof c.canvas !== "boolean" ||
+    typeof c.console !== "boolean" ||
+    typeof c.errors !== "boolean" ||
+    typeof c.flush_interval_ms !== "number" ||
+    !Number.isSafeInteger(c.flush_interval_ms) ||
+    c.flush_interval_ms < 100 ||
+    typeof c.frustration !== "boolean" ||
+    typeof c.mask_all_text !== "boolean" ||
+    typeof c.navigation !== "boolean" ||
+    typeof c.network !== "boolean" ||
+    typeof c.network_bodies !== "boolean" ||
+    typeof c.profiling !== "boolean" ||
+    typeof c.replay !== "boolean" ||
+    typeof c.sample_rate !== "number" ||
+    !Number.isFinite(c.sample_rate) ||
+    c.sample_rate < 0 ||
+    c.sample_rate > 1 ||
+    typeof c.vitals !== "boolean"
+  ) {
+    return null;
+  }
+
+  return {
+    autocapture: c.autocapture,
+    canvas: c.canvas,
+    console: c.console,
+    errors: c.errors,
+    flush_interval_ms: c.flush_interval_ms,
+    frustration: c.frustration,
+    mask_all_text: c.mask_all_text,
+    navigation: c.navigation,
+    network: c.network,
+    network_bodies: c.network_bodies,
+    profiling: c.profiling,
+    replay: c.replay,
+    sample_rate: c.sample_rate,
+    vitals: c.vitals,
+    version: parsed.version,
+  };
 }

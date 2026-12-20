@@ -1,4 +1,4 @@
-import { decodeKey } from "./token";
+import { decodeKey, verifyRemoteConfig, type InjectedRemoteConfig } from "./token";
 
 export interface EdgeConfig {
   v: 1;
@@ -23,6 +23,7 @@ export interface EdgeConfig {
 export interface LoadedEdgeConfig {
   config: EdgeConfig;
   keyBytes: Uint8Array;
+  remoteConfig: InjectedRemoteConfig;
   expiresAtMs: number;
 }
 
@@ -80,10 +81,15 @@ export class EdgeConfigCache {
       if (!keyBytes) {
         return this.cached;
       }
+      const remoteConfig = await verifyRemoteConfig(config.remote_config ?? "", keyBytes);
+      if (!remoteConfig) {
+        return this.cached;
+      }
       const ttlMs = Math.max(config.max_age_secs ?? 60, 1) * 1000;
       const loaded: LoadedEdgeConfig = {
         config,
         keyBytes,
+        remoteConfig,
         expiresAtMs: nowMs + ttlMs,
       };
       this.cached = loaded;

@@ -13,6 +13,45 @@ const KEY_BYTES = decodeKey(KEY_B64)!;
 const ORIGIN = "https://routefit.seven30.dev";
 const NOW_MS = 1_792_454_400_000;
 
+const SESSION_UUID = "019a0000-0000-7000-8000-000000000001";
+
+async function signRemoteConfig(keyBytes: Uint8Array, overrides?: Record<string, unknown>): Promise<string> {
+  const b64url = (bytes: Uint8Array) =>
+    Buffer.from(bytes).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  const payload = b64url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        kid: "k1",
+        project: "routefit",
+        version: 1,
+        iat: 1,
+        config: {
+          autocapture: true,
+          canvas: false,
+          console: true,
+          errors: true,
+          flush_interval_ms: 3000,
+          frustration: true,
+          mask_all_text: false,
+          navigation: true,
+          network: true,
+          network_bodies: true,
+          profiling: true,
+          replay: true,
+          sample_rate: 1,
+          vitals: true,
+          ...overrides,
+        },
+      }),
+    ),
+  );
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`tmc1.${payload}`)),
+  );
+  return `tmc1.${payload}.${b64url(sig)}`;
+}
+
 const SAMPLE_CONFIG: EdgeConfig = {
   v: 1,
   project: "routefit",
@@ -24,7 +63,7 @@ const SAMPLE_CONFIG: EdgeConfig = {
     path: "/_turmeric/s/0123456789abcdef.js",
     integrity: "sha384-testintegrity",
   },
-  remote_config: "tmc1.eyJ2IjoxfQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  remote_config: await signRemoteConfig(KEY_BYTES),
   max_age_secs: 60,
 };
 
@@ -67,17 +106,19 @@ function mockTelemetryEdge(opts?: { failConfig?: boolean }) {
 }
 
 describe("createTurmericEdge", () => {
-  test("injects SDK + traceparent into HTML and sets Document-Policy", async () => {
+  test("injects #turmeric-config JSON block + SDK + traceparent and respects consent modes", async () => {
     const { fetcher, calls } = mockTelemetryEdge();
     const edge = createTurmericEdge({
       projectId: PROJECT_UUID,
       credential: "cred-1",
       telemetryEdge: fetcher,
+      release: "rel-1",
       getUser: () => "ada@seven30.dev",
       nowMs: () => NOW_MS,
-      newSessionId: () => "sess-1",
+      newSessionId: () => SESSION_UUID,
     });
 
+    // Absent consent cookie -> cookieless bootstrap JSON block
     const res = await edge.handle(
       new Request(`${ORIGIN}/dashboard`, {
         headers: { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" },
@@ -89,14 +130,53 @@ describe("createTurmericEdge", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(res.headers.get("document-policy")).toBe("js-profiling");
+    expect(res.headers.get("turmeric-injected")).toBe("v1");
+    expect(res.headers.get("x-release")).toBe("rel-1");
     const html = await res.text();
     expect(html).toContain('<meta name="traceparent" content="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01">');
     expect(html).toContain('src="/_turmeric/s/0123456789abcdef.js"');
     expect(html).toContain('integrity="sha384-testintegrity"');
-    expect(html).toContain("data-turmeric-token=\"tmt1.");
+    const cfgMatch = html.match(/<script type="application\/json" id="turmeric-config" data-turmeric="v1">([^<]+)<\/script>/);
+    expect(cfgMatch).not.toBeNull();
+    const cfg = JSON.parse(cfgMatch![1]!);
+    expect(cfg.v).toBe(1);
+    expect(cfg.token).toMatch(/^tmt1\./);
+    expect(cfg.session_id).toBe(SESSION_UUID);
+    expect(cfg.distinct_id).toBeNull();
+    expect(cfg.user).toBe("ada@seven30.dev");
+    expect(cfg.renew_url).toBe("/_turmeric/renew");
+    expect(cfg.release).toBe("rel-1");
+    expect(cfg.cookieless).toBe(true);
+    expect(cfg.consent).toEqual({ analytics: false, replay: false, network: false });
+    expect(cfg.remote_config.version).toBe(1);
+    expect(cfg.remote_config.autocapture).toBe(true);
     expect(calls[0].headers.get("x-turmeric-project")).toBe(PROJECT_UUID);
     expect(calls[0].headers.get("authorization")).toBe("Bearer cred-1");
+
+    // Full consent cookie -> full mode + Document-Policy + turmeric_did cookie
+    const fullRes = await edge.handle(
+      new Request(`${ORIGIN}/dashboard`, {
+        headers: { cookie: "turmeric_consent=analytics,replay,network" },
+      }),
+      async () =>
+        new Response("<!doctype html><html><head><title>Hi</title></head><body>ok</body></html>", {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+    );
+    expect(fullRes.headers.get("document-policy")).toBe("js-profiling");
+    expect(fullRes.headers.get("set-cookie")).toContain(`turmeric_did=${SESSION_UUID}`);
+
+    // Declined consent cookie -> untouched HTML
+    const declinedRes = await edge.handle(
+      new Request(`${ORIGIN}/dashboard`, {
+        headers: { cookie: "turmeric_consent=none" },
+      }),
+      async () =>
+        new Response("<!doctype html><html><head><title>Hi</title></head><body>ok</body></html>", {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+    );
+    expect(declinedRes.headers.get("turmeric-injected")).toBeNull();
   });
 
   test("fails open when edge/config is unavailable", async () => {

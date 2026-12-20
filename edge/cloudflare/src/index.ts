@@ -1,8 +1,16 @@
 import { EdgeConfigCache, type FetcherLike, type LoadedEdgeConfig } from "./config";
-import { mintToken, verifyToken, type TokenClaims } from "./token";
+import { mintToken, verifyToken, type InjectedRemoteConfig, type TokenClaims } from "./token";
 
 export { EdgeConfigCache, type EdgeConfig, type FetcherLike, type LoadedEdgeConfig } from "./config";
-export { decodeKey, mintToken, verifyToken, type TokenClaims, type TokenError } from "./token";
+export {
+  decodeKey,
+  mintToken,
+  verifyRemoteConfig,
+  verifyToken,
+  type InjectedRemoteConfig,
+  type TokenClaims,
+  type TokenError,
+} from "./token";
 
 export interface TurmericEdgeOptions {
   /** Project UUID used for X-Turmeric-Project against edge/config. */
@@ -11,6 +19,10 @@ export interface TurmericEdgeOptions {
   credential: string;
   /** Cloudflare Service Binding to the private aether-edge-telemetry Worker. */
   telemetryEdge: FetcherLike;
+  /** Optional release/git SHA stamped into bootstrap config and X-Release. */
+  release?: string;
+  /** Optional consent cookie name (defaults to `turmeric_consent`). */
+  consentCookie?: string;
   /** Optional authenticated user extractor (e.g. from session cookie or auth middleware). */
   getUser?: (request: Request) => string | undefined | Promise<string | undefined>;
   /** Optional clock override for tests (returns Unix ms). */
@@ -25,6 +37,58 @@ const SDK_PREFIX = "/_turmeric/s/";
 const INGEST_PATH = "/_turmeric/e";
 const REPLAY_PATH = "/_turmeric/r";
 const RENEW_PATH = "/_turmeric/renew";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+interface ConsentState {
+  mode: "full" | "cookieless" | "declined";
+  categories: { analytics: boolean; replay: boolean; network: boolean };
+}
+
+function getCookie(request: Request, name: string): { value: string; present: boolean } {
+  const header = request.headers.get("cookie");
+  if (!header) return { value: "", present: false };
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return { value: part.slice(eq + 1).trim(), present: true };
+    }
+  }
+  return { value: "", present: false };
+}
+
+function evaluateConsent(request: Request, cookieName: string, mode: string): ConsentState {
+  if (mode !== "opt_in") {
+    return { mode: "declined", categories: { analytics: false, replay: false, network: false } };
+  }
+  const cookie = getCookie(request, cookieName);
+  if (!cookie.present) {
+    return { mode: "cookieless", categories: { analytics: false, replay: false, network: false } };
+  }
+  const categories = { analytics: false, replay: false, network: false };
+  for (const raw of cookie.value.split(",")) {
+    const cat = raw.trim();
+    if (cat === "none") {
+      return { mode: "declined", categories: { analytics: false, replay: false, network: false } };
+    }
+    if (cat === "analytics") categories.analytics = true;
+    else if (cat === "replay") categories.replay = true;
+    else if (cat === "network") categories.network = true;
+  }
+  if (!categories.analytics) {
+    return { mode: "declined", categories: { analytics: false, replay: false, network: false } };
+  }
+  return { mode: "full", categories };
+}
+
+function safeJsonForScriptTag(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
 
 function json(body: unknown, status: number, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -64,8 +128,17 @@ function corsHeaders(allowed: string[], origin: string | null): Record<string, s
 async function injectHead(
   response: Response,
   request: Request,
+  url: URL,
   loaded: LoadedEdgeConfig,
-  token: string,
+  bootstrap: {
+    token: string;
+    sessionId: string;
+    distinctId: string | null;
+    user: string | null;
+    release: string | null;
+    consent: ConsentState;
+    shouldSetDid: boolean;
+  },
 ): Promise<Response> {
   const sdk = loaded.config.sdk;
   if (!sdk) return response;
@@ -74,18 +147,45 @@ async function injectHead(
   const metaTag = traceparent
     ? `<meta name="traceparent" content="${escapeAttr(traceparent)}">`
     : "";
+  const cfg = {
+    v: 1 as const,
+    token: bootstrap.token,
+    session_id: bootstrap.sessionId,
+    distinct_id: bootstrap.distinctId,
+    user: bootstrap.user,
+    ingest_url: "",
+    renew_url: RENEW_PATH,
+    release: bootstrap.release,
+    cookieless: bootstrap.consent.mode === "cookieless",
+    consent: bootstrap.consent.categories,
+    remote_config: loaded.remoteConfig,
+  };
+  const configScript =
+    `<script type="application/json" id="turmeric-config" data-turmeric="v1">${safeJsonForScriptTag(cfg)}</script>`;
   const scriptTag =
-    `<script src="${escapeAttr(sdk.path)}" integrity="${escapeAttr(sdk.integrity)}" ` +
-    `crossorigin="anonymous" data-turmeric-token="${escapeAttr(token)}" ` +
-    `data-turmeric-config="${escapeAttr(loaded.config.remote_config)}"></script>`;
-  const snippet = `${metaTag}${scriptTag}`;
+    `<script async src="${escapeAttr(sdk.path)}" integrity="${escapeAttr(sdk.integrity)}" ` +
+    `crossorigin="anonymous" data-turmeric="v1"></script>`;
+  const snippet = `${metaTag}${configScript}${scriptTag}`;
 
   const outHeaders = new Headers(response.headers);
-  outHeaders.set("document-policy", "js-profiling");
+  outHeaders.set("turmeric-injected", "v1");
+  if (bootstrap.release) {
+    outHeaders.set("x-release", bootstrap.release);
+  }
+  if (bootstrap.consent.categories.analytics && loaded.remoteConfig.profiling) {
+    outHeaders.set("document-policy", "js-profiling");
+  }
+  if (bootstrap.shouldSetDid && bootstrap.distinctId) {
+    const secure = url.protocol === "https:" ? "; Secure" : "";
+    outHeaders.append(
+      "set-cookie",
+      `turmeric_did=${bootstrap.distinctId}; Path=/; SameSite=Lax; Max-Age=34560000${secure}`,
+    );
+  }
 
   const rewriterCtor = (globalThis as unknown as {
     HTMLRewriter?: new () => {
-      on(selector: string, handler: { element(el: { append(html: string, opts?: { html?: boolean }): void }): void }): unknown;
+      on(selector: string, handler: { element(el: { prepend(html: string, opts?: { html?: boolean }): void }): void }): unknown;
       transform(res: Response): Response;
     };
   }).HTMLRewriter;
@@ -94,7 +194,7 @@ async function injectHead(
     const rw = new rewriterCtor();
     rw.on("head", {
       element(el) {
-        el.append(snippet, { html: true });
+        el.prepend(snippet, { html: true });
       },
     });
     const transformed = rw.transform(response);
@@ -107,8 +207,8 @@ async function injectHead(
 
   // Fallback for non-Workers test runtimes without HTMLRewriter.
   const html = await response.text();
-  const updated = html.includes("</head>")
-    ? html.replace("</head>", `${snippet}</head>`)
+  const updated = html.includes("<head>")
+    ? html.replace("<head>", `<head>${snippet}`)
     : `${snippet}${html}`;
   outHeaders.delete("content-length");
   return new Response(updated, {
@@ -271,9 +371,31 @@ export function createTurmericEdge(opts: TurmericEdgeOptions) {
         const loaded = await loadConfig();
         if (!loaded || !loaded.config.sdk) return response;
         if (!originAllowed(loaded.config.allowed_origins, url.origin)) return response;
+        const consent = evaluateConsent(
+          request,
+          opts.consentCookie ?? "turmeric_consent",
+          loaded.config.consent?.mode ?? "opt_in",
+        );
+        if (consent.mode === "declined") return response;
+
+        const sidCookie = consent.mode === "full" ? getCookie(request, "turmeric_sid").value : "";
+        const didCookie = consent.mode === "full" ? getCookie(request, "turmeric_did").value : "";
+        const sessionId = UUID_RE.test(sidCookie) ? sidCookie : newSessionId();
+        const distinctId =
+          consent.mode === "full" ? (UUID_RE.test(didCookie) ? didCookie : newSessionId()) : null;
+        const shouldSetDid = consent.mode === "full" && !UUID_RE.test(didCookie) && distinctId !== null;
+
         const user = opts.getUser ? await opts.getUser(request) : undefined;
-        const { token } = await mintFor(loaded, url.origin, newSessionId(), user);
-        return await injectHead(response, request, loaded, token);
+        const { token } = await mintFor(loaded, url.origin, sessionId, user);
+        return await injectHead(response, request, url, loaded, {
+          token,
+          sessionId,
+          distinctId,
+          user: user ?? null,
+          release: opts.release ?? null,
+          consent,
+          shouldSetDid,
+        });
       } catch {
         return response;
       }
