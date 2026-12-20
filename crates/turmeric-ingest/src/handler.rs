@@ -28,6 +28,42 @@ use crate::sdk_asset;
 static TIMING_ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("TURMERIC_INGEST_TIMING").is_some());
 
+/// When enabled, `turmeric-ingest` trusts `X-Edge-Received-At` (clamped to
+/// `[now - 14d, now + 60s]`) so buffered batches from `aether-edge-telemetry`
+/// verify against their edge acceptance timestamp without relaxing `tmt1` MAC,
+/// `project`, `session_id`, or `origin` checks. Enable ONLY when ingress to
+/// `turmeric-ingest:8081` is restricted to the puller ServiceAccount via Istio
+/// Ambient mTLS `AuthorizationPolicy` and `CiliumNetworkPolicy`.
+const MAX_EDGE_BUFFER_AGE_SECS: i64 = 14 * 86_400;
+const EDGE_CLOCK_SKEW_SECS: i64 = 60;
+const EDGE_RECEIVED_AT_HEADER: &str = "x-edge-received-at";
+
+fn trust_edge_received_at_enabled() -> bool {
+    matches!(
+        std::env::var("TURMERIC_TRUST_EDGE_RECEIVED_AT").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+fn parse_edge_received_at(
+    headers: &axum::http::HeaderMap,
+    now_unix: i64,
+    trust_header: bool,
+) -> chrono::DateTime<chrono::Utc> {
+    if trust_header
+        && let Some(raw) = headers
+            .get(EDGE_RECEIVED_AT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        && raw <= now_unix + EDGE_CLOCK_SKEW_SECS
+        && now_unix - raw <= MAX_EDGE_BUFFER_AGE_SECS
+        && let Some(dt) = chrono::DateTime::from_timestamp(raw, 0)
+    {
+        return dt;
+    }
+    chrono::DateTime::from_timestamp(now_unix, 0).unwrap_or_else(chrono::Utc::now)
+}
+
 pub use crate::sdk_asset::{SdkAsset, asset_response};
 
 /// One ingest process runs at most this many batch request lifecycles at
@@ -152,10 +188,12 @@ async fn preflight(
     Query(query): Query<IngestQuery>,
     request: Request,
 ) -> Response {
+    let now_unix = chrono::Utc::now().timestamp();
     let state = match project_state(
         &state,
         &query,
         request.headers().get(header::ORIGIN).cloned(),
+        now_unix,
     )
     .await
     {
@@ -195,6 +233,7 @@ async fn project_state(
     state: &AppState,
     query: &IngestQuery,
     origin: Option<HeaderValue>,
+    verify_at_unix: i64,
 ) -> Result<Resolved, Box<Response>> {
     let origin = origin.as_ref();
     // Unauthenticated routing hints must not disclose project existence or
@@ -223,7 +262,7 @@ async fn project_state(
     turmeric_token::verify(
         token,
         &*keys,
-        chrono::Utc::now().timestamp(),
+        verify_at_unix,
         origin.and_then(|o| o.to_str().ok()),
     )
     .map_err(|error| match error {
@@ -248,14 +287,20 @@ async fn ingest(
     request: Request,
 ) -> Response {
     let started = Instant::now();
+    let received_at = parse_edge_received_at(
+        request.headers(),
+        chrono::Utc::now().timestamp(),
+        trust_edge_received_at_enabled(),
+    );
     let response = match project_state(
         &state,
         &query,
         request.headers().get(header::ORIGIN).cloned(),
+        received_at.timestamp(),
     )
     .await
     {
-        Ok(resolved) => ingest_inner(&state, &resolved, &query, request).await,
+        Ok(resolved) => ingest_inner(&state, &resolved, &query, request, received_at).await,
         Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
@@ -267,12 +312,12 @@ async fn ingest_inner(
     resolved: &Resolved,
     query: &IngestQuery,
     request: Request,
+    received_at: chrono::DateTime<chrono::Utc>,
 ) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
     let origins = &resolved.project.allowed_origins;
     let user_agent = header_text(&request, header::USER_AGENT);
     let country = header_text_named(&request, "cf-ipcountry");
-    let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
     let token = query.t.as_deref().unwrap_or_default();
     let origin_text = origin
@@ -466,14 +511,20 @@ async fn replay_chunk(
     request: Request,
 ) -> Response {
     let started = Instant::now();
+    let received_at = parse_edge_received_at(
+        request.headers(),
+        chrono::Utc::now().timestamp(),
+        trust_edge_received_at_enabled(),
+    );
     let response = match project_state(
         &state,
         &query,
         request.headers().get(header::ORIGIN).cloned(),
+        received_at.timestamp(),
     )
     .await
     {
-        Ok(resolved) => replay_inner(&state, &resolved, &query, request).await,
+        Ok(resolved) => replay_inner(&state, &resolved, &query, request, received_at).await,
         Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
@@ -485,10 +536,10 @@ async fn replay_inner(
     resolved: &Resolved,
     query: &IngestQuery,
     request: Request,
+    received_at: chrono::DateTime<chrono::Utc>,
 ) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
     let origins = &resolved.project.allowed_origins;
-    let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
     let cap = state
         .replay
@@ -752,5 +803,43 @@ mod tests {
         let oversized = Body::from("x".repeat(1025));
         let outcome = read_body_capped(oversized, 1024, Duration::from_secs(10)).await;
         assert_eq!(outcome, Err(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+
+    #[test]
+    fn edge_received_at_honors_bounded_header_only_when_trusted() {
+        let now = 1_800_000_000_i64;
+        let mut headers = axum::http::HeaderMap::new();
+        let three_days_ago = now - 3 * 86_400;
+        headers.insert(
+            EDGE_RECEIVED_AT_HEADER,
+            HeaderValue::from_str(&three_days_ago.to_string()).unwrap(),
+        );
+        // Untrusted mode always ignores the header.
+        assert_eq!(
+            parse_edge_received_at(&headers, now, false).timestamp(),
+            now
+        );
+        // Trusted mode accepts valid buffered timestamps within 14 days.
+        assert_eq!(
+            parse_edge_received_at(&headers, now, true).timestamp(),
+            three_days_ago
+        );
+        // Older than 14 days falls back to now.
+        let too_old = now - MAX_EDGE_BUFFER_AGE_SECS - 1;
+        headers.insert(
+            EDGE_RECEIVED_AT_HEADER,
+            HeaderValue::from_str(&too_old.to_string()).unwrap(),
+        );
+        assert_eq!(parse_edge_received_at(&headers, now, true).timestamp(), now);
+        // Future beyond 60s skew falls back to now.
+        let too_future = now + EDGE_CLOCK_SKEW_SECS + 1;
+        headers.insert(
+            EDGE_RECEIVED_AT_HEADER,
+            HeaderValue::from_str(&too_future.to_string()).unwrap(),
+        );
+        assert_eq!(parse_edge_received_at(&headers, now, true).timestamp(), now);
+        // Garbage header falls back to now.
+        headers.insert(EDGE_RECEIVED_AT_HEADER, HeaderValue::from_static("nope"));
+        assert_eq!(parse_edge_received_at(&headers, now, true).timestamp(), now);
     }
 }
