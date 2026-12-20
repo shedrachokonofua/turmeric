@@ -404,6 +404,7 @@ pub fn router(state: AppState) -> Router {
         .merge(api)
         .merge(workspace_http::auth_routes())
         .route("/api/v1/edge/config", get(edge::config_route))
+        .route("/api/v1/internal/edge/snapshot", get(edge::snapshot_route))
         .route("/api/v1/openapi.json", get(openapi::spec))
         .route("/", get(|| async { Redirect::permanent("/app/") }))
         .merge(assets::router())

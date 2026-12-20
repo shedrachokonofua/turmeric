@@ -79,6 +79,16 @@ pub struct EdgeProjectConfig {
     pub remote_config: Value,
 }
 
+/// One project entry returned by the internal edge snapshot endpoint used by
+/// `aether-edge-telemetry` to sync active configs and credential hashes to CF KV.
+#[derive(Debug, Clone)]
+pub struct EdgeSnapshotEntry {
+    pub project_id: Uuid,
+    /// Lowercase hex SHA-256 hashes of every non-revoked edge credential for this project.
+    pub credential_hashes: Vec<String>,
+    pub config: EdgeProjectConfig,
+}
+
 const CREDENTIAL_COLUMNS: &str =
     "id, project_id, name, created_at, revoked_at, version, managed_by";
 
@@ -387,6 +397,61 @@ impl Control {
             remote_config_version: u32_from(&row, "remote_config_version")?,
             remote_config: row.get("remote_config"),
         })
+    }
+
+    /// Lists every project that has an active signing key and at least one
+    /// non-revoked edge credential, together with lowercase hex SHA-256 hashes
+    /// of those credentials. Intended strictly for cluster-internal sync
+    /// gated by mTLS / network policy.
+    pub async fn edge_snapshot(&self) -> Result<Vec<EdgeSnapshotEntry>> {
+        let rows = sqlx::query(
+            "SELECT project.id AS project_id,
+                    project.ch_project_id,
+                    settings.token_ttl_secs, settings.edge_config_max_age_secs,
+                    settings.consent_mode, settings.remote_config_version,
+                    settings.remote_config,
+                    signing_key.kid, signing_key.key_bytes,
+                    ARRAY(
+                        SELECT origin.origin FROM project_origins origin
+                        WHERE origin.project_id = project.id ORDER BY origin.origin COLLATE \"C\"
+                    ) AS origins,
+                    ARRAY(
+                        SELECT encode(cred.secret_hash, 'hex') FROM edge_credentials cred
+                        WHERE cred.project_id = project.id AND cred.revoked_at IS NULL
+                        ORDER BY encode(cred.secret_hash, 'hex') COLLATE \"C\"
+                    ) AS credential_hashes
+             FROM projects project
+             JOIN project_settings settings ON settings.project_id = project.id
+             JOIN signing_keys signing_key
+               ON signing_key.project_id = project.id AND signing_key.active
+             WHERE EXISTS (
+                 SELECT 1 FROM edge_credentials cred
+                 WHERE cred.project_id = project.id AND cred.revoked_at IS NULL
+             )
+             ORDER BY project.id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            entries.push(EdgeSnapshotEntry {
+                project_id: row.get("project_id"),
+                credential_hashes: row.get("credential_hashes"),
+                config: EdgeProjectConfig {
+                    ch_project_id: row.get("ch_project_id"),
+                    active_kid: row.get("kid"),
+                    active_key: row.get("key_bytes"),
+                    allowed_origins: row.get("origins"),
+                    token_ttl_secs: u32_from(&row, "token_ttl_secs")?,
+                    edge_config_max_age_secs: u32_from(&row, "edge_config_max_age_secs")?,
+                    consent_mode: row.get("consent_mode"),
+                    remote_config_version: u32_from(&row, "remote_config_version")?,
+                    remote_config: row.get("remote_config"),
+                },
+            });
+        }
+        Ok(entries)
     }
 }
 

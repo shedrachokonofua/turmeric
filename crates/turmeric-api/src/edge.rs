@@ -33,7 +33,7 @@ struct EdgeConfigView<'a> {
 }
 
 /// The nine contract keys, with a remote config signed for this response.
-fn render(view: EdgeConfigView<'_>) -> Response {
+fn build_body(view: EdgeConfigView<'_>, remote_config_iat: i64) -> Value {
     let sdk = view
         .sdk
         .map(|(path, integrity)| json!({"path": path, "integrity": integrity}));
@@ -41,10 +41,10 @@ fn render(view: EdgeConfigView<'_>) -> Response {
         kid: view.kid.to_owned(),
         project: view.project_id.to_owned(),
         version: view.remote_config_version,
-        iat: now_unix(),
+        iat: remote_config_iat,
         config: view.remote_config.clone(),
     };
-    let body = json!({
+    json!({
         "v": 1,
         "project": view.project_id,
         "signing_key": {
@@ -57,8 +57,85 @@ fn render(view: EdgeConfigView<'_>) -> Response {
         "sdk": sdk,
         "remote_config": sign_remote_config(&remote_config, view.key),
         "max_age_secs": view.max_age_secs,
-    });
+    })
+}
+
+fn render(view: EdgeConfigView<'_>) -> Response {
+    let body = build_body(view, now_unix());
     let mut response = (StatusCode::OK, axum::Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn snapshot_enabled() -> bool {
+    matches!(
+        std::env::var("TURMERIC_ENABLE_EDGE_SNAPSHOT").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+/// Internal snapshot endpoint for `aether-edge-telemetry` KV/R2 sync.
+/// Disabled by default unless `TURMERIC_ENABLE_EDGE_SNAPSHOT=1` is set; when
+/// enabled, restrict access strictly to the puller ServiceAccount via Istio
+/// Ambient mTLS `AuthorizationPolicy` and `CiliumNetworkPolicy`.
+///
+/// Uses a deterministic `iat` derived from `remote_config_version` so unchanged
+/// projects hash identically across 30s polls without churning Cloudflare KV.
+pub async fn snapshot_route(State(state): State<AppState>) -> Response {
+    if !snapshot_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let entries = match state.control.edge_snapshot().await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::error!(
+                event = "edge.snapshot.failed",
+                error = %error,
+                "reading edge snapshot from the control plane failed"
+            );
+            return Problem::internal().into_response();
+        }
+    };
+    let sdk = state
+        .sdk
+        .as_ref()
+        .map(|(path, integrity)| (path.as_str(), integrity.as_str()));
+    let sdk_assets: Vec<&str> = sdk.map(|(path, _)| vec![path]).unwrap_or_default();
+    let projects: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let config = build_body(
+                EdgeConfigView {
+                    project_id: &entry.config.ch_project_id,
+                    kid: &entry.config.active_kid,
+                    key: &entry.config.active_key,
+                    allowed_origins: &entry.config.allowed_origins,
+                    token_ttl_secs: entry.config.token_ttl_secs,
+                    consent_mode: &entry.config.consent_mode,
+                    sdk,
+                    remote_config_version: entry.config.remote_config_version,
+                    remote_config: &entry.config.remote_config,
+                    max_age_secs: entry.config.edge_config_max_age_secs,
+                },
+                i64::from(entry.config.remote_config_version),
+            );
+            json!({
+                "project_id": entry.project_id,
+                "credential_hashes": entry.credential_hashes,
+                "config": config,
+            })
+        })
+        .collect();
+    let mut response = (
+        StatusCode::OK,
+        axum::Json(json!({
+            "projects": projects,
+            "sdk_assets": sdk_assets,
+        })),
+    )
+        .into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
