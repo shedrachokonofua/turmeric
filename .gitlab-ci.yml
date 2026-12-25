@@ -411,6 +411,10 @@ rust-test:
     CARGO_BUILD_JOBS: "8"
     RUST_TEST_STACKS: "4"
     RUST_TEST_THREADS_PER_STACK: "4"
+    # ClickHouse reports the shared container cgroup RSS, so a 5 GB per-server
+    # cap kills unrelated stacks when 4 stacks run together on build-stack-heavy.
+    # 0 defers to ClickHouse's max_server_memory_usage_to_ram_ratio default (0.9).
+    RUST_TEST_CLICKHOUSE_MEMORY_BYTES: "0"
   # The one cache writer: two writers of one cache key race.
   cache:
     policy: pull-push
