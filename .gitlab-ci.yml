@@ -521,3 +521,5 @@ runtime-budget:
     when: always
     paths:
       - e2e/benchmark-results/runtime
+
+# trigger v2 MR pipeline verification
