@@ -219,7 +219,7 @@ describe("attempt semantics", () => {
   });
 
   test("other 4xx drops the batch without scheduling a retry", async () => {
-    for (const status of [400, 401, 403, 404, 413]) {
+    for (const status of [400, 401, 403, 404, 409, 413]) {
       const { transport, outbox, retries } = await setup([status], false);
       await transport.send(makeBatch("b1"));
       expect(await outbox.pending()).toEqual([]);
@@ -260,6 +260,69 @@ describe("attempt semantics", () => {
       ["b1", 2],
       ["b2", 1],
     ]);
+  });
+
+  test("replay drops a terminal 409 batch and continues to subsequent batches", async () => {
+    const { transport, outbox, calls, retries } = await setup([409, 200], false);
+    await outbox.save(makeBatch("conflict-b1"));
+    await outbox.save(makeBatch("good-b2"));
+
+    await transport.replay();
+
+    expect(calls).toHaveLength(2);
+    expect((await decodedBody(calls[0]!)).batch_id).toBe("conflict-b1");
+    expect((await decodedBody(calls[1]!)).batch_id).toBe("good-b2");
+    expect(await outbox.pending()).toEqual([]);
+    expect(retries).toHaveLength(0);
+  });
+
+  test("replay drops an unserializable poisoned batch without HOL-blocking later batches", async () => {
+    const { transport, outbox, calls } = await setup([200], false);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const poisoned = makeBatch("poisoned");
+    poisoned.events = [{ session_id: "s1", properties: circular } as unknown as Batch["events"][number]];
+    await outbox.save(poisoned);
+    await outbox.save(makeBatch("good-b2"));
+
+    await transport.replay();
+
+    expect(calls).toHaveLength(1);
+    expect((await decodedBody(calls[0]!)).batch_id).toBe("good-b2");
+    expect(await outbox.pending()).toEqual([]);
+  });
+
+  test("replay quarantines a terminal 409 batch even if outbox.remove fails", async () => {
+    const real = await openOutbox(new IDBFactory());
+    const net = scriptedNetwork([409, 200, 200]);
+    const outbox: Outbox = {
+      ...real,
+      remove: async (batchId) => {
+        if (batchId === "stuck-409") throw new Error("IDB delete failed");
+        await real.remove(batchId);
+      },
+    };
+    const transport = createTransport({
+      ingestUrl: INGEST,
+      token: TOKEN,
+      outbox,
+      fetch: net.fetch,
+      schedule: () => {},
+      gzip: false,
+    });
+    const now = Date.now();
+    await real.save(makeBatch("stuck-409"), now);
+    await real.save(makeBatch("good-b2"), now + 1);
+
+    await transport.replay();
+    expect(net.calls).toHaveLength(2);
+    expect((await decodedBody(net.calls[0]!)).batch_id).toBe("stuck-409");
+    expect((await decodedBody(net.calls[1]!)).batch_id).toBe("good-b2");
+
+    await real.save(makeBatch("good-b3"), now + 2);
+    await transport.replay();
+    expect(net.calls).toHaveLength(3);
+    expect((await decodedBody(net.calls[2]!)).batch_id).toBe("good-b3");
   });
 });
 

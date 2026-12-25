@@ -313,8 +313,22 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
   return out;
 }
 
+const redactedBodyText = new WeakMap<CapturedBody, string>();
+
+// Records that `captured.body` already passed the redaction floor so later
+// stages skip re-scanning unchanged bodies. In-place mutations or replacement
+// objects miss this entry and are redacted again.
+export function markRedactedBody(captured: CapturedBody): CapturedBody {
+  if (captured.body != null) redactedBodyText.set(captured, captured.body);
+  return captured;
+}
+
 const textOr = (v: string | null | undefined) => v == null ? v : redactText(v);
-const body = (b: CapturedBody | null | undefined) => !b || b.body == null ? b : { ...b, body: redactText(b.body) };
+const body = (b: CapturedBody | null | undefined): CapturedBody | null | undefined => {
+  if (!b || b.body == null) return b;
+  if (redactedBodyText.get(b) === b.body) return b;
+  return markRedactedBody({ ...b, body: redactText(b.body) });
+};
 
 export function redactNetworkRecord(r: NetworkRecord): NetworkRecord {
   return { ...r, url: redactUrl(r.url), request_headers: redactHeaders(r.request_headers), response_headers: redactHeaders(r.response_headers), request_body: body(r.request_body), response_body: body(r.response_body) };

@@ -422,7 +422,7 @@ describe("unload multichannel splitting", () => {
     }
   });
 
-  test("persisted split pieces carry stable distinct batch ids, the first one the original", async () => {
+  test("persisted split pieces carry fresh distinct batch ids without reusing the original", async () => {
     const bodies: string[] = [];
     const outbox = await openOutbox(new IDBFactory());
     const transport = createTransport({
@@ -449,7 +449,7 @@ describe("unload multichannel splitting", () => {
     expect(pieces.flatMap(b => b.errors ?? []).map(r => r.uuid).sort()).toEqual(input.errors!.map(r => r.uuid).sort());
     expect(pieceIds.length).toBeGreaterThan(1);
     expect(new Set(pieceIds).size).toBe(pieceIds.length);
-    expect(pieceIds).toContain(input.batch_id);
+    expect(pieceIds).not.toContain(input.batch_id);
   });
 
   test("an oversized single diagnostic record stays in the outbox for ordinary delivery", async () => {

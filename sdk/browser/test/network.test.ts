@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { initNetwork, BODY_CAP, type NetworkOptions } from "../src/network.ts";
 import { createDiagnostics } from "../src/diagnostics.ts";
 import { init } from "../src/index.ts";
 import { createMemoryOutbox } from "../src/outbox.ts";
+import * as redact from "../src/redact.ts";
 import type { Batch, NetworkRecord } from "../src/wire.gen.ts";
 
 const nativeFetch = globalThis.fetch;
@@ -381,4 +382,103 @@ test("SSE records headers and timing without waiting for stream completion", asy
   expect(rows[0]?.timing.request).toBeDefined();
   expect(rows[0]?.status).toBe(200);
   await stream.body?.cancel();
+});
+
+test("each CapturedBody is redacted once across readBody, finish, and diagnostics", async () => {
+  const spy = spyOn(redact, "redactText");
+  try {
+    harness();
+    response = new Response("contact ada@example.com", { headers: { "content-type": "text/plain" } });
+    await fetch("/api/once", { method: "POST", body: "token=abc123", headers: { "content-type": "text/plain" } });
+    await settled();
+    expect(rows[0]!.request_body?.body).toBe("token=[REDACTED:oauth]");
+    expect(rows[0]!.response_body?.body).toBe("contact [REDACTED:email]");
+    expect(spy).toHaveBeenCalledTimes(2);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("before_send_network still re-redacts replaced or mutated CapturedBody", () => {
+  const captured: NetworkRecord[] = [];
+  const gate = createDiagnostics({
+    peekSessionId: () => "session",
+    rateLimit: { perSecond: 100, burst: 100 },
+    clock: Date.now,
+    beforeSendNetwork: (r) => {
+      if (r.request_body) r.request_body.body = "mutated@example.com";
+      return {
+        ...r,
+        response_body: { body: "replaced@example.com", truncated: false, original_size: 20 },
+      };
+    },
+    pushNetwork: (r) => captured.push(r),
+    pushError: () => {},
+    pushVital: () => {},
+  });
+  gate.enqueueNetwork({
+    session_id: "session", distinct_id: "visitor", uuid: "00000000-0000-7000-8000-000000000001",
+    ts: "2026-10-20T12:00:00.000Z", url: "https://example.test/api", method: "POST", initiator: "fetch",
+    start: 0, duration: 1, status: 200, request_headers: {}, response_headers: {}, timing: {},
+    request_body: redact.markRedactedBody({ body: "clean", truncated: false, original_size: 5 }),
+    response_body: redact.markRedactedBody({ body: "clean", truncated: false, original_size: 5 }),
+  });
+  expect(captured[0]!.request_body?.body).toBe("[REDACTED:email]");
+  expect(captured[0]!.response_body?.body).toBe("[REDACTED:email]");
+});
+
+test("Content-Length cancels response body capture at BODY_CAP while keeping metadata and app response intact", async () => {
+  harness();
+  const chunkSize = 64 * 1024;
+  const totalChunks = 12;
+  const totalSize = chunkSize * totalChunks;
+  let pulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulled >= totalChunks) {
+        controller.close();
+        return;
+      }
+      pulled++;
+      controller.enqueue(new Uint8Array(chunkSize).fill(97));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  }, { highWaterMark: 0 });
+  response = new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/plain", "content-length": String(totalSize) },
+  });
+  const res = await fetch("/api/large");
+  await settled();
+  // 3 chunks (192 KiB) cross BODY_CAP (150 KiB); tee/Response may prefetch 1 chunk.
+  expect(pulled).toBeLessThanOrEqual(4);
+  expect(pulled).toBeLessThan(totalChunks);
+  expect(cancelled).toBe(false);
+  expect(rows[0]!.status).toBe(200);
+  expect(rows[0]!.trace_id).toMatch(/^[0-9a-f]{32}$/);
+  expect(rows[0]!.response_headers["content-length"]).toBe(String(totalSize));
+  expect(rows[0]!.response_body).toEqual({
+    body: "a".repeat(BODY_CAP),
+    truncated: true,
+    original_size: totalSize,
+  });
+  expect((await res.arrayBuffer()).byteLength).toBe(totalSize);
+});
+
+test("compressed Content-Encoding does not trust wire Content-Length for original_size", async () => {
+  harness();
+  const body = "b".repeat(BODY_CAP + 50);
+  response = new Response(body, {
+    headers: { "content-type": "text/plain", "content-encoding": "gzip", "content-length": "100" },
+  });
+  await fetch("/api/gzipped");
+  await settled();
+  expect(rows[0]!.response_body).toEqual({
+    body: "b".repeat(BODY_CAP),
+    truncated: true,
+    original_size: BODY_CAP + 50,
+  });
 });

@@ -45,6 +45,8 @@ export interface TokenOptions {
   schedule?: ScheduleRetry;
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 export function createTokens(opts: TokenOptions): Tokens {
   const clock = opts.clock ?? Date.now;
   const schedule = opts.schedule ?? ((run, ms) => { setTimeout(() => void run(), ms); });
@@ -70,13 +72,23 @@ export function createTokens(opts: TokenOptions): Tokens {
 
   function arm(id: string, delay: number): void {
     const ticket = ++generation;
+    const clamped = Math.max(0, delay);
+    // Clamp per-timer delays to signed 32-bit max so long-lived tokens do not
+    // overflow setTimeout into a 1 ms renewal spin loop.
+    if (clamped > MAX_TIMEOUT_MS) {
+      schedule(async () => {
+        if (ticket !== generation || current !== id) return;
+        arm(id, clamped - MAX_TIMEOUT_MS);
+      }, MAX_TIMEOUT_MS);
+      return;
+    }
     schedule(async () => {
       if (ticket !== generation || current !== id) return;
       const renewed = await renew(id);
       if (!renewed && ticket === generation && current === id) {
         arm(id, Math.min(60_000, 1000 * 2 ** Math.min(failures++, 6)));
       }
-    }, Math.max(0, delay));
+    }, clamped);
   }
 
   function activate(id: string): void {
