@@ -260,6 +260,11 @@ try {
   }, 200);
   assert.equal(priorBody.warnings, undefined, JSON.stringify(priorBody));
   await until(async () => await rows("events") === 11, 30000, "previous day event");
+  // ClickHouse commits base-table and materialized-view parts separately;
+  // wait for sessions_mv to publish the prior-day row before asserting usage.
+  await until(async () => Number((await admin(
+    `SELECT sum(sessions) AS n FROM turmeric.usage_session_daily WHERE project_id = '${ch}' AND day = toDate('${yesterday}')`,
+  ))[0]?.n) === 1, 30000, "previous day session");
 
   await admin("OPTIMIZE TABLE turmeric.usage_daily FINAL");
   // usage_session_daily is a view: it merges at read time and cannot be optimized.
