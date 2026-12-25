@@ -125,9 +125,9 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "async-nats"
-version = "0.50.0"
+version = "0.53.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d83a251fa1a4c9d0fe6e816b7acd60549e473e08d14f27a1d992c2675abff05f"
+checksum = "486635b3139935dcea5b88d219c5998aefa3c5b99e9a204312b93ac3aa10b30f"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2034,7 +2034,7 @@ dependencies = [
 [[package]]
 name = "otel-kit"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=544c9e548d2e09c5ee683defd563240ad547430b#544c9e548d2e09c5ee683defd563240ad547430b"
+source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=0f7234c2ad4af66e60345df6a20e8c7320cf5cbe#0f7234c2ad4af66e60345df6a20e8c7320cf5cbe"
 dependencies = [
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -2048,41 +2048,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "otel-kit"
-version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce#96e84b4f4ce58a76dea14f104bc9ab889a308bce"
-dependencies = [
- "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry_sdk",
- "thiserror",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "otel-kit"
-version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc#d119d9994aafcb8659a6ffda9d181e1993e3b8cc"
-dependencies = [
- "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry_sdk",
- "thiserror",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "otel-kit-axum"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce#96e84b4f4ce58a76dea14f104bc9ab889a308bce"
+source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=0f7234c2ad4af66e60345df6a20e8c7320cf5cbe#0f7234c2ad4af66e60345df6a20e8c7320cf5cbe"
 dependencies = [
  "axum",
  "http",
- "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce)",
+ "otel-kit",
  "otel-kit-tower",
  "tower-layer",
 ]
@@ -2090,11 +2062,11 @@ dependencies = [
 [[package]]
 name = "otel-kit-nats"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc#d119d9994aafcb8659a6ffda9d181e1993e3b8cc"
+source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=0f7234c2ad4af66e60345df6a20e8c7320cf5cbe#0f7234c2ad4af66e60345df6a20e8c7320cf5cbe"
 dependencies = [
  "async-nats",
  "opentelemetry",
- "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=d119d9994aafcb8659a6ffda9d181e1993e3b8cc)",
+ "otel-kit",
  "tracing",
  "tracing-opentelemetry",
 ]
@@ -2102,12 +2074,12 @@ dependencies = [
 [[package]]
 name = "otel-kit-tower"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce#96e84b4f4ce58a76dea14f104bc9ab889a308bce"
+source = "git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=0f7234c2ad4af66e60345df6a20e8c7320cf5cbe#0f7234c2ad4af66e60345df6a20e8c7320cf5cbe"
 dependencies = [
  "http",
  "opentelemetry",
  "opentelemetry-http",
- "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=96e84b4f4ce58a76dea14f104bc9ab889a308bce)",
+ "otel-kit",
  "pin-project-lite",
  "tower-layer",
  "tower-service",
@@ -3586,9 +3558,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-websockets"
-version = "0.10.1"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f591660438b3038dd04d16c938271c79e7e06260ad2ea2885a4861bfb238605d"
+checksum = "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3596,13 +3568,11 @@ dependencies = [
  "futures-sink",
  "http",
  "httparse",
- "rand 0.8.8",
- "ring",
- "rustls-pki-types",
+ "rand 0.10.3",
+ "sha1_smol",
+ "simdutf8",
  "tokio",
- "tokio-rustls",
  "tokio-util",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4071,7 +4041,7 @@ dependencies = [
  "async-nats",
  "opentelemetry",
  "opentelemetry_sdk",
- "otel-kit 0.1.0 (git+https://gitlab.home.shdr.ch/so/rust-otel-kit.git?rev=544c9e548d2e09c5ee683defd563240ad547430b)",
+ "otel-kit",
  "otel-kit-nats",
  "serde_json",
  "tracing",
