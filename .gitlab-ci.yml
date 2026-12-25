@@ -23,29 +23,39 @@ stages:
   - images
 
 include:
-  - component: $CI_SERVER_FQDN/so/ci-templates/rust-cache@8fdbc599b3f48329ea5aa3d4db0bbea3ab70b94a
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/workflow/template.yml
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/ci-image/template.yml
     inputs:
-      mold: true
-  - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
-  - component: $CI_SERVER_FQDN/so/ci-templates/ci-image@1
-    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: build:ci
       stage: prepare
       context: "."
       dockerfile: deploy/ci/Dockerfile
       input_paths: "deploy/ci rust-toolchain.toml"
-  - component: $CI_SERVER_FQDN/so/ci-templates/image@1
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
     inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: build:turmeric
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/turmeric"
       branch_tag: main
       needs: [fmt, clippy, build, go, caddy-build, helm-test, rust-test, sdk, ui, e2e]
-      rules:
+      mr_rules:
+        - when: never
+      protected_rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-        - if: $CI_COMMIT_TAG
-  - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/helm-chart/template.yml
     inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       charts: deploy/helm/turmeric
       check_stage: check
       publish_stage: images
@@ -189,6 +199,8 @@ chart:check:
       - .cargo-target/
     policy: pull
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
 
@@ -246,8 +258,11 @@ chart:check:
 
 fmt:
   stage: check
+  tags: [build-stack-heavy]
   extends: .on-rust
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -256,9 +271,7 @@ fmt:
 # Missing rerun-if-changed inputs force both embed build scripts to run on
 # every checkout. Only stabilize absent assets in jobs that never build them.
 .rust-only:
-  extends: .aether-rust-cache
   before_script:
-    - !reference [.aether-rust-cache, before_script]
     - |
       for dir in ui/build sdk/browser/dist; do
         if [ ! -e "$dir" ]; then
@@ -269,20 +282,27 @@ fmt:
 
 clippy:
   stage: check
+  tags: [build-stack-heavy]
   extends: [.cargo-job, .on-rust, .rust-only]
   script:
     - cargo clippy --workspace --all-targets --locked -- -D warnings
 
 build:
   stage: check
+  tags: [build-stack-heavy]
   extends: [.cargo-job, .on-rust, .rust-only]
   script:
     - cargo build --workspace --locked
 
+# Kept inline (not go-workspace): edge/caddy/remoteconfig_test.go reads
+# ../../spec/remote-config-vectors.json outside edge/caddy.
 go:
   stage: check
+  tags: [build-stack-medium]
   extends: .on-edge
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   # The module download is the whole job: vet and test finish in a fraction of
@@ -306,8 +326,11 @@ go:
 
 caddy-build:
   stage: check
+  tags: [build-stack-medium]
   extends: .on-edge
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -315,10 +338,14 @@ caddy-build:
     - /tmp/caddy list-modules | awk '$0 == "http.handlers.turmeric" { found=1 } END { exit !found }'
     - TURMERIC_E2E_PROJECT_ID=00000000-0000-0000-0000-000000000000 TURMERIC_E2E_EDGE_CREDENTIAL=ci-adapt TURMERIC_E2E_PROJECT_B_ID=00000000-0000-0000-0000-000000000001 TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL=ci-adapt-b /tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile
 
+# Kept inline (not bun-workspace): package.json has no `lint` script.
 edge-cloudflare:
   stage: check
+  tags: [build-stack-medium]
   extends: .on-edge
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -326,13 +353,14 @@ edge-cloudflare:
 
 publish:edge-cloudflare:
   stage: images
+  tags: [build-stack-protected]
   needs:
     - job: build:ci
       optional: true
     - job: edge-cloudflare
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
   script:
     - cd edge/cloudflare
     - bun install --frozen-lockfile
@@ -349,8 +377,11 @@ publish:edge-cloudflare:
 
 helm-test:
   stage: check
+  tags: [build-stack-light]
   extends: .on-helm
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -366,21 +397,24 @@ helm-test:
 # 4 GiB default does not give (see ci/rust-test.ts for the measured numbers).
 rust-test:
   stage: test
+  tags: [build-stack-heavy]
   extends: [.cargo-job, .on-rust]
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
     - job: fmt
       optional: true
   variables:
-    KUBERNETES_CPU_REQUEST: "4"
-    KUBERNETES_CPU_LIMIT: "8"
-    KUBERNETES_MEMORY_REQUEST: "8Gi"
-    KUBERNETES_MEMORY_LIMIT: "16Gi"
     # The container sees the host's CPUs (16-32), not its limit.
     CARGO_BUILD_JOBS: "8"
     RUST_TEST_STACKS: "4"
     RUST_TEST_THREADS_PER_STACK: "4"
+    # ClickHouse reports the shared container cgroup RSS, so a 5 GB per-server
+    # cap kills unrelated stacks when 4 stacks run together on build-stack-heavy.
+    # 0 defers to ClickHouse's max_server_memory_usage_to_ram_ratio default (0.9).
+    RUST_TEST_CLICKHOUSE_MEMORY_BYTES: "0"
   # The one cache writer: two writers of one cache key race.
   cache:
     policy: pull-push
@@ -394,19 +428,27 @@ rust-test:
       - rust-test-results/timings.json
       - rust-test-results/logs
 
+# Kept inline (not bun-workspace): lacks `lint`/`typecheck` scripts and runs wire:check + size.
 sdk:
   stage: test
+  tags: [build-stack-medium]
   extends: .on-sdk
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
     - cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check && bun run size
 
+# Kept inline (not bun-workspace): lacks `lint`/`typecheck` scripts and runs svelte-check (`check`).
 ui:
   stage: test
+  tags: [build-stack-medium]
   extends: .on-ui
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -414,8 +456,11 @@ ui:
 
 e2e:
   stage: test
+  tags: [build-stack-heavy]
   extends: [.cargo-job, .services, .on-system]
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
     - job: fmt
@@ -443,6 +488,7 @@ e2e:
 
 runtime-budget:
   stage: budget
+  tags: [build-stack-heavy]
   extends: [.cargo-job, .services, .on-system]
   # Measure after the parallel build/service tests, not alongside their load.
   # Clear .cargo-job's needs so stage ordering actually applies.
@@ -455,22 +501,10 @@ runtime-budget:
   # had the same fsync-bound p50 shift (92/84 ms against 9/8 ms). Serialize the
   # benchmark itself; the target and measurement stay unchanged.
   resource_group: runtime-budget
-  # The container sees the host's 16 CPUs and, on this runner, cannot read the
-  # parent cgroup's quota files. Request/limit the three-core envelope the
-  # spec's accepted run used. Attribution in report.json then identified the
-  # remaining tail: with every process on the same three CPUs, ClickHouse's
-  # inserts and background work used ~1.3 CPU-seconds per measured burst and
-  # competed with ingest and the R3 nodes; requests tailed at 50-80 ms with no
-  # CFS throttling and no 1 ms probe overshoot. Give the measured request path
-  # CPUs 0-2 and the storage/background servers CPU 2: the union is still the
-  # same three CPUs as the quota, no process sees more, and the topology,
-  # target and workload are unchanged. Each mode's report records cgroup
-  # cpu.stat deltas, per-process affinity and CPU seconds, the independent
-  # stall probe, server prepare/publish stage timings, and an attribution for
-  # every request >=50 ms.
+  # NOTE: On shared build-stack VMs, TASKSET_CPUS/SERVICES_CPUS only pin this
+  # job's own processes and do not isolate against noisy neighbors (concurrent
+  # rust-test/e2e/other repos on the same VM).
   variables:
-    KUBERNETES_CPU_REQUEST: "3"
-    KUBERNETES_CPU_LIMIT: "3"
     TASKSET_CPUS: "0-2"
     SERVICES_CPUS: "2"
   script:
@@ -491,3 +525,5 @@ runtime-budget:
     when: always
     paths:
       - e2e/benchmark-results/runtime
+
+# trigger v2 MR pipeline verification

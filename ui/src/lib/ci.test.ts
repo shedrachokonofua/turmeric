@@ -17,7 +17,10 @@ describe("UI build integration", () => {
       { stage: string; needs: { job: string; optional: boolean }[]; script: string[] }
     >;
     expect(ci.ui.stage).toBe("test");
-    expect(ci.ui.needs).toEqual([{ job: "build:ci", optional: true }]);
+    expect(ci.ui.needs).toEqual([
+      { job: "build:ci:mr", optional: true },
+      { job: "build:ci", optional: true },
+    ]);
     expect(ci.ui.script).toEqual([UI_COMMAND]);
   });
 
