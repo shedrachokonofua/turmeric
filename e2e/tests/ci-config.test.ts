@@ -108,10 +108,10 @@ test("CI image provisions the toolchain rust-toolchain.toml selects, offline", (
   expect(docker).toContain('grep -F "rustc $channel ("');
   expect(docker).toContain("&& cargo fmt --version");
   expect(docker).toContain("&& cargo clippy --version");
-  // The image is keyed on its inputs via so/ci-templates/ci-image@1, so a pin
+  // The image is keyed on its inputs via so/ci-templates/templates-v2/ci-image, so a pin
   // change gets a new image and cannot leave a sandbox on a stale toolchain.
   const ciImage = (ci.include as Array<Record<string, any>>).find(
-    (entry) => typeof entry?.component === "string" && entry.component.includes("/so/ci-templates/ci-image@"),
+    (entry) => typeof entry?.file === "string" && entry.file === "/templates-v2/ci-image/template.yml",
   );
   expect(ciImage).toBeDefined();
   expect(ciImage?.inputs?.job_name).toBe("build:ci");
@@ -124,7 +124,7 @@ test("CI image provisions the toolchain rust-toolchain.toml selects, offline", (
 
 test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
   expect(ci.go.stage).toBe("check");
-  expect(ci.go.needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(ci.go.needs).toEqual([{ job: "build:ci:mr", optional: true }, { job: "build:ci", optional: true }]);
   expect(ci.go.script).toEqual(['cd edge/caddy && fmt=$(gofmt -l .) && if [ -n "$fmt" ]; then printf \'%s\\n\' "$fmt"; exit 1; fi && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test ./...']);
   expect(ci.go.variables.GOMODCACHE).toBe("$CI_PROJECT_DIR/.gocache/mod");
   expect(ci.go.cache.key).toEqual({ files: ["edge/caddy/go.sum"], prefix: "gomod" });
@@ -133,13 +133,13 @@ test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
 
   const build = ci["caddy-build"];
   expect(build.stage).toBe("check");
-  expect(build.needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(build.needs).toEqual([{ job: "build:ci:mr", optional: true }, { job: "build:ci", optional: true }]);
 });
 
 test("Helm checks use the just-rebuilt CI image and match the local task", () => {
   const helm = ci["helm-test"];
   expect(helm.stage).toBe("check");
-  expect(helm.needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(helm.needs).toEqual([{ job: "build:ci:mr", optional: true }, { job: "build:ci", optional: true }]);
   expect(helm.script).toEqual([
     "helm lint deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml",
     "sh deploy/helm/render-test.sh",
@@ -194,8 +194,15 @@ test("CI e2e job configures Caddy binary and inherits service environment variab
   expect(ci[".services"].variables.TURMERIC_S3_SECRET_ACCESS_KEY).toBe("minio-secret");
   expect(ci[".services"].variables.TURMERIC_REQUIRE_SERVICES).toBe("1");
   // e2e waits for the commit's CI image and for fmt (a formatting miss fails fast).
-  expect(ci.e2e.needs).toEqual([{ job: "build:ci", optional: true }, { job: "fmt", optional: true }]);
-  expect(ci[".cargo-job"].needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(ci.e2e.needs).toEqual([
+    { job: "build:ci:mr", optional: true },
+    { job: "build:ci", optional: true },
+    { job: "fmt", optional: true },
+  ]);
+  expect(ci[".cargo-job"].needs).toEqual([
+    { job: "build:ci:mr", optional: true },
+    { job: "build:ci", optional: true },
+  ]);
   expect(ci.e2e.artifacts.when).toBe("always");
   expect(ci.e2e.artifacts.paths).toContain("e2e/benchmark-results");
 });
@@ -219,8 +226,7 @@ test("runtime budgets retain real-service evidence independently of storage e2e"
   // still sees the host's 16 CPUs; the request path gets CPUs 0-2 and the
   // storage/background servers CPU 2, so the union is the quota's three CPUs
   // and no process exposes more.
-  expect(job.variables.KUBERNETES_CPU_REQUEST).toBe("3");
-  expect(job.variables.KUBERNETES_CPU_LIMIT).toBe("3");
+  expect(job.tags).toEqual(["build-stack-heavy"]);
   expect(job.variables.TASKSET_CPUS).toBe("0-2");
   expect(job.variables.SERVICES_CPUS).toBe("2");
   const services = (ci[".services"].before_script as string[]).join("\n");
@@ -282,8 +288,7 @@ test("rust-test runs the parallel stack runner, sized for its stacks, and still 
   // start a second set on the default ports.
   expect(job.extends).not.toContain(".services");
   expect(job.extends).toContain(".cargo-job");
-  expect(job.variables.KUBERNETES_CPU_LIMIT).toBe("8");
-  expect(job.variables.KUBERNETES_MEMORY_LIMIT).toBe("16Gi");
+  expect(job.tags).toEqual(["build-stack-heavy"]);
   expect(job.artifacts.when).toBe("always");
   // A change to the runner must run the job it drives.
   for (const rules of [ci[".on-rust"].rules]) {
