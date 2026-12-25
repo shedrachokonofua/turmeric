@@ -1,7 +1,7 @@
 import {interaction} from "./interaction.ts";
 import { uuidv7 } from "./identity.ts";
 import { createTrace, parseTraceparent, traceparent } from "./trace.ts";
-import { redactNetworkRecord, redactText } from "./redact.ts";
+import { markRedactedBody, redactNetworkRecord, redactText } from "./redact.ts";
 import type { CapturedBody, NetworkRecord } from "./wire.gen.ts";
 
 export const BODY_CAP = 150 * 1024;
@@ -112,7 +112,7 @@ export function initNetwork(options: NetworkOptions | null): void {
             if (init?.body != null) requestBody = Promise.resolve().then(() => captureBody(init.body, headers.get("content-type")));
             else if (request?.body && TEXT_TYPE.test(headers.get("content-type") ?? "")) {
               const clone = request.clone();
-              requestBody = Promise.resolve().then(() => readBody(clone.body));
+              requestBody = Promise.resolve().then(() => readBody(clone.body, parseContentLength(headers)));
             }
           }
         }
@@ -136,7 +136,7 @@ export function initNetwork(options: NetworkOptions | null): void {
               && (!response.url || new URL(response.url).origin === location.origin)
               && !/^text\/event-stream/i.test(response.headers.get("content-type")??"")
               && TEXT_TYPE.test(response.headers.get("content-type") ?? "")
-              ? readBody(response.clone().body) : Promise.resolve(null);
+              ? readBody(response.clone().body, parseContentLength(response.headers)) : Promise.resolve(null);
             void Promise.all([requestBody, body]).then(([req, res]) => {
               captured.request_body = req;
               captured.response_body = res;
@@ -278,7 +278,19 @@ async function captureBody(body: unknown, contentType: string | null): Promise<C
   return null;
 }
 
-async function readBody(stream: ReadableStream<Uint8Array> | null): Promise<CapturedBody | null> {
+function parseContentLength(headers: Headers): number | null {
+  const encoding = headers.get("content-encoding")?.trim().toLowerCase();
+  if (encoding && encoding !== "identity") return null;
+  const raw = headers.get("content-length")?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+async function readBody(
+  stream: ReadableStream<Uint8Array> | null,
+  contentLength: number | null = null,
+): Promise<CapturedBody | null> {
   if (!stream) return null;
   try {
     const reader = stream.getReader();
@@ -289,14 +301,19 @@ async function readBody(stream: ReadableStream<Uint8Array> | null): Promise<Capt
       if (done) break;
       if (size < BODY_CAP) prefix.set(value.subarray(0, BODY_CAP - size), size);
       size += value.byteLength;
+      if (contentLength !== null && contentLength >= BODY_CAP && size >= BODY_CAP) {
+        void reader.cancel().catch(() => {});
+        break;
+      }
     }
-    const truncated = size > BODY_CAP;
+    const originalSize = contentLength !== null ? Math.max(size, contentLength) : size;
+    const truncated = originalSize > BODY_CAP;
     let text = new TextDecoder().decode(prefix.subarray(0, Math.min(size, BODY_CAP)));
     // Close an interrupted JSON string so the shared credential-field rule can
     // redact it, even if its closing quote fell beyond the retained prefix.
     if (truncated) text = text.replace(/\\+$/, "") + '"';
     text = redactText(text);
     if (truncated) text = text.slice(0, -1);
-    return { body: text, truncated, original_size: size };
+    return markRedactedBody({ body: text, truncated, original_size: originalSize });
   } catch { return null; }
 }

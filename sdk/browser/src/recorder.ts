@@ -29,21 +29,98 @@ export interface Recorder {
 }
 
 // Composed ancestry makes explicit masks a floor even inside shadow trees.
+function composedParent(element: Element): Element | null {
+  if (element.parentElement) return element.parentElement;
+  const root = element.getRootNode();
+  return root instanceof ShadowRoot ? root.host : null;
+}
+
 function ancestors(element: Element | null): Element[] {
   const result: Element[] = [];
   while (element) {
     result.push(element);
-    element = element.parentElement ?? (element.getRootNode() instanceof ShadowRoot
-      ? (element.getRootNode() as ShadowRoot).host : null);
+    element = composedParent(element);
   }
   return result;
 }
-export function maskText(text: string, element: Element | null, all: boolean): string {
+
+const INPUT_SELECTOR = "input,textarea,select,[contenteditable]";
+const MASK_OBSERVER_INIT: MutationObserverInit = {
+  attributes: true,
+  attributeFilter: ["data-turmeric-mask", "data-turmeric-unmask", "contenteditable"],
+  childList: true,
+  subtree: true,
+};
+
+function isHardMasked(element: Element): boolean {
+  return element.hasAttribute("data-turmeric-mask") || element.matches(INPUT_SELECTOR);
+}
+
+function computeShouldMask(element: Element | null, all: boolean): boolean {
   const chain = ancestors(element);
   const masked = chain.some(node => node.hasAttribute("data-turmeric-mask"));
   const unmasked = chain.some(node => node.hasAttribute("data-turmeric-unmask"));
-  const input = chain.some(node => node.matches("input,textarea,select,[contenteditable]"));
-  return masked || input || (all && !unmasked) ? text.replace(/\S/g, "*") : text;
+  const input = chain.some(node => node.matches(INPUT_SELECTOR));
+  return masked || input || (all && !unmasked);
+}
+
+export interface MaskCache {
+  mask(text: string, element: Element | null): string;
+  disconnect(): void;
+}
+
+// Caches mask decisions per Element in a WeakMap, invalidated whenever mask
+// attributes, contenteditable, or DOM parentage change (including observed shadow roots).
+export function createMaskCache(all: boolean, root: Node | null = typeof document !== "undefined" ? document : null): MaskCache {
+  let cache = new WeakMap<Element, boolean>();
+  const observedRoots = new WeakSet<Node>();
+  const observer = typeof MutationObserver === "function" && root
+    ? new MutationObserver(() => { cache = new WeakMap(); })
+    : null;
+  const observeRoot = (node: Node | null) => {
+    if (!observer || !node || observedRoots.has(node)) return;
+    observedRoots.add(node);
+    observer.observe(node, MASK_OBSERVER_INIT);
+  };
+  observeRoot(root);
+
+  function shouldMask(element: Element | null): boolean {
+    if (!element) return all;
+    if (!observer) return computeShouldMask(element, all);
+    if (observer.takeRecords().length > 0) cache = new WeakMap();
+    const cached = cache.get(element);
+    if (cached !== undefined) return cached;
+    observeRoot(element.getRootNode());
+    let result: boolean;
+    if (isHardMasked(element)) {
+      result = true;
+    } else if (all && element.hasAttribute("data-turmeric-unmask")) {
+      const parent = composedParent(element);
+      if (parent && cache.get(parent) === false) {
+        result = false;
+      } else {
+        let hard = false;
+        for (let curr = parent; curr; curr = composedParent(curr)) {
+          observeRoot(curr.getRootNode());
+          if (isHardMasked(curr)) { hard = true; break; }
+        }
+        result = hard;
+      }
+    } else {
+      result = shouldMask(composedParent(element));
+    }
+    cache.set(element, result);
+    return result;
+  }
+
+  return {
+    mask: (text, element) => shouldMask(element) ? text.replace(/\S/g, "*") : text,
+    disconnect: () => { observer?.disconnect(); },
+  };
+}
+
+export function maskText(text: string, element: Element | null, all: boolean): string {
+  return computeShouldMask(element, all) ? text.replace(/\S/g, "*") : text;
 }
 
 export async function installRecorder(opts: RecorderOptions): Promise<Recorder | undefined> {
@@ -56,6 +133,7 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
   let stopped = false;
   let stopRecord: (() => void) | undefined;
   let canvasTimer: number | NodeJS.Timeout | undefined;
+  const maskCache = createMaskCache(opts.maskAllText);
   let epoch = 0;
   function emit(event: ReplayEvent, sourceEpoch = epoch) {
     if (stopped || !opts.active() || sourceEpoch !== epoch) return;
@@ -77,7 +155,7 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
       maskAllInputs: true,
       blockSelector: "[data-turmeric-block]",
       maskTextSelector: "*",
-      maskTextFn: (text, element) => maskText(text, element, opts.maskAllText),
+      maskTextFn: (text, element) => maskCache.mask(text, element),
       maskInputFn: text => "*".repeat(text.length),
     });
   }
@@ -94,7 +172,7 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
     },
     flush: () => delivery.flush(),
     finalHandoff: () => delivery.finalHandoff(),
-    stop() { stopped = true; epoch++; stopRecord?.(); clearInterval(canvasTimer); void delivery.flush(); },
+    stop() { stopped = true; epoch++; stopRecord?.(); maskCache.disconnect(); clearInterval(canvasTimer); void delivery.flush(); },
   };
   start();
   // Never enable rrweb's raw canvas hooks: only sanitized bitmap frames enter

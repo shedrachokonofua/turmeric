@@ -159,6 +159,68 @@ describe("unload beacon", () => {
     expect((await outbox.pending()).map((b) => b.batch_id)).toEqual([BATCH_ID]);
   });
 
+  test("an oversized unload mints fresh distinct batch_ids for every split piece", async () => {
+    const beacons: Array<{ batch: Batch; size: number }> = [];
+    const { outbox, transport } = await setup((_url, body) => {
+      void body.text().then((text) => beacons.push({ batch: JSON.parse(text) as Batch, size: body.size }));
+      return true;
+    }, OK_FETCH);
+    const events = Array.from({ length: 12 }, (_, i) => event(i, 9000));
+    transport.unload(batch(events));
+    await waitFor(async () => (await outbox.pending()).length >= 2);
+    const persisted = await outbox.pending();
+    const ids = persisted.map((b) => b.batch_id);
+    expect(ids).not.toContain(BATCH_ID);
+    expect(new Set(ids).size).toBe(ids.length);
+    await waitFor(() => beacons.length >= 1);
+    for (const item of beacons) {
+      expect(ids).toContain(item.batch.batch_id);
+      expect(item.size).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);
+    }
+  });
+
+  test("multi-channel unload split computes exact UTF-8 byte lengths and stringifies each record once", async () => {
+    const origStringify = JSON.stringify;
+    const seen = new Set<string>();
+    let duplicateStringifies = 0;
+    JSON.stringify = function(value: unknown, replacer?: unknown, space?: unknown) {
+      if (value && typeof value === "object" && "uuid" in value && typeof (value as { uuid?: unknown }).uuid === "string") {
+        const id = (value as { uuid: string }).uuid;
+        if (seen.has(id)) duplicateStringifies++;
+        seen.add(id);
+      }
+      return origStringify.call(JSON, value, replacer as Parameters<typeof JSON.stringify>[1], space as Parameters<typeof JSON.stringify>[2]);
+    } as typeof JSON.stringify;
+    try {
+      const sent: Array<{ size: number; text: string }> = [];
+      const { outbox, transport } = await setup((_url, body) => {
+        const entry = { size: body.size, text: "" };
+        sent.push(entry);
+        void body.text().then((t) => { entry.text = t; });
+        return true;
+      }, OK_FETCH);
+      const multi: Batch = {
+        ...batch([event(1, 20_000), event(2, 20_000)]),
+        network: [{ uuid: "00000000-0000-7000-8000-000000000091", ts: "2026-10-20T12:00:00.000Z", session_id: "sess-1", distinct_id: "anon-1", url: "https://example.test/a", method: "GET", initiator: "fetch", start: 0, duration: 1, status: 200, request_headers: {}, response_headers: {}, timing: {}, response_body: { body: "é".repeat(12_000), truncated: false, original_size: 24_000 } }],
+        errors: [{ uuid: "00000000-0000-7000-8000-000000000092", ts: "2026-10-20T12:00:00.000Z", session_id: "sess-1", distinct_id: "anon-1", kind: "exception", type: "Error", release: "1.0.0", message: "boom", args: [], url: "https://example.test/a", stack: [], count: 1 }],
+        vitals: [{ uuid: "00000000-0000-7000-8000-000000000093", ts: "2026-10-20T12:00:00.000Z", session_id: "sess-1", distinct_id: "anon-1", name: "inp", value: 10, rating: "good", attribution: {}, loaf_scripts: [] }],
+      };
+      transport.unload(multi);
+      await waitFor(async () => (await outbox.pending()).length === 3);
+      await waitFor(() => sent.every((s) => s.text.length > 0));
+      expect(duplicateStringifies).toBe(0);
+      for (const item of sent) {
+        expect(item.size).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);
+        expect(() => JSON.parse(item.text)).not.toThrow();
+      }
+      const pending = await outbox.pending();
+      expect(pending.map((p) => p.batch_id)).not.toContain(BATCH_ID);
+      expect(new Set(pending.map((p) => p.batch_id)).size).toBe(3);
+    } finally {
+      JSON.stringify = origStringify;
+    }
+  });
+
   test("an oversized unload loses no event: each one is in a beacon or in the outbox", async () => {
     const bodies: Blob[] = [];
     const beacon = (_url: string, body: Blob) => {

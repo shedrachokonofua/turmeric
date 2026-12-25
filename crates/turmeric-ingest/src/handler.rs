@@ -386,6 +386,9 @@ async fn admit(
             Err(rejection) => return reject(state, origins, origin, rejection),
         };
     let validate_us = u64::try_from(validate_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let batch_id = uuid::Uuid::parse_str(&validated.batch.batch_id)
+        .ok()
+        .map(|id| id.to_string());
     let prepare_started = Instant::now();
     let adapter = &state.quota;
     let prepared = match adapter
@@ -401,14 +404,29 @@ async fn admit(
         Ok(prepared) => prepared,
         Err(error) => {
             let message = error.to_string();
-            if message == "payload_too_large" {
-                return reject(state, origins, origin, Rejection::PayloadTooLarge);
-            }
-            if message == "malformed_batch" {
-                return reject(state, origins, origin, Rejection::Malformed);
-            }
-            tracing::warn!(error = %message, "ingest: quota admission failed");
-            return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
+            return match classify_prepare_error(&message) {
+                PrepareError::PayloadTooLarge => {
+                    reject(state, origins, origin, Rejection::PayloadTooLarge)
+                }
+                PrepareError::Malformed => reject(state, origins, origin, Rejection::Malformed),
+                PrepareError::Conflict => {
+                    tracing::warn!(
+                        project_id = %resolved.project_id,
+                        batch_id = batch_id.as_deref().unwrap_or("invalid"),
+                        "ingest: batch payload conflict"
+                    );
+                    finish(state, origins, origin, StatusCode::CONFLICT)
+                }
+                PrepareError::Unavailable => {
+                    tracing::warn!(
+                        project_id = %resolved.project_id,
+                        batch_id = batch_id.as_deref().unwrap_or("invalid"),
+                        error = %message,
+                        "ingest: quota admission failed"
+                    );
+                    finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE)
+                }
+            };
         }
     };
     let prepare_us = u64::try_from(prepare_started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -729,18 +747,31 @@ fn reject(
     response
 }
 
-pub(crate) fn finish(
-    state: &AppState,
-    origins: &[String],
-    origin: Option<&HeaderValue>,
-    status: StatusCode,
-) -> Response {
-    // Body-read failures never reach `reject`, but they are rejections: the
-    // SDK sees the same `error` key, so the reason counter has to see it too.
-    // Post-accept failures (unavailable, internal) are not rejections.
-    let (body, reason) = match status {
+#[derive(Debug, PartialEq, Eq)]
+enum PrepareError {
+    PayloadTooLarge,
+    Malformed,
+    Conflict,
+    Unavailable,
+}
+
+fn classify_prepare_error(message: &str) -> PrepareError {
+    match message {
+        "payload_too_large" => PrepareError::PayloadTooLarge,
+        "malformed_batch" => PrepareError::Malformed,
+        "batch payload conflict" => PrepareError::Conflict,
+        _ => PrepareError::Unavailable,
+    }
+}
+
+fn finish_body_and_reason(status: StatusCode) -> (serde_json::Value, Option<&'static str>) {
+    match status {
         StatusCode::OK => (json!({ "ok": true }), None),
         StatusCode::REQUEST_TIMEOUT => (json!({ "error": "body_timeout" }), Some("body_timeout")),
+        StatusCode::CONFLICT => (
+            json!({ "error": "batch_payload_conflict" }),
+            Some("batch_payload_conflict"),
+        ),
         StatusCode::PAYLOAD_TOO_LARGE => {
             (json!({ "error": "body_too_large" }), Some("body_too_large"))
         }
@@ -750,7 +781,19 @@ pub(crate) fn finish(
         ),
         StatusCode::SERVICE_UNAVAILABLE => (json!({ "error": "unavailable" }), None),
         _ => (json!({ "error": "internal" }), None),
-    };
+    }
+}
+
+pub(crate) fn finish(
+    state: &AppState,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    status: StatusCode,
+) -> Response {
+    // Body-read failures never reach `reject`, but they are rejections: the
+    // SDK sees the same `error` key, so the reason counter has to see it too.
+    // Post-accept failures (unavailable, internal) are not rejections.
+    let (body, reason) = finish_body_and_reason(status);
     if let Some(reason) = reason {
         state.metrics.record_batch_rejected(reason);
     }
@@ -841,5 +884,32 @@ mod tests {
         // Garbage header falls back to now.
         headers.insert(EDGE_RECEIVED_AT_HEADER, HeaderValue::from_static("nope"));
         assert_eq!(parse_edge_received_at(&headers, now, true).timestamp(), now);
+    }
+
+    #[test]
+    fn batch_payload_conflict_maps_to_terminal_409() {
+        assert_eq!(
+            classify_prepare_error("batch payload conflict"),
+            PrepareError::Conflict
+        );
+        assert_eq!(
+            classify_prepare_error("payload_too_large"),
+            PrepareError::PayloadTooLarge
+        );
+        assert_eq!(
+            classify_prepare_error("malformed_batch"),
+            PrepareError::Malformed
+        );
+        assert_eq!(
+            classify_prepare_error("database offline"),
+            PrepareError::Unavailable
+        );
+        assert_eq!(
+            finish_body_and_reason(StatusCode::CONFLICT),
+            (
+                json!({ "error": "batch_payload_conflict" }),
+                Some("batch_payload_conflict")
+            )
+        );
     }
 }

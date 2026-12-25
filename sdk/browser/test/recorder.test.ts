@@ -1,7 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
 import { init } from "../src/index.ts";
 import { createMemoryOutbox } from "../src/outbox.ts";
-import { maskText } from "../src/recorder.ts";
+import { createMaskCache, maskText } from "../src/recorder.ts";
 import { isSessionSampled } from "../src/sampling.ts";
 import { SESSION_KEY } from "../src/session.ts";
 
@@ -49,4 +49,55 @@ test("attribute masking floors cover unmask and composed shadow ancestry", () =>
   const child = document.createElement("span");
   host.attachShadow({ mode: "open" }).append(child);
   expect(maskText("secret", child, false)).toBe("******");
+});
+
+test("createMaskCache caches WeakMap lookups and invalidates on mask/unmask, reparenting, and shadow mutations", () => {
+  const container = document.createElement("section");
+  const wrapper = document.createElement("div");
+  const leaf = document.createElement("span");
+  wrapper.append(leaf);
+  container.append(wrapper);
+  document.body.append(container);
+  const cache = createMaskCache(true, document);
+  try {
+    expect(cache.mask("hello", leaf)).toBe("*****");
+    let attrChecks = 0;
+    const origHasAttribute = leaf.hasAttribute.bind(leaf);
+    leaf.hasAttribute = (name: string) => {
+      attrChecks++;
+      return origHasAttribute(name);
+    };
+    expect(cache.mask("hello", leaf)).toBe("*****");
+    expect(attrChecks).toBe(0);
+
+    // Synchronous unmask mutation invalidates cache immediately.
+    wrapper.setAttribute("data-turmeric-unmask", "");
+    expect(cache.mask("hello", leaf)).toBe("hello");
+
+    // Ancestor data-turmeric-mask still overrides descendant data-turmeric-unmask.
+    container.setAttribute("data-turmeric-mask", "");
+    expect(cache.mask("hello", leaf)).toBe("*****");
+
+    // Reparenting out of masked container invalidates cache.
+    const outside = document.createElement("div");
+    outside.setAttribute("data-turmeric-unmask", "");
+    document.body.append(outside);
+    outside.append(leaf);
+    expect(cache.mask("hello", leaf)).toBe("hello");
+
+    // Shadow root mutation invalidates cache.
+    const shadowHost = document.createElement("div");
+    const shadowRoot = shadowHost.attachShadow({ mode: "open" });
+    const shadowInner = document.createElement("p");
+    const shadowLeaf = document.createElement("span");
+    shadowInner.append(shadowLeaf);
+    shadowRoot.append(shadowInner);
+    outside.append(shadowHost);
+    expect(cache.mask("secret", shadowLeaf)).toBe("secret");
+    shadowInner.setAttribute("data-turmeric-mask", "");
+    expect(cache.mask("secret", shadowLeaf)).toBe("******");
+  } finally {
+    cache.disconnect();
+    container.remove();
+  }
 });

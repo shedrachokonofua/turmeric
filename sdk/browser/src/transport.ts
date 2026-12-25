@@ -56,50 +56,121 @@ export function createTransport(opts: TransportOptions): Transport {
   // the body goes out plain and the marker is dropped with it.
   const gzip = opts.gzip && typeof CompressionStream === "function";
   let retryScheduled = false;
+  const droppedIds = new Set<string>();
 
   // A batch's session is whichever channel holds its records: an
   // events-only batch answers from events, a diagnostics-only batch from its
   // diagnostic arrays. Delivery guarantees every record in a batch shares one
   // session, so the first record found decides.
   function batchSession(batch: Batch): string {
-    return batch.events[0]?.session_id
-      ?? batch.network?.[0]?.session_id
-      ?? batch.errors?.[0]?.session_id
-      ?? batch.vitals?.[0]?.session_id
+    return batch?.events?.[0]?.session_id
+      ?? batch?.network?.[0]?.session_id
+      ?? batch?.errors?.[0]?.session_id
+      ?? batch?.vitals?.[0]?.session_id
       ?? "";
   }
 
-  // Splits until every piece fits the keepalive budget on its own. The split
-  // runs over the records of every channel flattened together, so a piece
-  // never duplicates a diagnostic into another piece's events half: each
-  // record lands in exactly one piece, in its own channel. The first piece
-  // keeps the original batch_id, so its retries reuse the id the outbox
-  // already knows; every later piece is minted a fresh id, distinct from every
-  // other persisted piece. A single record over budget comes back unsplit,
-  // because no split makes it fit.
-  function fitToBudget(batch: Batch): Batch[] {
-    const records = [
+  // Serializes each record once, tracks exact UTF-8 byte lengths across slices
+  // without re-stringifying on each recursive split, and returns prebuilt JSON
+  // ready for handOff. Unsplit batches keep their original batch_id; once a
+  // batch is split into multiple pieces, every piece gets a fresh batch_id so
+  // no split subset can collide with the original batch's server fingerprint.
+  function fitToBudget(batch: Batch): PreparedPiece[] {
+    const entries: Slotted[] = [
       ...batch.events.map((record) => ({ channel: "events" as const, record })),
       ...(batch.network ?? []).map((record) => ({ channel: "network" as const, record })),
       ...(batch.errors ?? []).map((record) => ({ channel: "errors" as const, record })),
       ...(batch.vitals ?? []).map((record) => ({ channel: "vitals" as const, record })),
     ];
-    if (records.length <= 1 || byteLength(serialize(batch)) <= KEEPALIVE_BUDGET_BYTES) {
-      return [batch];
+    if (entries.length <= 1) {
+      const json = serialize(batch);
+      return [{ batch, json, bytes: byteLength(json) }];
     }
-    const mid = Math.ceil(records.length / 2);
-    return [
-      ...fitToBudget(assemble(batch, records.slice(0, mid), batch.batch_id)),
-      ...fitToBudget(assemble(batch, records.slice(mid), uuidv7())),
-    ];
+    const sentAt = new Date().toISOString();
+    const {
+      batch_id: _batchId,
+      sent_at: _sentAt,
+      events: _events,
+      network: _network,
+      errors: _errors,
+      vitals: _vitals,
+      ...rest
+    } = batch;
+    const restJson = JSON.stringify(rest).slice(1, -1);
+    const buildHeader = (batchId: string) =>
+      `{"batch_id":${JSON.stringify(batchId)},"sent_at":${JSON.stringify(sentAt)}${restJson ? `,${restJson}` : ""}`;
+    const headerBytes = (batchId: string) => byteLength(`${buildHeader(batchId)},"events":[]}`);
+    const serialized = entries.map((entry) => {
+      const json = JSON.stringify(entry.record);
+      return { ...entry, json, bytes: byteLength(json) };
+    });
+    const measure = (start: number, end: number, baseBytes: number): number => {
+      let total = baseBytes;
+      let hasEvents = false;
+      let hasNetwork = false;
+      let hasErrors = false;
+      let hasVitals = false;
+      for (let i = start; i < end; i++) {
+        const entry = serialized[i]!;
+        total += entry.bytes + 1;
+        if (entry.channel === "events") hasEvents = true;
+        else if (entry.channel === "network") hasNetwork = true;
+        else if (entry.channel === "errors") hasErrors = true;
+        else hasVitals = true;
+      }
+      if (hasEvents) total -= 1;
+      if (hasNetwork) total += 12;
+      if (hasErrors) total += 11;
+      if (hasVitals) total += 11;
+      return total;
+    };
+    const buildPiece = (start: number, end: number, batchId: string, bytes: number, keepBase: boolean): PreparedPiece => {
+      const evJson: string[] = [];
+      const netJson: string[] = [];
+      const errJson: string[] = [];
+      const vitJson: string[] = [];
+      const slice: Slotted[] = [];
+      for (let i = start; i < end; i++) {
+        const entry = serialized[i]!;
+        slice.push(entry);
+        if (entry.channel === "events") evJson.push(entry.json);
+        else if (entry.channel === "network") netJson.push(entry.json);
+        else if (entry.channel === "errors") errJson.push(entry.json);
+        else vitJson.push(entry.json);
+      }
+      let json = `${buildHeader(batchId)},"events":[${evJson.join(",")}]`;
+      if (netJson.length > 0) json += `,"network":[${netJson.join(",")}]`;
+      if (errJson.length > 0) json += `,"errors":[${errJson.join(",")}]`;
+      if (vitJson.length > 0) json += `,"vitals":[${vitJson.join(",")}]`;
+      json += "}";
+      const piece = keepBase ? { ...batch, sent_at: sentAt } : { ...assemble(batch, slice, batchId), sent_at: sentAt };
+      return { batch: piece, json, bytes };
+    };
+    const fullSize = measure(0, serialized.length, headerBytes(batch.batch_id));
+    if (fullSize <= KEEPALIVE_BUDGET_BYTES) {
+      return [buildPiece(0, serialized.length, batch.batch_id, fullSize, true)];
+    }
+    const splitBaseBytes = headerBytes(uuidv7());
+    const pieces: PreparedPiece[] = [];
+    const split = (start: number, end: number): void => {
+      const size = measure(start, end, splitBaseBytes);
+      if (end - start <= 1 || size <= KEEPALIVE_BUDGET_BYTES) {
+        pieces.push(buildPiece(start, end, uuidv7(), size, false));
+        return;
+      }
+      const mid = start + Math.ceil((end - start) / 2);
+      split(start, mid);
+      split(mid, end);
+    };
+    split(0, serialized.length);
+    return pieces;
   }
 
   // A beacon is released as soon as the browser queues it, so only a keepalive
   // fetch holds budget while in flight. A piece that does not fit the remaining
   // budget stays in the outbox and goes out on the next replay.
-  function handOff(piece: Batch, saved: Promise<void>): void {
-    const json = serialize(piece);
-    const size = byteLength(json);
+  function handOff(prepared: PreparedPiece, saved: Promise<void>): void {
+    const { batch: piece, json, bytes: size } = prepared;
     const release = (opts.handoffBudget ?? sharedHandoffBudget).reserve(size);
     if (!release) return;
     const token = opts.tokens ? opts.tokens.cachedFor(batchSession(piece)) : opts.token;
@@ -149,7 +220,12 @@ export function createTransport(opts: TransportOptions): Transport {
     const session = batchSession(batch);
     const token = opts.tokens ? await opts.tokens.forSession(session) : opts.token;
     if (!token) return "retry";
-    const body = await encode(batch, gzip);
+    let body: BodyInit;
+    try {
+      body = await encode(batch, gzip);
+    } catch {
+      return "dropped";
+    }
     const outcome = await post(url(token, gzip), body);
     if (outcome !== "renew") return outcome;
     if (!opts.tokens) return "dropped";
@@ -175,7 +251,14 @@ export function createTransport(opts: TransportOptions): Transport {
   // it must wait for a retry, which stops the replay so later batches cannot overtake it.
   async function settleOutcome(batch: Batch, outcome: Outcome): Promise<boolean> {
     if (outcome !== "retry") {
-      await opts.outbox.remove(batch.batch_id);
+      if (outcome === "dropped") droppedIds.add(batch.batch_id);
+      try {
+        await opts.outbox.remove(batch.batch_id);
+        droppedIds.delete(batch.batch_id);
+      } catch {
+        // Keep terminal batches quarantined in memory so a failed delete cannot
+        // HOL-block subsequent batches in replayPending().
+      }
       return true;
     }
     await opts.outbox.save({ ...batch, attempt: batch.attempt + 1 });
@@ -189,6 +272,9 @@ export function createTransport(opts: TransportOptions): Transport {
 
   async function replayPending(): Promise<void> {
     for (const batch of await opts.outbox.pending()) {
+      if (droppedIds.has(batch.batch_id)) {
+        continue;
+      }
       if (!(await settle(batch))) {
         return;
       }
@@ -202,10 +288,10 @@ export function createTransport(opts: TransportOptions): Transport {
     },
     replay: replayPending,
     unload(batch) {
-      for (const piece of fitToBudget(batch)) {
+      for (const prepared of fitToBudget(batch)) {
         // pagehide cannot wait for IndexedDB callbacks before queuing keepalive work.
-        const saved = opts.outbox.save(piece);
-        handOff(piece, saved);
+        const saved = opts.outbox.save(prepared.batch);
+        handOff(prepared, saved);
       }
     },
   };
@@ -255,6 +341,8 @@ async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
   const stream = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Response(stream).arrayBuffer();
 }
+
+type PreparedPiece = { batch: Batch; json: string; bytes: number };
 
 // One record of any channel, tagged so a split piece can rebuild its channel
 // arrays without guessing a record's type from its fields.
