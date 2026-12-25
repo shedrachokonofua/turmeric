@@ -86,3 +86,15 @@ test("old-session replay leaves the explicitly selected session timer active", a
   for (const job of jobs) await job.run();
   expect(f.requests).toEqual(["b", "b"]);
 });
+
+test("long-lived tokens clamp setTimeout delays to 32-bit signed max without spinning", async () => {
+  const MAX_TIMEOUT_MS = 2_147_483_647;
+  const f = fixture(token("a", 0, 5_000_000));
+  // 80% of 5_000_000 s = 4_000_000_000 ms (> MAX_TIMEOUT_MS)
+  expect(f.jobs[0]!.ms).toBe(MAX_TIMEOUT_MS);
+  await f.jobs.shift()!.run();
+  expect(f.requests).toEqual([]);
+  expect(f.jobs[0]!.ms).toBe(4_000_000_000 - MAX_TIMEOUT_MS);
+  await f.jobs.shift()!.run();
+  expect(f.requests).toEqual(["a"]);
+});

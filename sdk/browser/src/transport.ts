@@ -1,7 +1,7 @@
 import type { Tokens } from "./token.ts";
 import { uuidv7 } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
-import type { Batch, ErrorRecord, Event, NetworkRecord, VitalRecord } from "./wire.gen.ts";
+import type { Batch } from "./wire.gen.ts";
 import { KEEPALIVE_BUDGET_BYTES, sharedHandoffBudget, type HandoffBudget } from "./handoff.ts";
 export { KEEPALIVE_BUDGET_BYTES } from "./handoff.ts";
 
@@ -34,6 +34,8 @@ type PostOutcome = Outcome | "renew";
 
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 60_000;
+const CHANNELS = ["events", "network", "errors", "vitals"] as const;
+const enc = new TextEncoder();
 
 // Exponential backoff: 1 s doubling per failed attempt, capped at 60 s. Jitter
 // scales the delay into [half, full] so a fleet of clients does not retry in step.
@@ -71,106 +73,65 @@ export function createTransport(opts: TransportOptions): Transport {
   }
 
   // Serializes each record once, tracks exact UTF-8 byte lengths across slices
-  // without re-stringifying on each recursive split, and returns prebuilt JSON
-  // ready for handOff. Unsplit batches keep their original batch_id; once a
-  // batch is split into multiple pieces, every piece gets a fresh batch_id so
-  // no split subset can collide with the original batch's server fingerprint.
-  function fitToBudget(batch: Batch): PreparedPiece[] {
-    const entries: Slotted[] = [
-      ...batch.events.map((record) => ({ channel: "events" as const, record })),
-      ...(batch.network ?? []).map((record) => ({ channel: "network" as const, record })),
-      ...(batch.errors ?? []).map((record) => ({ channel: "errors" as const, record })),
-      ...(batch.vitals ?? []).map((record) => ({ channel: "vitals" as const, record })),
-    ];
-    if (entries.length <= 1) {
-      const json = serialize(batch);
-      return [{ batch, json, bytes: byteLength(json) }];
-    }
+  // without re-stringifying on recursive splits, and hands prebuilt JSON to
+  // handOff. Unsplit batches keep their batch_id; split pieces all get fresh
+  // uuidv7() ids so no subset collides with the original batch fingerprint.
+  function fitToBudget(batch: Batch): [Batch, string, number][] {
     const sentAt = new Date().toISOString();
-    const {
-      batch_id: _batchId,
-      sent_at: _sentAt,
-      events: _events,
-      network: _network,
-      errors: _errors,
-      vitals: _vitals,
-      ...rest
-    } = batch;
-    const restJson = JSON.stringify(rest).slice(1, -1);
-    const buildHeader = (batchId: string) =>
-      `{"batch_id":${JSON.stringify(batchId)},"sent_at":${JSON.stringify(sentAt)}${restJson ? `,${restJson}` : ""}`;
-    const headerBytes = (batchId: string) => byteLength(`${buildHeader(batchId)},"events":[]}`);
-    const serialized = entries.map((entry) => {
-      const json = JSON.stringify(entry.record);
-      return { ...entry, json, bytes: byteLength(json) };
-    });
-    const measure = (start: number, end: number, baseBytes: number): number => {
-      let total = baseBytes;
-      let hasEvents = false;
-      let hasNetwork = false;
-      let hasErrors = false;
-      let hasVitals = false;
-      for (let i = start; i < end; i++) {
-        const entry = serialized[i]!;
-        total += entry.bytes + 1;
-        if (entry.channel === "events") hasEvents = true;
-        else if (entry.channel === "network") hasNetwork = true;
-        else if (entry.channel === "errors") hasErrors = true;
-        else hasVitals = true;
+    const sdkJson = JSON.stringify(batch.sdk);
+    const items: { c: typeof CHANNELS[number]; r: unknown; j: string; n: number }[] = [];
+    for (const c of CHANNELS) {
+      for (const r of batch[c] ?? []) {
+        const j = JSON.stringify(r);
+        items.push({ c, r, j, n: byteLength(j) + 1 });
       }
-      if (hasEvents) total -= 1;
-      if (hasNetwork) total += 12;
-      if (hasErrors) total += 11;
-      if (hasVitals) total += 11;
-      return total;
-    };
-    const buildPiece = (start: number, end: number, batchId: string, bytes: number, keepBase: boolean): PreparedPiece => {
-      const evJson: string[] = [];
-      const netJson: string[] = [];
-      const errJson: string[] = [];
-      const vitJson: string[] = [];
-      const slice: Slotted[] = [];
-      for (let i = start; i < end; i++) {
-        const entry = serialized[i]!;
-        slice.push(entry);
-        if (entry.channel === "events") evJson.push(entry.json);
-        else if (entry.channel === "network") netJson.push(entry.json);
-        else if (entry.channel === "errors") errJson.push(entry.json);
-        else vitJson.push(entry.json);
-      }
-      let json = `${buildHeader(batchId)},"events":[${evJson.join(",")}]`;
-      if (netJson.length > 0) json += `,"network":[${netJson.join(",")}]`;
-      if (errJson.length > 0) json += `,"errors":[${errJson.join(",")}]`;
-      if (vitJson.length > 0) json += `,"vitals":[${vitJson.join(",")}]`;
-      json += "}";
-      const piece = keepBase ? { ...batch, sent_at: sentAt } : { ...assemble(batch, slice, batchId), sent_at: sentAt };
-      return { batch: piece, json, bytes };
-    };
-    const fullSize = measure(0, serialized.length, headerBytes(batch.batch_id));
-    if (fullSize <= KEEPALIVE_BUDGET_BYTES) {
-      return [buildPiece(0, serialized.length, batch.batch_id, fullSize, true)];
     }
-    const splitBaseBytes = headerBytes(uuidv7());
-    const pieces: PreparedPiece[] = [];
-    const split = (start: number, end: number): void => {
-      const size = measure(start, end, splitBaseBytes);
-      if (end - start <= 1 || size <= KEEPALIVE_BUDGET_BYTES) {
-        pieces.push(buildPiece(start, end, uuidv7(), size, false));
+    const head = (id: string) =>
+      `{"batch_id":${JSON.stringify(id)},"sent_at":${JSON.stringify(sentAt)},"attempt":${batch.attempt},"sdk":${sdkJson}`;
+    const est = (slice: typeof items, base: number) => {
+      let n = base, mask = 0;
+      for (const x of slice) { n += x.n; mask |= 1 << CHANNELS.indexOf(x.c); }
+      return n - (mask & 1) + (mask & 2 ? 12 : 0) + (mask & 4 ? 11 : 0) + (mask & 8 ? 11 : 0);
+    };
+    const pack = (slice: typeof items, id: string, bytes: number): [Batch, string, number] => {
+      const piece: Record<string, unknown> = { batch_id: id, sent_at: sentAt, attempt: batch.attempt, sdk: batch.sdk, events: [] };
+      const parts: Record<typeof CHANNELS[number], string[]> = { events: [], network: [], errors: [], vitals: [] };
+      for (const { c, r, j } of slice) {
+        ((piece[c] ??= []) as unknown[]).push(r);
+        parts[c].push(j);
+      }
+      let json = `${head(id)},"events":[${parts.events.join(",")}]`;
+      for (let i = 1; i < CHANNELS.length; i++) {
+        const c = CHANNELS[i]!;
+        if (parts[c].length) json += `,"${c}":[${parts[c].join(",")}]`;
+      }
+      return [piece as unknown as Batch, json + "}", bytes];
+    };
+    const base = est(items, byteLength(`${head(batch.batch_id)},"events":[]}`));
+    if (items.length <= 1 || base <= KEEPALIVE_BUDGET_BYTES) {
+      return [pack(items, batch.batch_id, base)];
+    }
+    const splitBase = byteLength(`${head(uuidv7())},"events":[]}`);
+    const out: [Batch, string, number][] = [];
+    const split = (s: typeof items) => {
+      const size = est(s, splitBase);
+      if (s.length <= 1 || size <= KEEPALIVE_BUDGET_BYTES) {
+        out.push(pack(s, uuidv7(), size));
         return;
       }
-      const mid = start + Math.ceil((end - start) / 2);
-      split(start, mid);
-      split(mid, end);
+      const m = Math.ceil(s.length / 2);
+      split(s.slice(0, m));
+      split(s.slice(m));
     };
-    split(0, serialized.length);
-    return pieces;
+    split(items);
+    return out;
   }
 
   // A beacon is released as soon as the browser queues it, so only a keepalive
   // fetch holds budget while in flight. A piece that does not fit the remaining
   // budget stays in the outbox and goes out on the next replay.
-  function handOff(prepared: PreparedPiece, saved: Promise<void>): void {
-    const { batch: piece, json, bytes: size } = prepared;
+  function handOff(prepared: [Batch, string, number], saved: Promise<void>): void {
+    const [piece, json, size] = prepared;
     const release = (opts.handoffBudget ?? sharedHandoffBudget).reserve(size);
     if (!release) return;
     const token = opts.tokens ? opts.tokens.cachedFor(batchSession(piece)) : opts.token;
@@ -290,7 +251,7 @@ export function createTransport(opts: TransportOptions): Transport {
     unload(batch) {
       for (const prepared of fitToBudget(batch)) {
         // pagehide cannot wait for IndexedDB callbacks before queuing keepalive work.
-        const saved = opts.outbox.save(prepared.batch);
+        const saved = opts.outbox.save(prepared[0]);
         handOff(prepared, saved);
       }
     },
@@ -330,7 +291,7 @@ function serialize(batch: Batch): string {
 }
 
 function byteLength(text: string): number {
-  return new TextEncoder().encode(text).length;
+  return enc.encode(text).length;
 }
 
 async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
@@ -340,45 +301,4 @@ async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
   }
   const stream = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Response(stream).arrayBuffer();
-}
-
-type PreparedPiece = { batch: Batch; json: string; bytes: number };
-
-// One record of any channel, tagged so a split piece can rebuild its channel
-// arrays without guessing a record's type from its fields.
-type Slotted =
-  | { channel: "events"; record: Event }
-  | { channel: "network"; record: NetworkRecord }
-  | { channel: "errors"; record: ErrorRecord }
-  | { channel: "vitals"; record: VitalRecord };
-
-// Rebuilds a batch from a slice of the flattened records, keeping the base's
-// sdk info and attempt count and stamping the piece's own batch id. Absent
-// channels stay absent; `events` is required by the wire schema and is empty
-// when the piece holds only diagnostics, which ingest reads as an empty
-// channel.
-function assemble(base: Batch, records: Slotted[], batchId: string): Batch {
-  const events: Event[] = [];
-  const network: NetworkRecord[] = [];
-  const errors: ErrorRecord[] = [];
-  const vitals: VitalRecord[] = [];
-  for (const { channel, record } of records) {
-    if (channel === "events") {
-      events.push(record);
-    } else if (channel === "network") {
-      network.push(record);
-    } else if (channel === "errors") {
-      errors.push(record);
-    } else {
-      vitals.push(record);
-    }
-  }
-  const piece: Batch = { ...base, batch_id: batchId, events };
-  delete piece.network;
-  delete piece.errors;
-  delete piece.vitals;
-  if (network.length > 0) piece.network = network;
-  if (errors.length > 0) piece.errors = errors;
-  if (vitals.length > 0) piece.vitals = vitals;
-  return piece;
 }
