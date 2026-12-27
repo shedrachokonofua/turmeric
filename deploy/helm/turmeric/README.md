@@ -93,6 +93,14 @@ deployment still owns the Turmeric-only NATS account, OpenBao credential
 provisioning, broker TLS configuration, and the Cilium network boundary (spec
 §8.2 and §19).
 
+## API availability
+
+With `turmeric.api.replicas` above 1, each API pod of one revision must run on
+a different node (`kubernetes.io/hostname`, `DoNotSchedule`), and the
+`<release>-turmeric-api` PodDisruptionBudget keeps at least one available
+during a node drain. A pod that has no eligible node stays Pending. With one
+replica the chart renders neither.
+
 ## Migrations
 
 The `pre-install,pre-upgrade` hook Job `<release>-turmeric-migrate` runs
@@ -100,6 +108,11 @@ The `pre-install,pre-upgrade` hook Job `<release>-turmeric-migrate` runs
 and then the ClickHouse migrations, holding the cross-process Postgres
 advisory lock for both. Concurrent migrators wait instead of interleaving
 DDL.
+
+While Postgres is not reachable (refused connection, TCP reset, bad
+`SSLRequest` reply or timeout), `turmeric migrate` retries its first connection
+every 2 seconds and gives up 60 seconds after the first attempt. A failed
+schema change is not retried.
 
 ClickHouse migrations after `010_identity.sql` must not contain `DROP VIEW` or
 `DROP TABLE`; the migrator's unit test rejects them. Change a `TO`-table

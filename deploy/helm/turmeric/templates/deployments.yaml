@@ -32,6 +32,19 @@ spec:
         checksum/config: {{ include "turmeric.config" $ | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- if and (eq $role "api") (gt (int $.Values.turmeric.api.replicas) 1) }}
+      # One node reboot must leave an API pod. matchLabelKeys counts each
+      # revision alone: with old pods counted too, a rollout can end with every
+      # new pod on one node, or leave its surge pod Pending.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: api
+          matchLabelKeys: [pod-template-hash]
+      {{- end }}
       {{- with $.Values.image.pullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
