@@ -95,11 +95,12 @@ provisioning, broker TLS configuration, and the Cilium network boundary (spec
 
 ## API availability
 
-With `turmeric.api.replicas` above 1, each API pod of one revision must run on
-a different node (`kubernetes.io/hostname`, `DoNotSchedule`), and the
-`<release>-turmeric-api` PodDisruptionBudget keeps at least one available
-during a node drain. A pod that has no eligible node stays Pending. With one
-replica the chart renders neither.
+With `turmeric.api.replicas` above 1, the API pods of one revision are spread
+evenly over the nodes (`kubernetes.io/hostname`, `maxSkew: 1`,
+`DoNotSchedule`), so two replicas need two nodes. The `<release>-turmeric-api`
+PodDisruptionBudget keeps at least one API pod available during a node drain. A
+pod that has no eligible node stays Pending. With one replica the chart renders
+neither.
 
 ## Migrations
 
