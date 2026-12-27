@@ -1426,7 +1426,7 @@ mod tests {
         let nats = load_nats("", None).unwrap();
         assert_eq!(nats.max_bytes, 3_221_225_472);
         assert_eq!(nats.stream_replicas, 3);
-        assert!(3_221_225_472_u64 * 3 < 12_884_901_888);
+        assert!(nats.max_bytes.unsigned_abs() * 3 < 12_884_901_888);
     }
 
     #[test]
