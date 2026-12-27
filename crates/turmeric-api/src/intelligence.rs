@@ -184,6 +184,8 @@ pub async fn background(s: AppState) {
     }
 }
 mod baseline;
+#[cfg(test)]
+mod tests;
 use baseline::{Hour, QUERY, assess};
 async fn detect(s: &AppState) -> anyhow::Result<()> {
     let db = s.control.pool();

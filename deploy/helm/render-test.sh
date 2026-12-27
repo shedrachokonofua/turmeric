@@ -62,7 +62,7 @@ function plain_env(container, name, wanted,    lines,n,i,j,entry,found) {
     }
     check(found == 1, "exactly one " name " environment value")
 }
-function workload(doc, role,    pod,container,resources,security,volumes,mounts) {
+function workload(doc, role,    pod,container,resources,security,volumes,mounts,spread) {
     pod = block(block(doc, "template"), "spec")
     container = block(pod, "containers")
     check(gsub(/\n        - name:/, "&", container) == 1, "exactly one role container")
@@ -96,6 +96,17 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     mounts = block(container, "volumeMounts")
     expect(mounts, "readOnly", "true")
     check(mounts ~ /mountPath: [\047"]?\/etc\/turmeric([\047"]?\n|\/turmeric.toml)/, "configuration mounted under /etc/turmeric")
+    spread = block(pod, "topologySpreadConstraints")
+    if (role == "api") {
+        check(gsub(/- maxSkew:/, "&", spread) == 1, "exactly one spread constraint")
+        expect(spread, "- maxSkew", "1")
+        expect(spread, "topologyKey", "kubernetes.io/hostname")
+        expect(spread, "whenUnsatisfiable", "DoNotSchedule")
+        expect(block(block(spread, "labelSelector"), "matchLabels"), "app.kubernetes.io/component", "api")
+        expect(spread, "matchLabelKeys", "[pod-template-hash]")
+    } else {
+        check(spread == "", "only the api role is spread")
+    }
     volumes = block(pod, "volumes")
     expect(block(volumes, "configMap"), "name", "test-turmeric-" (role == "migrate" ? "migrate-config" : "config"))
     check(value(mounts, "- name") == value(volumes, "- name"), "configuration volume and mount names match")
@@ -166,6 +177,12 @@ function document(doc,    kind,name,role,config,spec,security) {
             expect(block(doc, "metadata"), "\"?helm.sh/hook-delete-policy\"?", "before-hook-creation")
         }
     }
+    if (kind == "PodDisruptionBudget" && name ~ /^test-turmeric-/) {
+        check(name == "test-turmeric-api", "only the api role has a disruption budget")
+        spec = block(doc, "spec")
+        expect(spec, "minAvailable", "1")
+        expect(block(block(spec, "selector"), "matchLabels"), "app.kubernetes.io/component", "api")
+    }
     if (kind == "StatefulSet" && name == "test-nats") {
         spec = block(doc, "spec")
         expect(spec, "replicas", "3")
@@ -199,7 +216,7 @@ function document(doc,    kind,name,role,config,spec,security) {
 { doc = doc $0 "\n" }
 END {
     document(doc)
-    count = split("Deployment/test-turmeric-ingest Deployment/test-turmeric-worker Deployment/test-turmeric-api Job/test-turmeric-migrate ConfigMap/test-turmeric-config ConfigMap/test-turmeric-migrate-config StatefulSet/test-nats Service/test-turmeric-ingest Service/test-turmeric-api", required, " ")
+    count = split("Deployment/test-turmeric-ingest Deployment/test-turmeric-worker Deployment/test-turmeric-api Job/test-turmeric-migrate ConfigMap/test-turmeric-config ConfigMap/test-turmeric-migrate-config StatefulSet/test-nats Service/test-turmeric-ingest Service/test-turmeric-api PodDisruptionBudget/test-turmeric-api", required, " ")
     context = "render"
     for (i = 1; i <= count; i++) check(seen[required[i]] == 1, "exactly one " required[i])
     check(ingress > 0, "ingress exists")
@@ -211,6 +228,18 @@ END {
     if (failures) exit 1
     print "PASS: rendered resource assertions"
 }'; then
+    failures=$((failures + 1))
+fi
+# One API replica has nothing to spread, and a budget would block its node
+# drain. The NATS subchart keeps its own budget, so match only Turmeric's name.
+if ! single=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set turmeric.api.replicas=1); then
+    printf '%s\n' 'FAIL: one API replica must render' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$single" | grep -q 'topologySpreadConstraints:'; then
+    printf '%s\n' 'FAIL: one API replica must render no spread constraint' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$single" | grep -q '^# Source: turmeric/templates/pdb.yaml$'; then
+    printf '%s\n' 'FAIL: one API replica must render no disruption budget' >&2
     failures=$((failures + 1))
 fi
 if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set image.digest= >/dev/null 2>&1; then
