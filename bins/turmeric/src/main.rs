@@ -11,7 +11,7 @@ mod identity;
 mod ux;
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -22,6 +22,10 @@ use uuid::Uuid;
 use crate::config::Config;
 
 const DEFAULT_TTL_SECS: i64 = 86_400;
+const CONNECTING_CONTROL: &str = "connecting to the required Postgres control-plane database";
+/// How long `migrate` waits for Postgres, counted from its first attempt.
+const MIGRATE_CONNECT_DEADLINE: Duration = Duration::from_secs(60);
+const MIGRATE_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Self-hosted product analytics and session intelligence (docs/spec.md).
 #[derive(Parser)]
@@ -331,7 +335,59 @@ async fn connect_control(config: &Config) -> Result<Control> {
         }
         None => Control::connect(&config.control.database_url).await,
     };
-    control.context("connecting to the required Postgres control-plane database")
+    control.context(CONNECTING_CONTROL)
+}
+
+/// A rollout or a node reboot can start `migrate` before Postgres answers, and
+/// its Job has no retry of its own. Only connecting is retried: nothing has
+/// touched a schema yet.
+async fn connect_control_for_migrate(config: &Config) -> Result<Control> {
+    let deadline = tokio::time::Instant::now() + MIGRATE_CONNECT_DEADLINE;
+    while let Ok(attempt) = tokio::time::timeout_at(deadline, connect_control(config)).await {
+        match attempt {
+            Err(error)
+                if postgres_not_ready(&error)
+                    && tokio::time::Instant::now() + MIGRATE_RETRY_DELAY < deadline =>
+            {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "Postgres is not ready; retrying"
+                );
+                tokio::time::sleep(MIGRATE_RETRY_DELAY).await;
+            }
+            done => return done,
+        }
+    }
+    Err(anyhow::anyhow!(
+        "no connection within {} seconds of the first attempt",
+        MIGRATE_CONNECT_DEADLINE.as_secs()
+    ))
+    .context(CONNECTING_CONTROL)
+}
+
+/// Whether a failed connection says the server is not serving yet, as opposed
+/// to a setting that waiting cannot repair (credentials, database name, TLS).
+/// sqlx itself waits out a refused connection and "starting up" replies, then
+/// reports them as a pool timeout.
+fn postgres_not_ready(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    let Some(turmeric_control::Error::Database(error)) = error.downcast_ref() else {
+        return false;
+    };
+    match error.as_ref() {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        ),
+        // sqlx has no variant for this; `tests/migrate.rs` pins the wording.
+        sqlx::Error::Protocol(message) => message.contains("SSLRequest"),
+        _ => false,
+    }
 }
 
 /// Postgres control-plane migrations run before the ClickHouse schema, so the
@@ -340,7 +396,7 @@ fn run_migrate(config: &Config) -> Result<()> {
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
-            let control = connect_control(config).await?;
+            let control = connect_control_for_migrate(config).await?;
             control
                 .migrate()
                 .await
