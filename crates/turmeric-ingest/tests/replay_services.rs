@@ -113,6 +113,7 @@ async fn services() -> Option<(Storage, jetstream::Context, Client)> {
             replicas: 1,
             duplicate_window: Duration::from_secs(86_400),
             max_age: Duration::from_secs(259_200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await
@@ -885,6 +886,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
             replicas: 1,
             duplicate_window: Duration::from_secs(86400),
             max_age: Duration::from_secs(259200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await

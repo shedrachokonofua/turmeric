@@ -423,6 +423,7 @@ async fn ensure_stream(js: &jetstream::Context) {
             replicas: 1,
             duplicate_window: Duration::from_secs(86_400),
             max_age: Duration::from_secs(259_200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await

@@ -18,11 +18,19 @@ const NATS_URL_ENV: &str = "TURMERIC_NATS_URL";
 const NATS_CA_FILE_ENV: &str = "TURMERIC_NATS_CA_FILE";
 const NATS_CLIENT_CERT_FILE_ENV: &str = "TURMERIC_NATS_CLIENT_CERT_FILE";
 const NATS_CLIENT_KEY_FILE_ENV: &str = "TURMERIC_NATS_CLIENT_KEY_FILE";
+const NATS_MAX_BYTES_ENV: &str = "TURMERIC_NATS_MAX_BYTES";
 const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
 const DEFAULT_STREAM_REPLICAS: usize = 3;
 const DEFAULT_DUPLICATE_WINDOW_SECS: u64 = 86_400;
 const DEFAULT_LEGACY_PROBE: bool = true;
 const DEFAULT_MAX_AGE_SECS: u64 = 259_200;
+/// `nats.max_bytes` when unset: 3 GiB per stream copy.
+const DEFAULT_MAX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Storage quota of the `TURMERIC` NATS account, 12 GiB: `max_file` of
+/// `TURMERIC` in so/aether `tofu/k8s-platform/events_nats.tf`. The old 3 GiB
+/// quota was raised on 2026-12-23. The server reserves each stream's byte limit
+/// times its replicas against it.
+const NATS_ACCOUNT_QUOTA_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 const DEFAULT_LISTEN: &str = "127.0.0.1:8081";
 const DEFAULT_API_LISTEN: &str = "127.0.0.1:8082";
 const DEFAULT_MAX_RAW_BYTES: usize = 524_288;
@@ -168,6 +176,9 @@ pub struct NatsConfig {
     pub stream_replicas: usize,
     pub duplicate_window_secs: u64,
     pub max_age_secs: u64,
+    /// Byte limit of each stream copy. Times `stream_replicas` it is below the
+    /// account quota.
+    pub max_bytes: i64,
 }
 
 impl fmt::Debug for NatsConfig {
@@ -177,6 +188,7 @@ impl fmt::Debug for NatsConfig {
             .field("stream_replicas", &self.stream_replicas)
             .field("duplicate_window_secs", &self.duplicate_window_secs)
             .field("max_age_secs", &self.max_age_secs)
+            .field("max_bytes", &self.max_bytes)
             .finish()
     }
 }
@@ -371,6 +383,11 @@ struct RawNats {
     stream_replicas: Option<usize>,
     duplicate_window_secs: Option<u64>,
     max_age_secs: Option<u64>,
+    max_bytes: Option<u64>,
+    /// `TURMERIC_NATS_MAX_BYTES` as set, unparsed, so validation can reject
+    /// text that is not a number.
+    #[serde(skip)]
+    max_bytes_env: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -463,6 +480,7 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
             *path = Some(PathBuf::from(value));
         }
     }
+    config.nats.max_bytes_env = env(NATS_MAX_BYTES_ENV);
     if let Some(user) = env(CLICKHOUSE_USER_ENV) {
         config.clickhouse.user = Some(user);
     }
@@ -630,13 +648,45 @@ impl NatsConfig {
         if max_age_secs < 1 {
             return Err(invalid("nats.max_age_secs must be at least 1".into()));
         }
+        let max_bytes =
+            Self::validate_max_bytes(raw.max_bytes, raw.max_bytes_env, stream_replicas)?;
         Ok(Self {
             url,
             options,
             stream_replicas,
             duplicate_window_secs,
             max_age_secs,
+            max_bytes,
         })
+    }
+
+    /// The environment text wins over the file value. The limit must be at
+    /// least 1, and all `replicas` copies together must fit below the account
+    /// quota.
+    fn validate_max_bytes(
+        file: Option<u64>,
+        env: Option<String>,
+        replicas: usize,
+    ) -> Result<i64, ConfigError> {
+        let requested = match env {
+            Some(text) => text.parse().ok(),
+            None => Some(file.unwrap_or(DEFAULT_MAX_BYTES)),
+        };
+        requested
+            .filter(|&bytes: &u64| {
+                let reserved = u64::try_from(replicas)
+                    .ok()
+                    .and_then(|replicas| bytes.checked_mul(replicas));
+                bytes > 0 && reserved.is_some_and(|total| total < NATS_ACCOUNT_QUOTA_BYTES)
+            })
+            .and_then(|bytes| i64::try_from(bytes).ok())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "nats.max_bytes must be a whole number of bytes, at least 1, and \
+                     nats.max_bytes times nats.stream_replicas ({replicas}) must be below \
+                     {NATS_ACCOUNT_QUOTA_BYTES} bytes (the TURMERIC account quota)"
+                ))
+            })
     }
 
     fn validate_tls_path(
@@ -1359,6 +1409,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(empty.to_string().contains("nats.ca_file"), "{empty}");
+    }
+
+    fn load_nats(nats: &str, max_bytes_env: Option<&str>) -> Result<NatsConfig, ConfigError> {
+        let text = format!("[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\n{nats}");
+        Config::load_with_env(&text, &|name| {
+            max_bytes_env
+                .filter(|_| name == NATS_MAX_BYTES_ENV)
+                .map(str::to_owned)
+        })
+        .map(|config| config.nats)
+    }
+
+    #[test]
+    fn nats_max_bytes_defaults_below_the_account_quota() {
+        let nats = load_nats("", None).unwrap();
+        assert_eq!(nats.max_bytes, 3_221_225_472);
+        assert_eq!(nats.stream_replicas, 3);
+        assert!(3_221_225_472_u64 * 3 < 12_884_901_888);
+    }
+
+    #[test]
+    fn nats_max_bytes_takes_the_environment_over_the_file() {
+        let file = "max_bytes = 1000000";
+        assert_eq!(load_nats(file, None).unwrap().max_bytes, 1_000_000);
+        assert_eq!(
+            load_nats(file, Some("2000000")).unwrap().max_bytes,
+            2_000_000
+        );
+    }
+
+    #[test]
+    fn nats_max_bytes_rejects_what_cannot_fit_the_account() {
+        for (nats, env) in [
+            ("max_bytes = 0", None),
+            // Three copies of 4 GiB equal the quota exactly.
+            ("max_bytes = 4294967296", None),
+            ("max_bytes = 5000000000", None),
+            // Three copies overflow u64.
+            ("max_bytes = 9223372036854775807", None),
+            ("", Some("18446744073709551615")),
+            ("", Some("0")),
+            ("", Some("3GiB")),
+            ("", Some("")),
+        ] {
+            let error = load_nats(nats, env).unwrap_err().to_string();
+            for part in ["nats.max_bytes", "(3)", "12884901888"] {
+                assert!(error.contains(part), "{nats:?} {env:?}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn nats_max_bytes_bound_counts_the_configured_replicas() {
+        let nats = load_nats("stream_replicas = 1\nmax_bytes = 5000000000", None).unwrap();
+        assert_eq!(nats.max_bytes, 5_000_000_000);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::{
     self, ErrorCode,
     context::CreateStreamErrorKind,
-    stream::{Config, RetentionPolicy, Stream},
+    stream::{Config, DiscardPolicy, RetentionPolicy, Stream},
 };
 
 /// Subjects are `turmeric.ingest.<project_id>.<kind>`. A project id is
@@ -30,6 +30,10 @@ pub struct StreamSettings {
     pub replicas: usize,
     pub duplicate_window: Duration,
     pub max_age: Duration,
+    /// Byte limit of each stream copy. At the limit the server removes the
+    /// oldest messages and keeps accepting new ones. It reserves this many
+    /// bytes times `replicas` against the account's storage quota.
+    pub max_bytes: i64,
 }
 
 /// Creates the `TURMERIC_INGEST` stream, or converges an existing one onto
@@ -65,6 +69,8 @@ fn stream_config(settings: &StreamSettings) -> Config {
         subjects: vec![SUBJECTS.to_owned()],
         retention: RetentionPolicy::Limits,
         max_age: settings.max_age,
+        max_bytes: settings.max_bytes,
+        discard: DiscardPolicy::Old,
         duplicate_window: settings.duplicate_window,
         num_replicas: settings.replicas,
         ..Default::default()
@@ -86,6 +92,7 @@ mod tests {
             replicas: 3,
             duplicate_window: Duration::from_secs(86_400),
             max_age: Duration::from_secs(259_200),
+            max_bytes: 3_221_225_472,
         }
     }
 
@@ -98,6 +105,8 @@ mod tests {
         assert_eq!(config.duplicate_window, Duration::from_secs(86_400));
         assert_eq!(config.max_age, Duration::from_secs(259_200));
         assert_eq!(config.retention, RetentionPolicy::Limits);
+        assert_eq!(config.max_bytes, 3_221_225_472);
+        assert_eq!(config.discard, DiscardPolicy::Old);
     }
 
     #[test]

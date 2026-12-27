@@ -142,6 +142,7 @@ async fn harness_state() -> Option<(
             replicas: 1,
             duplicate_window: Duration::from_secs(86_400),
             max_age: Duration::from_secs(259_200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await
@@ -1546,6 +1547,7 @@ fn race_settings(index: usize) -> StreamSettings {
         replicas: 1,
         duplicate_window: Duration::from_secs(86_400 + index as u64),
         max_age: Duration::from_secs(259_200),
+        max_bytes: 3_221_225_472,
     }
 }
 
