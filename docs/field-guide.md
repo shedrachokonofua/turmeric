@@ -277,9 +277,10 @@ parse outside the measured window when changing the evidence path.
 
 ## `chart:publish` fails on missing required values
 
-Symptom: `chart:publish` fails in the `helm lint` and `helm template` step. The
-log lists `missing required values` warnings and ends with an error such as
-`image.repository is required`. `helm-test` passes on the same commit, because
+Symptom: `chart:publish` fails in its chart check. `helm lint` logs
+`missing required values` warnings, and `helm template` then stops with an error
+such as `image.repository is required`. `helm lint` alone can exit 0, so it does
+not prove that the chart renders. `helm-test` passes on the same commit, because
 it passes the example values. Evidence: pipeline 33642.
 
 Remedy: keep
