@@ -2449,8 +2449,6 @@ async fn missing_only_provisions_only_absent_projects() {
     );
 
     assert!(user_exists(&admin, &format!("turmeric_ro_{}", second.ch_project_id)).await);
-    let _ = turmeric_chaccess::deprovision(&admin, &first).await;
-    let _ = turmeric_chaccess::deprovision(&admin, &second).await;
 }
 
 async fn user_exists(admin: &Client, user: &str) -> bool {
