@@ -32,6 +32,7 @@ Seal after five seconds, at size rollover, session change or flush. Freeze the c
 Insert the sealed key only if absent. Wait for commit before deleting the matching open row.
 Recovery can repeat this sequence after interruption. Only sealed rows enter normal delivery.
 One chunk ID always has identical events, first and last timestamps and sequence across sends.
+Only `sent_at` changes: each drain attempt, renewed-token retry and final handoff stamps the client time of that send.
 Start delivery at startup and rollover without waiting for another event.
 
 Commit new writes before expiry or eviction. Both stores share a 16 MiB budget per destination and a 24-hour lifetime.

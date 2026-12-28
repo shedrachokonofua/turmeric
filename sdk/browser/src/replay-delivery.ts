@@ -66,7 +66,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   let serial = Promise.resolve();
   let draining: Promise<void> | null = null;
   let retryScheduled = false;
-  const ready = new Map<string, { chunk: ReplayChunk; json: string }>();
+  const ready = new Map<string, { chunk: ReplayChunk; stamp: () => string }>();
   const handedOff = new Set<string>();
   const box = opts.outbox;
   const locks = opts.locks === undefined ? (globalThis.navigator?.locks ?? null) : opts.locks;
@@ -98,8 +98,14 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
     release?.();
     release = undefined;
   }
+  // Serialize everything but `sent_at` once. Ingest reads it as the client clock
+  // of this send, so every send stamps its own.
+  function prebuild({ sent_at: _createdAt, ...fixed }: ReplayChunk): () => string {
+    const head = JSON.stringify(fixed).slice(0, -1);
+    return () => `${head},"sent_at":"${new Date(now()).toISOString()}"}`;
+  }
   function remember(chunk: ReplayChunk) {
-    ready.set(chunk.chunk_id, { chunk, json: JSON.stringify(chunk) });
+    ready.set(chunk.chunk_id, { chunk, stamp: prebuild(chunk) });
   }
   async function refreshReady() {
     const entries = await box.pending();
@@ -182,7 +188,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   function target(token: string, gzip = false): string {
     return `${opts.ingestUrl}/_turmeric/r?${new URLSearchParams({ t: token, ...(gzip ? { c: "gzip" } : {}) })}`;
   }
-  type Outcome = { kind: "ok" | "retry" | "shred" } | { kind: "renew" | "drop"; status: number };
+  type Outcome = { kind: "ok" | "retry" | "shred" | "too_large" } | { kind: "renew" | "drop"; status: number };
   async function post(
     entry: PendingReplay,
     token: string,
@@ -235,6 +241,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
     }
     if (outcome.kind !== "retry") {
       if (outcome.kind === "ok") await box.remove(chunk_id);
+      else if (outcome.kind === "too_large") await box.discard(chunk_id, outcome.kind);
       else if ("status" in outcome) await box.discard(chunk_id, "http_" + outcome.status);
       ready.delete(chunk_id);
       return true;
@@ -264,20 +271,20 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         const entry = (await opts.outbox.pending())[0];
         if (!entry) break;
         const { session_id, chunk_id } = entry.chunk;
-        const json = JSON.stringify(entry.chunk);
-        const plainBytes = encoder.encode(json).length;
-        const compressed = await compress(json);
-        if (plainBytes > maxDecompressed || (compressed?.byteLength ?? plainBytes) > maxRaw) {
-          await box.discard(chunk_id, "too_large");
-          ready.delete(chunk_id);
-          continue;
-        }
         const token = await opts.tokens.forSession(session_id);
         if (!token) {
           await settle(entry, { kind: "retry" });
           break;
         }
-        const send = (value: string) => post(entry, value, compressed ?? json, compressed !== null);
+        const stamp = prebuild(entry.chunk);
+        const send = async (value: string): Promise<Outcome> => {
+          const json = stamp();
+          const plainBytes = encoder.encode(json).length;
+          const compressed = await compress(json);
+          if (plainBytes > maxDecompressed || (compressed?.byteLength ?? plainBytes) > maxRaw)
+            return { kind: "too_large" };
+          return post(entry, value, compressed ?? json, compressed !== null);
+        };
         let outcome = await send(token);
         if (outcome.kind === "renew") {
           opts.tokens.invalidate(session_id);
@@ -292,10 +299,11 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
     return draining;
   }
   function handoff(saved: Promise<void>) {
-    for (const { chunk, json } of Array.from(ready.values())) {
+    for (const { chunk, stamp } of Array.from(ready.values())) {
       const id = chunk.chunk_id;
       if (handedOff.has(id)) continue;
       const token = opts.tokens.cachedFor(chunk.session_id);
+      const json = stamp();
       const size = encoder.encode(json).length;
       if (!token || size > maxRaw || size > maxDecompressed) continue;
       const free = (opts.handoffBudget ?? sharedHandoffBudget).reserve(size);

@@ -7,6 +7,8 @@ import { createHandoffBudget, KEEPALIVE_BUDGET_BYTES } from "../src/handoff.ts";
 import { createTokens } from "../src/token.ts";
 
 const event = { type: 2, timestamp: 1790000000000, data: { text: "hello" } };
+// A stored chunk as sent: every field is unchanged except the send time.
+const resent = (chunk: ReplayChunk) => ({ ...chunk, sent_at: expect.any(String) });
 
 test("503 after write retries the same chunk; reload sequence never reuses it", async () => {
   const factory = new IDBFactory();
@@ -431,7 +433,7 @@ test("only the departed owner is recovered on start, even with stale live heartb
   expect(locks.held.delete(`turmeric-replay-owner:p:${first!.ownerId}`)).toBe(true);
   await c.beginSession("s");
   await posted.promise;
-  expect(posts).toEqual([first!.chunk]);
+  expect(posts).toEqual([resent(first!.chunk)]);
   expect(await store.listOpen()).toEqual([second!]);
   await b.append({ ...event, data: "B2" });
   await b.flush();
@@ -505,7 +507,7 @@ for (const method of ["createOpen", "updateOpen"] as const)
           await b.stop();
         }
         expect(beacons).toBe(0);
-        expect(posts).toEqual(rows.map((r) => r.chunk));
+        expect(posts).toEqual(rows.map((r) => resent(r.chunk)));
         expect(losses).toEqual(
           !commit && method === "createOpen" ? [{ session_id: "s", seq: 0, reason: "storage_failed" }] : [],
         );
@@ -608,13 +610,13 @@ for (const status of ["beacon", 200, 503] as const)
     await d.flush();
     await d.append({ ...event, data: "second" });
     await d.flush();
-    const chunks = (await box.pending()).map((e) => JSON.stringify(e.chunk));
+    const chunks = (await box.pending()).map((e) => resent(e.chunk));
     expect(chunks).toHaveLength(2);
     expect(d.finalHandoff()).toBeUndefined();
     d.finalHandoff();
     expect(beacons).toHaveLength(2);
-    expect(await Promise.all(beacons.map((blob) => blob.text()))).toEqual(chunks);
-    expect(calls).toEqual(status === "beacon" ? [] : chunks);
+    expect(await Promise.all(beacons.map(async (blob) => JSON.parse(await blob.text())))).toEqual(chunks);
+    expect(calls.map((body) => JSON.parse(body))).toEqual(status === "beacon" ? [] : chunks);
     expect(await box.pending()).toHaveLength(2);
     response.resolve();
     if (status === 200) await removed.promise;
@@ -654,7 +656,7 @@ test("a lease must expire before lockless recovery, then startup sends without f
   time++;
   await b.beginSession("s");
   await posted.promise;
-  expect(posts).toEqual([row!.chunk]);
+  expect(posts).toEqual([resent(row!.chunk)]);
   await a.append({ ...event, data: "stale" });
   expect(await open.listOpen()).toEqual([]);
   await a.stop();
@@ -686,7 +688,86 @@ test("startup completes an interrupted promotion before sending its only body", 
   await b.beginSession("s");
   await b.flush();
   expect(beforeSend).toEqual([0]);
-  expect(posts).toEqual([row!.chunk]);
+  expect(posts).toEqual([resent(row!.chunk)]);
   await a.stop();
   await b.stop();
 });
+
+test("each send stamps its own sent_at on an otherwise unchanged stored chunk", async () => {
+  const factory = new IDBFactory(),
+    posts: ReplayChunk[] = [],
+    retries: Array<() => Promise<void>> = [];
+  let time = Date.parse("2026-10-20T10:00:00.000Z");
+  const now = () => time;
+  const open = () => openReplayOutbox("p", factory, undefined, { now });
+  const tokens = createTokens({ initial: "legacy" });
+  const offline = createReplayDelivery({
+    ...defaults,
+    tokens,
+    now,
+    outbox: await open(),
+    schedule: () => {},
+    fetch: async () => new Response(null, { status: 503 }),
+  });
+  await offline.beginSession("s");
+  await offline.append(event);
+  await offline.flush();
+  await offline.stop();
+  const box = await open();
+  const stored = (await box.pending())[0]!.chunk;
+
+  const statuses = [503, 200];
+  const d = createReplayDelivery({
+    ...defaults,
+    tokens,
+    now,
+    outbox: box,
+    schedule: (run) => {
+      retries.push(run);
+    },
+    fetch: async (url, init) => {
+      await capturePosts(posts)(url, init);
+      return new Response(null, { status: statuses.shift()! });
+    },
+  });
+  time += 3 * 3600_000;
+  await d.beginSession("s");
+  await d.flush();
+  expect(posts).toEqual([{ ...stored, sent_at: "2026-10-20T13:00:00.000Z" }]);
+  time += 60_000;
+  await retries[0]!();
+  expect(posts[1]).toEqual({ ...stored, sent_at: "2026-10-20T13:01:00.000Z" });
+  expect(await box.pending()).toEqual([]);
+  await d.stop();
+});
+
+for (const beacon of [true, false])
+  test(`final handoff of an old sealed chunk stamps the handoff time: beacon=${beacon}`, async () => {
+    let time = Date.parse("2026-10-20T10:00:00.000Z");
+    const now = () => time;
+    const box = await openReplayOutbox("p", new IDBFactory(), undefined, { now });
+    const sent = Promise.withResolvers<string>();
+    const d = createReplayDelivery({
+      ...defaults,
+      now,
+      outbox: box,
+      handoffBudget: createHandoffBudget(),
+      schedule: () => {},
+      sendBeacon: (_, blob) => {
+        if (beacon) void blob.text().then(sent.resolve);
+        return beacon;
+      },
+      fetch: async (_, init) => {
+        if (init.keepalive) sent.resolve(String(init.body));
+        return new Response(null, { status: 503 });
+      },
+    });
+    await d.beginSession("s");
+    await d.append(event);
+    await d.flush();
+    const stored = (await box.pending())[0]!.chunk;
+    time += 3 * 3600_000;
+    d.finalHandoff();
+    expect(JSON.parse(await sent.promise)).toEqual({ ...stored, sent_at: "2026-10-20T13:00:00.000Z" });
+    await d.stop();
+  });
