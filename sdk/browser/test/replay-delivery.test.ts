@@ -215,3 +215,29 @@ test("indivisible event over maxDecompressedBytes is dropped without burning a s
   await delivery.flush();
   expect(posts.map(c => c.seq)).toEqual([0, 1]);
 });
+
+for (const n of [120000, 620000]) test(`default gzip limit with ${n} seeded bytes`, async () => {
+  let seed = 124;
+  const data = Buffer.from(Uint8Array.from({ length: n }, () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed >>> 24;
+  })).toString('base64');
+  const size = (await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()).byteLength;
+  expect(size).toBeGreaterThan(65536);
+  const large = n > 524288;
+  expect(size > 524288).toBe(large);
+  const losses: unknown[] = [], posts: number[] = [];
+  const outbox = await openReplayOutbox('p', new IDBFactory(), undefined, { onChunkLost: loss => losses.push(loss) });
+  const delivery = createReplayDelivery({ outbox, tokens: createTokens({initial:'legacy'}), ingestUrl:'', worker:()=>null,
+    fetch: async (_,init) => { posts.push(typeof init.body === 'string' ? -1 : (init.body as ArrayBuffer).byteLength); return new Response(); } });
+  await delivery.beginSession('s');
+  await delivery.append({...event,data});
+  await delivery.flush();
+  await delivery.append(event);
+  await delivery.flush();
+  expect(posts.length).toBe(large ? 1 : 2);
+  expect(posts[0]!).toBeGreaterThan(large ? 0 : 65536);
+  expect(posts[0]!).toBeLessThanOrEqual(large ? 1024 : 524288);
+  expect(losses).toEqual(large ? [{session_id:'s',seq:0,reason:'too_large'}] : []);
+  expect(await outbox.pending()).toEqual([]);
+});

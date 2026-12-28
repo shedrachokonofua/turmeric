@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page, type Request } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import type { ReplayChunk } from "../../sdk/browser/src/replay-outbox";
@@ -6,6 +6,106 @@ import type { ReplayChunk } from "../../sdk/browser/src/replay-outbox";
 const edge = "http://127.0.0.1:4174";
 const manifest = JSON.parse(await readFile(new URL("../../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
 test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real services and Caddy required");
+
+// Reads without creating: opening a database that does not exist yet would make
+// an empty version 1 and hide it from the SDK's upgrade callback.
+async function rows(page: Page, database: string, session: string) {
+  return page.evaluate(async ([database, session]) => {
+    if (!(await indexedDB.databases()).some(found => found.name === database)) return [];
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(database!);
+      req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error);
+    });
+    try {
+      return await new Promise<ReplayChunk[]>((resolve, reject) => {
+        const req = db.transaction("chunks").objectStore("chunks").getAll();
+        req.onsuccess = () => resolve(req.result.map(entry => entry.chunk).filter(chunk => chunk.session_id === session));
+        req.onerror = () => reject(req.error);
+      });
+    } finally { db.close(); }
+  }, [database, session]);
+}
+
+function uploaded(req: Request): ReplayChunk | null {
+  if (!req.url().includes("/_turmeric/r?")) return null;
+  const bytes = req.postDataBuffer();
+  if (!bytes) return null;
+  return JSON.parse((new URL(req.url()).searchParams.get("c") === "gzip" ? gunzipSync(bytes) : bytes).toString());
+}
+
+async function signIn(page: Page) {
+  await page.context().addCookies([{ name: "stub_auth", value: "1", url: edge }, { name: "turmeric_consent", value: "analytics,replay", url: edge }]);
+}
+
+async function recording(page: Page) {
+  await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined && Reflect.get(globalThis, Symbol.for("turmeric.asset.recorder")) !== undefined)).toBe(true);
+}
+
+// A plain reload runs pagehide, so the final beacon can still carry the open
+// chunk. A renderer crash runs no handler at all: only storage survives it.
+for (const termination of ["plain reload", "renderer crash"] as const) {
+  test(`events recorded before the seal survive a ${termination}`, async ({ page, context }) => {
+    test.setTimeout(90_000);
+    await signIn(page);
+    const before: string[] = [];
+    page.on("request", req => { const chunk = uploaded(req); if (chunk) before.push(JSON.stringify(chunk)); });
+    await page.goto(`${edge}/replay`);
+    await recording(page);
+    const session = await page.evaluate(() => window.turmeric.instance!.getSessionId());
+    await page.waitForTimeout(200);
+    const markers = [1, 2].map(n => `pre-seal-${termination.replace(" ", "-")}-${n}-${Date.now()}`);
+    for (const marker of markers) {
+      await page.locator("#mutable").evaluate((node, text) => { node.textContent = text; }, marker);
+      await page.waitForTimeout(200);
+    }
+    const open = await rows(page, "turmeric-replay-open", session);
+    // Neither sealed nor sent yet, so only the fix can carry these across.
+    expect(JSON.stringify(await rows(page, "turmeric-replay", session))).not.toContain(markers[0]!);
+    expect(before.join()).not.toContain(markers[0]!);
+
+    let next = page;
+    if (termination === "plain reload") {
+      await page.reload();
+    } else {
+      const crashed = page.waitForEvent("crash");
+      const cdp = await context.newCDPSession(page);
+      void cdp.send("Page.crash").catch(() => {});
+      await crashed;
+      await page.close();
+      next = await context.newPage();
+    }
+    const posts: Array<{ chunk: ReplayChunk; at: number }> = [];
+    next.on("request", req => { const chunk = uploaded(req); if (chunk) posts.push({ chunk, at: Date.now() }); });
+    if (termination === "renderer crash") await next.goto(`${edge}/replay`);
+    await recording(next);
+    const started = Date.now();
+    expect(await next.evaluate(() => window.turmeric.instance!.getSessionId())).toBe(session);
+    if (termination === "renderer crash") {
+      // Recovery runs at recorder start, ahead of this page's own five-second seal.
+      await next.waitForTimeout(4000);
+      console.log(JSON.stringify({ termination, early: posts.map(post => ({ seq: post.chunk.seq, ms: post.at - started })) }));
+    }
+    await next.evaluate(() => window.turmeric.instance!.flush());
+
+    await expect(async () => {
+      const response = await fetch(`http://127.0.0.1:8082/api/v1/projects/e2e/sessions/${session}/replay`, { headers: { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` } });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-replay-gaps")).toBeNull();
+      expect(response.headers.get("x-replay-gaps-truncated")).toBeNull();
+      const body = await response.text();
+      expect(body.endsWith("\n")).toBe(true);
+      for (const marker of markers) expect(body).toContain(marker);
+    }).toPass({ timeout: 20_000 });
+    // The events were already committed to the open store when the page ended.
+    expect(JSON.stringify(open)).toContain(markers[1]!);
+    if (termination === "renderer crash") {
+      const recovered = posts.find(post => JSON.stringify(post.chunk).includes(markers[0]!))!;
+      expect(recovered.chunk.seq).toBe(open[0]!.seq);
+      expect(recovered.chunk.chunk_id).toBe(open[0]!.chunk_id);
+      expect(recovered.at - started).toBeLessThan(4000);
+    }
+  });
+}
 
 test("sealed failed replay survives reload and uploads with original identity", async ({ page }) => {
   test.setTimeout(90_000);
