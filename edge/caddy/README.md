@@ -21,7 +21,7 @@ Committed responses get `Content-Length` and `Content-Encoding` removed, a stron
 
 ### Fail-open
 
-Every error or recovered panic before the transformed bytes are committed — unavailable config, token mint failure, CSP refusal, undecodable body, overflow of the scan buffers, or an explicit `Flush` while the decision is still open — replays the original status, headers, and buffered body bytes exactly, then streams the rest unchanged. Header staging means nothing reaches the wire before the decision.
+Every error or recovered panic before the transformed bytes are committed — unavailable config, token mint failure, CSP refusal, undecodable body, overflow of the scan buffers, or an explicit `Flush` while the decision is still open — replays the original status, headers, and buffered body bytes exactly, then streams the rest unchanged. Header staging means nothing reaches the wire before the decision. Once it is made, every flush reaches the client through outer response writers that only offer `Unwrap`, such as the one behind `header` defaults (`?Name`) or `defer`, so server-sent events are not held behind them.
 
 ### Consent and bootstrap
 
