@@ -691,13 +691,13 @@ func (iw *injectWriter) ReadFrom(src io.Reader) (int64, error) {
 	return io.Copy(struct{ io.Writer }{iw}, src)
 }
 
+// flushUnderlying pushes written bytes to the client through w and every writer
+// it wraps. Outer middleware such as a deferred `header` wrapper exposes only
+// Unwrap, so asserting http.Flusher on w alone would silently do nothing. A
+// chain with no flusher at all is not an error.
 func flushUnderlying(w http.ResponseWriter) error {
-	if fe, ok := w.(interface{ FlushError() error }); ok {
-		return fe.FlushError()
-	}
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-		return nil
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
 	}
 	return nil
 }
