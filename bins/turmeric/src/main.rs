@@ -172,6 +172,12 @@ enum BootstrapCommand {
         /// dropping every mounted credential.
         #[arg(long, requires = "manifest", conflicts_with_all = ["rotate", "cutover"])]
         withdraw_stale: bool,
+        /// Provision only projects that have no project-reader entry in
+        /// `--manifest`, skipping ClickHouse schema migration and existing
+        /// readers. Exits without touching ClickHouse or rewriting the file
+        /// when every selected project is already present.
+        #[arg(long, requires = "manifest", conflicts_with_all = ["rotate", "cutover", "prune", "withdraw_stale"])]
+        missing_only: bool,
     },
 }
 
@@ -518,6 +524,7 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     cutover,
                     prune,
                     withdraw_stale,
+                    missing_only,
                 } => {
                     clickhouse_sync::run(
                         config,
@@ -529,6 +536,7 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                             cutover,
                             prune,
                             withdraw_stale,
+                            missing_only,
                         },
                     )
                     .await?;

@@ -2277,6 +2277,182 @@ fn withdraw_stale_conflicts_with_cutover() {
     );
 }
 
+#[test]
+fn missing_only_flags_are_bounded() {
+    let config = config("postgres://unused", "http://unused");
+    let manifest = std::env::temp_dir().join(format!("turmeric-flags-{}.json", Uuid::new_v4()));
+    let manifest_arg = manifest.to_str().unwrap();
+
+    for args in [
+        vec!["bootstrap", "clickhouse-sync", "--missing-only"],
+        vec![
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest_arg,
+            "--missing-only",
+            "--rotate",
+            "--project",
+            "acme",
+        ],
+        vec![
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest_arg,
+            "--missing-only",
+            "--cutover",
+        ],
+        vec![
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest_arg,
+            "--missing-only",
+            "--prune",
+        ],
+        vec![
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest_arg,
+            "--missing-only",
+            "--withdraw-stale",
+        ],
+    ] {
+        let output = cli(&config.0, &args);
+        assert!(
+            !output.status.success(),
+            "expected failure for args {args:?}"
+        );
+    }
+}
+
+/// `--missing-only` provisions projects missing from the manifest without
+/// running schema migration or rewriting existing entries, and exits cleanly
+/// when every project already has a credential.
+#[tokio::test]
+async fn missing_only_provisions_only_absent_projects() {
+    let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let db_name = format!("tsync_mo_{}", &suffix[..20]);
+    let mut connector = sqlx::PgConnection::connect(&db_url)
+        .await
+        .expect("postgres");
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+        .execute(&mut connector)
+        .await
+        .expect("create database");
+    let mut isolated = url::Url::parse(&db_url).expect("database url");
+    isolated.set_path(&db_name);
+    let db_url = isolated.to_string();
+    let control = Control::connect(&db_url).await.expect("connect control");
+    control.migrate().await.expect("control migrations");
+    let admin = turmeric_store::client(&ch_url, "default", "");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("clickhouse schema");
+
+    let org = control
+        .create_org(
+            &format!("mo-{}", &suffix[..16]),
+            "Missing Only",
+            &Actor::Platform,
+        )
+        .await
+        .expect("create org")
+        .id;
+    let first = project(
+        &control,
+        org,
+        &format!("first-{}", &suffix[..12]),
+        &format!("moa{}", &suffix[..16]),
+    )
+    .await;
+    let dir = TempDir(std::env::temp_dir().join(format!("turmeric-mo-{suffix}")));
+    std::fs::create_dir_all(&dir.0).expect("manifest dir");
+    let manifest = dir.0.join("credentials.json");
+    let cfg = config(&db_url, &ch_url);
+
+    // Initial full sync covers schema + first project.
+    succeeded(&cli(
+        &cfg.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &first.ch_project_id,
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+    ));
+    let before = ReaderManifest::load(&manifest).expect("manifest after first sync");
+    let first_pw = before
+        .project_password(&first.ch_project_id)
+        .expect("first password")
+        .to_owned();
+    let before_bytes = std::fs::read(&manifest).expect("before bytes");
+
+    // No-op missing-only succeeds without touching ClickHouse or rewriting the file.
+    let unreachable_cfg = config(&db_url, "http://127.0.0.1:1");
+    let noop = cli(
+        &unreachable_cfg.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--missing-only",
+        ],
+    );
+    succeeded(&noop);
+    let noop_stderr = String::from_utf8_lossy(&noop.stderr);
+    assert!(noop_stderr.contains("0 missing"), "{noop_stderr}");
+    assert_eq!(
+        std::fs::read(&manifest).expect("after noop bytes"),
+        before_bytes,
+        "no-op missing-only must not rewrite the manifest"
+    );
+
+    // Adding a second project provisions only the second project and preserves the first.
+    let second = project(
+        &control,
+        org,
+        &format!("second-{}", &suffix[..12]),
+        &format!("mob{}", &suffix[..16]),
+    )
+    .await;
+    succeeded(&cli(
+        &cfg.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--missing-only",
+        ],
+    ));
+    let after = ReaderManifest::load(&manifest).expect("manifest after missing-only");
+    assert_eq!(
+        after.project_password(&first.ch_project_id),
+        Some(first_pw.as_str()),
+        "existing project reader password must stay unchanged"
+    );
+    assert!(
+        after.project_password(&second.ch_project_id).is_some(),
+        "missing project must be provisioned"
+    );
+
+    assert!(user_exists(&admin, &format!("turmeric_ro_{}", second.ch_project_id)).await);
+    let _ = turmeric_chaccess::deprovision(&admin, &first).await;
+    let _ = turmeric_chaccess::deprovision(&admin, &second).await;
+}
+
 async fn user_exists(admin: &Client, user: &str) -> bool {
     admin
         .query("SELECT count() AS n FROM system.users WHERE name = ?")

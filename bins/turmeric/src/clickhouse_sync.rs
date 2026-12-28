@@ -23,6 +23,7 @@ pub(crate) struct SyncMode {
     pub(crate) cutover: bool,
     pub(crate) prune: bool,
     pub(crate) withdraw_stale: bool,
+    pub(crate) missing_only: bool,
 }
 
 /// Applies the ClickHouse schema, then ensures each selected project's
@@ -55,20 +56,14 @@ pub(crate) async fn run(
     if mode.cutover && only.is_some() {
         bail!("clickhouse-sync --cutover replaces the whole document; omit --project");
     }
-    let client = clickhouse_client(config);
-    turmeric_store::migrate(&client, control)
-        .await
-        .context("applying the ClickHouse schema")?;
-    let projects = control.all_projects().await.context("listing projects")?;
-    let selected: Vec<Project> = projects
-        .into_iter()
-        .filter(|project| only.is_none_or(|id| project.ch_project_id == id))
-        .collect();
-    if selected.is_empty() {
+    if mode.missing_only && (mode.rotate || mode.cutover || mode.prune || mode.withdraw_stale) {
         bail!(
-            "no project matches ch_project_id {:?}",
-            only.unwrap_or_default()
+            "clickhouse-sync --missing-only conflicts with --rotate, --cutover, --prune and \
+             --withdraw-stale"
         );
+    }
+    if mode.missing_only && manifest.is_none() {
+        bail!("clickhouse-sync --missing-only requires --manifest <path>");
     }
     let mut document = match manifest {
         Some(path) if path.exists() => match ReaderManifest::load(path) {
@@ -88,6 +83,36 @@ pub(crate) async fn run(
         },
         _ => ReaderManifest::empty(),
     };
+    let projects = control.all_projects().await.context("listing projects")?;
+    let mut selected: Vec<Project> = projects
+        .into_iter()
+        .filter(|project| only.is_none_or(|id| project.ch_project_id == id))
+        .collect();
+    if selected.is_empty() {
+        bail!(
+            "no project matches ch_project_id {:?}",
+            only.unwrap_or_default()
+        );
+    }
+    if mode.missing_only {
+        selected.retain(|project| document.project_password(&project.ch_project_id).is_none());
+        if selected.is_empty() {
+            let path = manifest.expect("--missing-only requires --manifest");
+            eprintln!(
+                "{} unchanged: {} project reader(s), {} restricted credential(s), 0 missing",
+                path.display(),
+                document.len(),
+                document.restricted_len()
+            );
+            return Ok(());
+        }
+    }
+    let client = clickhouse_client(config);
+    if !mode.missing_only {
+        turmeric_store::migrate(&client, control)
+            .await
+            .context("applying the ClickHouse schema")?;
+    }
     let replace = mode.rotate || mode.cutover;
     let published = manifest.is_some();
     // `before` is the document last written, so an unchanged run does not
