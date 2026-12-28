@@ -53,12 +53,13 @@ for (const termination of ["plain reload", "renderer crash"] as const) {
     await recording(page);
     const session = await page.evaluate(() => window.turmeric.instance!.getSessionId());
     await page.waitForTimeout(200);
-    const markers = [1, 2].map(n => `pre-seal-${termination.replace(" ", "-")}-${n}-${Date.now()}`);
+    const markers = [1, 2].map(n => `pre-seal-${termination.replace(" ", "-")}-${n}-${Date.now().toString(36)}`);
     for (const marker of markers) {
       await page.locator("#mutable").evaluate((node, text) => { node.textContent = text; }, marker);
       await page.waitForTimeout(200);
     }
     const open = await rows(page, "turmeric-replay-open", session);
+    console.log({ committed: open.length, markersPresent: markers.map(marker=>JSON.stringify(open).includes(marker)), currentAsset: await page.evaluate(asset=>performance.getEntriesByType("resource").some(r=>r.name.endsWith(asset)),manifest.assets.recorder) });
     // Neither sealed nor sent yet, so only the fix can carry these across.
     expect(JSON.stringify(await rows(page, "turmeric-replay", session))).not.toContain(markers[0]!);
     expect(before.join()).not.toContain(markers[0]!);
@@ -180,4 +181,94 @@ test("injected unsampled session requests neither recorder nor gzip worker", asy
   expect(requests.some(url => url.endsWith(manifest.assets.recorder))).toBe(false);
   expect(requests.some(url => url.endsWith(manifest.assets["replay-gzip"]))).toBe(false);
   expect(requests.some(url => url.includes("/_turmeric/r?"))).toBe(false);
+});
+
+async function marked(page: Page, marker: string) {
+  const session = await page.evaluate(() => window.turmeric.instance!.getSessionId());
+  await expect.poll(async () => (await rows(page, 'turmeric-replay-open', session)).length).toBeGreaterThan(0);
+  await page.locator('#mutable').evaluate((node, text) => { node.textContent = text; }, marker);
+  const find = async () => (await rows(page, 'turmeric-replay-open', session)).find(chunk => JSON.stringify(chunk.events).includes(marker));
+  await expect.poll(async () => Boolean(await find())).toBe(true);
+  return (await find())!;
+}
+
+test('only the crashed recorder is recovered while another owner keeps writing', async ({page,context}) => {
+  test.setTimeout(90000);
+  await signIn(page);
+  // Configure the real recorder installer rather than changing the public bootstrap or its defaults.
+  await context.addInitScript(() => {
+    const key = Symbol.for('turmeric.asset.recorder');
+    Object.defineProperty(globalThis,key,{ configurable:true, set(asset) {
+      const install = asset.installRecorder;
+      asset.installRecorder = (opts: object) => install({...opts,chunkIntervalMs:60000});
+      Object.defineProperty(globalThis,key,{value:asset,configurable:true});
+    }});
+  });
+  const posts:ReplayChunk[]=[];
+  const start = async (p:Page) => {
+    p.on('request',req=>{const chunk=uploaded(req);if(chunk)posts.push(chunk);});
+    await p.goto(`${edge}/replay`);await recording(p);
+  };
+  await start(page);
+  const a = await marked(page,'first-owner-visible');
+  const live = await context.newPage();
+  await start(live);
+  const b = await marked(live,'live-owner-start');
+  expect(posts).toEqual([]);
+  const crash = page.waitForEvent('crash');
+  const cdp = await context.newCDPSession(page);
+  void cdp.send('Page.crash').catch(()=>{});
+  await crash;await page.close();
+  const next = await context.newPage();await start(next);
+  await expect.poll(()=>posts.length,{timeout:4000}).toBe(1);
+  expect(posts[0]!.seq).toBe(a.seq);
+  expect(posts[0]!.chunk_id).toBe(a.chunk_id);
+  expect(JSON.stringify(posts[0]!.events)).toContain('first-owner-visible');
+  expect((await marked(live,'live-owner-end')).chunk_id).toBe(b.chunk_id);
+  await expect.poll(async()=> (await rows(next,'turmeric-replay',a.session_id)).length).toBe(0);
+  await live.evaluate(()=>window.turmeric.instance!.flush());
+  await expect.poll(()=>posts.length).toBe(2);
+  expect(posts.map(p=>p.chunk_id)).toEqual([a.chunk_id,b.chunk_id]);
+  for (const marker of ['live-owner-start','live-owner-end']) expect(JSON.stringify(posts[1]!.events)).toContain(marker);
+  await expect(async()=>{
+    const response = await fetch(`http://127.0.0.1:8082/api/v1/projects/e2e/sessions/${a.session_id}/replay`,{headers:{Authorization:`Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}`}});
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-replay-gaps')).toBeNull();
+    expect(response.headers.get('x-replay-gaps-truncated')).toBeNull();
+    expect(await response.text()).toContain('first-owner-visible');
+  }).toPass({timeout:30000});
+});
+
+for(const status of [413,410]) test(`replay ${status} reports only observable chunk loss`,async({page,request})=>{
+  test.setTimeout(60000);
+  await signIn(page);
+  const received:number[]=[];
+  await page.route('**/_turmeric/r?*',async route=>{
+    received.push(uploaded(route.request())!.seq);
+    await route.fulfill({status,json:{error:status===413?'body_too_large':'session_deleted'}});
+  });
+  await page.goto(`${edge}/replay`);await recording(page);
+  const marker='private-replay-marker';
+  const {session_id:session,seq}=await marked(page,marker);
+  await page.evaluate(()=>window.turmeric.instance!.flush());
+  await expect.poll(()=>received.includes(seq)).toBe(true);
+  await expect.poll(async()=> (await rows(page,'turmeric-replay',session)).length).toBe(0);
+  // A later analytics event gives the negative assertion a delivery barrier.
+  await page.evaluate(()=>window.turmeric.instance!.capture('replay-checkpoint'));
+  await expect(async()=>{
+    await page.evaluate(()=>window.turmeric.instance!.flush());
+    const response=await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${session}&limit=500`,{headers:{Authorization:`Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}`}});
+    expect(response.status()).toBe(200);
+    const {events}=await response.json() as {events:{event:string;properties:Record<string,unknown>}[]};
+    expect(events.some(e=>e.event==='replay-checkpoint')).toBe(true);
+    const losses=events.filter(e=>e.event==='$replay_chunk_lost');
+    if(status===410) expect(losses).toEqual([]);
+    else {
+      const match=losses.filter(e=>e.properties.seq===seq);
+      expect(match).toHaveLength(1);
+      expect(match[0]!.properties).toMatchObject({session_id:session,seq,reason:'http_413'});
+      expect(Number.isInteger(match[0]!.properties.seq)).toBe(true);
+      expect(JSON.stringify(losses)).not.toContain(marker);
+    }
+  }).toPass({timeout:30000});
 });

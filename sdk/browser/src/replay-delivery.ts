@@ -3,16 +3,21 @@ import { replayCompressionWorker } from "./load.ts";
 import { sharedHandoffBudget, type HandoffBudget } from "./handoff.ts";
 import { backoffDelay, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Tokens } from "./token.ts";
-import type { PendingReplay, ReplayChunk, ReplayEvent, ReplayOutbox } from "./replay-outbox.ts";
+import type { OpenReplayRecord, ReplayChunkLoss, PendingReplay, ReplayChunk, ReplayEvent, ReplayOutbox } from "./replay-outbox.ts";
 
 export interface ReplayDelivery {
   beginSession(session: string): Promise<void>;
   append(event: ReplayEvent): Promise<void>;
   flush(): Promise<void>;
   finalHandoff(): void;
+  stop(): Promise<void>;
 }
 export interface ReplayDeliveryOptions {
   outbox: ReplayOutbox;
+  locks?: { request(name: string, opts: { mode: 'exclusive'; ifAvailable?: true }, cb: (lock: object | null) => Promise<void>): Promise<void> } | null;
+  now?: () => number;
+  leaseMs?: number;
+  onChunkLost?: (loss: ReplayChunkLoss) => void;
   tokens: Tokens;
   ingestUrl: string;
   origin?: string;
@@ -39,13 +44,63 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   const maxDecompressedCap = maxDecompressed > 1024 ? maxDecompressed - 1024 : maxDecompressed;
   const encoder = new TextEncoder();
   let session = "";
-  let current: PendingReplay | null = null;
+  let current: OpenReplayRecord | null = null;
   let timer: number | NodeJS.Timeout | undefined;
   let serial = Promise.resolve();
   let draining: Promise<void> | null = null;
   let retryScheduled = false;
-  const ready = new Map<string, PendingReplay>();
+  const ready = new Map<string, { chunk: ReplayChunk; json: string }>();
+  const handedOff = new Set<string>();
+  const box = opts.outbox;
+  const locks = opts.locks === undefined ? globalThis.navigator?.locks ?? null : opts.locks;
+  const ownerId = crypto.randomUUID();
+  const now = opts.now ?? Date.now;
+  const leaseMs = opts.leaseMs ?? 30000;
+  const lockName = (owner: string) => `turmeric-replay-owner:${box.partition}:${owner}`;
+  let release: (() => void) | undefined;
+  let recovery: ReturnType<typeof setInterval> | undefined;
+  let writing = false;
+  let stopped = false;
+  let finalSave = Promise.resolve();
 
+  async function acquire() {
+    if (!locks || release) return true;
+    const acquired = Promise.withResolvers<boolean>();
+    void locks.request(lockName(ownerId), { mode: 'exclusive' }, async lock => {
+      if (!lock) return acquired.resolve(false);
+      const held = Promise.withResolvers<void>();
+      release = held.resolve;
+      acquired.resolve(true);
+      await held.promise;
+    }).catch(acquired.reject);
+    return acquired.promise;
+  }
+  function unlock() {
+    release?.();
+    release = undefined;
+  }
+  function remember(chunk: ReplayChunk) {
+    ready.set(chunk.chunk_id, { chunk, json: JSON.stringify(chunk) });
+  }
+  async function recover() {
+    for (const row of await box.listOpen()) {
+      const claim = async () => {
+        const token = crypto.randomUUID();
+        const claimed = await box.claimOpen(row.chunk.chunk_id, token, {
+          expectedOwnerId: row.ownerId, expectedEpoch: row.epoch,
+          ...(locks ? { lockedOwner: row.ownerId } : { now: now(), leaseMs }),
+        });
+        if (claimed) await box.completeOpen(claimed, token);
+      };
+      if (!locks) await claim();
+      else await locks.request(lockName(row.ownerId), { mode: 'exclusive', ifAvailable: true }, async lock => {
+        if (lock) await claim();
+      });
+    }
+    const entries = await box.pending();
+    ready.clear();
+    for (const entry of entries) remember(entry.chunk);
+  }
   function queue(run: () => Promise<void>): Promise<void> {
     const next = serial.then(run);
     serial = next.catch(() => {});
@@ -54,12 +109,24 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   async function seal(): Promise<void> {
     clearTimeout(timer);
     if (!current) return;
-    const entry = current;
+    const row = current;
     current = null;
-    ready.set(entry.chunk.chunk_id, entry);
-    await opts.outbox.save(entry);
-    const ids = new Set((await opts.outbox.pending()).map(pending => pending.chunk.chunk_id));
-    for (const id of ready.keys()) if (!ids.has(id)) ready.delete(id);
+    const id = row.chunk.chunk_id;
+    const token = crypto.randomUUID();
+    // Without Web Locks even this owner can have lost a lease while suspended.
+    if (locks || now() - row.heartbeatAt < leaseMs) remember(row.chunk);
+    try {
+      const claimed = await box.claimOpen(id, token, { expectedOwnerId: ownerId, expectedEpoch: row.epoch });
+      if (!claimed) { ready.delete(id); return; }
+      await box.completeOpen(claimed, token);
+      const entries = await box.pending();
+      ready.clear();
+      for (const entry of entries) remember(entry.chunk);
+    } catch (error) {
+      ready.delete(id);
+      unlock();
+      throw error;
+    }
   }
   async function compress(json: string): Promise<ArrayBuffer | null> {
     if (typeof CompressionStream !== "function") return null;
@@ -85,33 +152,36 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   function target(token: string, gzip = false): string {
     return `${opts.ingestUrl}/_turmeric/r?${new URLSearchParams({ t: token, ...(gzip ? { c: "gzip" } : {}) })}`;
   }
-  async function post(entry: PendingReplay, token: string, body: BodyInit, gzip: boolean, keepalive = false): Promise<"ok" | "retry" | "renew" | "drop" | "shred"> {
+  type Outcome = { kind: 'ok' | 'retry' | 'shred' } | { kind: 'renew' | 'drop'; status: number };
+  async function post(entry: PendingReplay, token: string, body: BodyInit, gzip: boolean, keepalive = false): Promise<Outcome> {
     try {
       const url = target(token, gzip);
       const origin = opts.origin ?? (typeof location !== "undefined" ? location.origin : undefined);
       const response = await fetchFn(url, { method: "POST", body, keepalive, referrerPolicy: "no-referrer",
         credentials: origin && new URL(url, origin).origin === origin ? "same-origin" : "omit",
         headers: { "Content-Type": "text/plain" } });
-      if (response.status === 200) return "ok";
-      if (response.status === 410) return "shred";
+      if (response.status === 200) return { kind: 'ok' };
+      if (response.status === 410) return { kind: 'shred' };
       if (response.status === 401 || response.status === 403) {
         const error = await response.json().then(value => value?.error).catch(() => null);
         if ((response.status === 401 && (error === "expired" || error === "not_yet_valid")) ||
-          (response.status === 403 && error === "session_mismatch")) return "renew";
+          (response.status === 403 && error === "session_mismatch")) return { kind: 'renew', status: response.status };
       }
-      return response.status === 408 || response.status === 429 || response.status >= 500 ? "retry" : "drop";
-    } catch { return "retry"; }
+      return response.status === 408 || response.status === 429 || response.status >= 500 ? { kind: 'retry' } : { kind: 'drop', status: response.status };
+    } catch { return { kind: 'retry' }; }
   }
-  async function settle(entry: PendingReplay, outcome: string): Promise<boolean> {
-    if (outcome === "shred") {
-      await opts.outbox.shred(entry.chunk.session_id);
-      for (const [id, e] of ready) if (e.chunk.session_id === entry.chunk.session_id) ready.delete(id);
-      if (current?.chunk.session_id === entry.chunk.session_id) current = null;
+  async function settle(entry: PendingReplay, outcome: Outcome): Promise<boolean> {
+    const { session_id, chunk_id } = entry.chunk;
+    if (outcome.kind === 'shred') {
+      await box.shred(session_id);
+      for (const [id, e] of ready) if (e.chunk.session_id === session_id) ready.delete(id);
+      if (session === session_id) { clearTimeout(timer); current = null; unlock(); }
       return true;
     }
-    if (outcome === "ok" || outcome === "drop") {
-      await opts.outbox.remove(entry.chunk.chunk_id);
-      ready.delete(entry.chunk.chunk_id);
+    if (outcome.kind !== 'retry') {
+      if (outcome.kind === 'ok') await box.remove(chunk_id);
+      else if ('status' in outcome) await box.discard(chunk_id, 'http_' + outcome.status);
+      ready.delete(chunk_id);
       return true;
     }
     await opts.outbox.save({ ...entry, attempt: entry.attempt + 1 });
@@ -131,33 +201,63 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
       for (;;) {
         const entry = (await opts.outbox.pending())[0];
         if (!entry) break;
-        const token = await opts.tokens.forSession(entry.chunk.session_id);
-        if (!token) { await settle(entry, "retry"); break; }
-        const json = JSON.stringify({ ...entry.chunk, sent_at: new Date().toISOString() });
+        const { session_id, chunk_id } = entry.chunk;
+        const json = JSON.stringify(entry.chunk);
+        const plainBytes = encoder.encode(json).length;
         const compressed = await compress(json);
-        const gzip = compressed !== null && compressed.byteLength <= maxRaw;
-        const body = compressed !== null && gzip ? compressed : json;
-        let outcome = await post(entry, token, body, gzip);
-        if (outcome === "renew") {
-          opts.tokens.invalidate(entry.chunk.session_id);
-          const renewed = await opts.tokens.forSession(entry.chunk.session_id);
-          outcome = renewed ? await post(entry, renewed, body, gzip) : "retry";
-          if (outcome === "renew") outcome = "drop";
+        if (plainBytes > maxDecompressed || (compressed?.byteLength ?? plainBytes) > maxRaw) {
+          await box.discard(chunk_id, 'too_large');
+          ready.delete(chunk_id);
+          continue;
+        }
+        const token = await opts.tokens.forSession(session_id);
+        if (!token) { await settle(entry, { kind: 'retry' }); break; }
+        const send = (value: string) => post(entry, value, compressed ?? json, compressed !== null);
+        let outcome = await send(token);
+        if (outcome.kind === 'renew') {
+          opts.tokens.invalidate(session_id);
+          const renewed = await opts.tokens.forSession(session_id).catch(() => null);
+          if (renewed) outcome = await send(renewed);
         }
         if (!await settle(entry, outcome)) break;
       }
     })().finally(() => { draining = null; });
     return draining;
   }
+  function handoff(saved: Promise<void>) {
+    for (const {chunk,json} of Array.from(ready.values())) {
+      const id = chunk.chunk_id;
+      if (handedOff.has(id)) continue;
+      const token = opts.tokens.cachedFor(chunk.session_id);
+      const size = encoder.encode(json).length;
+      if (!token || size > maxRaw || size > maxDecompressed) continue;
+      const free = (opts.handoffBudget ?? sharedHandoffBudget).reserve(size);
+      if (!free) continue;
+      handedOff.add(id);
+      try {
+        if ((opts.sendBeacon ?? ((url, body) => navigator.sendBeacon(url, body)))(target(token), new Blob([json], { type: 'text/plain' }))) continue;
+      } catch { /* Try keepalive if the browser blocks beacons. */ }
+      const entry = { chunk, createdAt: now(), attempt: 1 };
+      void post(entry, token, json, false, true).finally(free).then(async outcome => {
+        if (outcome.kind === 'retry' || outcome.kind === 'renew') return;
+        await saved;
+        await settle(entry, outcome);
+      }).catch(() => ready.delete(id));
+    }
+  }
   return {
     beginSession(id) {
       return queue(async () => {
-        await seal(); session = id; opts.tokens.setSession(id);
-        for (const entry of await opts.outbox.pending()) ready.set(entry.chunk.chunk_id, entry);
+        await finalSave; await seal(); session = id; opts.tokens.setSession(id);
+        await recover();
+        recovery ??= setInterval(() => { if (!stopped) void queue(recover).then(drain); }, leaseMs);
+        if (ready.size) void drain();
       });
     },
     append(event) {
       return queue(async () => {
+        if (stopped) return;
+        await finalSave;
         if (!session) throw new Error("replay session not selected");
         const copy: ReplayEvent = JSON.parse(JSON.stringify(event));
         const timestamp = new Date(copy.timestamp).toISOString();
@@ -175,49 +275,39 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
             void drain();
           }
         }
-        if (!current) {
-          const seq = await opts.outbox.allocate(session);
-          if (seq === null) return;
-          const chunk: ReplayChunk = { session_id: session, seq, chunk_id: uuidv7(), first_ts: timestamp,
-            last_ts: timestamp, sent_at: new Date().toISOString(), events: [] };
-          current = { chunk, attempt: 1, createdAt: Date.now() };
-          timer = setTimeout(() => { void queue(seal).then(drain); }, opts.chunkIntervalMs ?? 5000);
-        }
-        const candidate = { ...current.chunk, last_ts: timestamp, events: [...current.chunk.events, copy] };
-        const bytes = encoder.encode(JSON.stringify(candidate)).length;
-        if (bytes > maxSingle) {
-          if (current.chunk.events.length === 0) { current = null; clearTimeout(timer); }
-          return;
-        }
-        current.chunk = candidate;
-        if (bytes > limit) {
-          await seal();
-          void drain();
-        }
+        const previous = current;
+        writing = true;
+        try {
+          if (!await acquire()) return;
+          const seq = previous?.chunk.seq ?? await box.allocate(session);
+          if (seq === null) { unlock(); return; }
+          const chunk: ReplayChunk = previous ? { ...previous.chunk, last_ts: timestamp, events: [...previous.chunk.events, copy] } :
+            { session_id: session, seq, chunk_id: uuidv7(), first_ts: timestamp, last_ts: timestamp, sent_at: new Date(now()).toISOString(), events: [copy] };
+          const partition = box.partition;
+          const row: OpenReplayRecord = { chunk, ownerId, epoch: 1, claimedBy: null, heartbeatAt: now(),
+            createdAt: previous?.createdAt ?? now(), partition, key: JSON.stringify([partition, chunk.chunk_id]),
+            bytes: encoder.encode(JSON.stringify(chunk)).length };
+          if (!await (previous ? box.updateOpen(row) : box.createOpen(row))) {
+            clearTimeout(timer); current = null; unlock(); return;
+          }
+          current = row;
+          if (!previous) timer = setTimeout(() => { void queue(seal).then(drain); }, opts.chunkIntervalMs ?? 5000);
+          if (row.bytes > limit) { await seal(); void drain(); }
+        } finally { writing = false; }
       });
     },
-    async flush() { await queue(seal); await drain(); },
+    async flush() { await finalSave; await queue(seal); await drain(); },
+    async stop() {
+      stopped = true;
+      clearInterval(recovery);
+      try { await finalSave; await queue(seal); } finally { unlock(); }
+    },
     finalHandoff() {
-      clearTimeout(timer);
+      // Rule 1: a write in flight is not a stable handoff snapshot.
+      if (writing || !current) return handoff(Promise.resolve());
       const saved = seal();
-      // seal clears current synchronously, but storage completion is asynchronous.
-      // Snapshot the sealed chunk immediately so pagehide never waits on IndexedDB.
-      for (const entry of ready.values()) {
-        const token = opts.tokens.cachedFor(entry.chunk.session_id);
-        if (!token) continue;
-        const json = JSON.stringify({ ...entry.chunk, sent_at: new Date().toISOString() });
-        const release = (opts.handoffBudget ?? sharedHandoffBudget).reserve(new TextEncoder().encode(json).length);
-        if (!release) continue;
-        let queued = false;
-        try { queued = (opts.sendBeacon ?? ((url, body) => navigator.sendBeacon(url, body)))(target(token), new Blob([json], { type: "text/plain" })); }
-        catch { /* Keepalive can still be available when beacon is blocked. */ }
-        if (!queued) void post(entry, token, json, false, true).then(async outcome => {
-          release();
-          if (outcome === "renew") opts.tokens.invalidate(entry.chunk.session_id);
-          await saved;
-          await settle(entry, outcome);
-        });
-      }
+      finalSave = saved.catch(() => { /* The open row remains recoverable. */ });
+      handoff(saved);
     },
   };
 }

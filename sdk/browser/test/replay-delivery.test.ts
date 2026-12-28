@@ -55,6 +55,7 @@ test("final handoff is synchronous, shares quota, and beacon is not acknowledgem
   await delivery.append(event);
   delivery.finalHandoff();
   expect(sizes).toHaveLength(1);
+  await delivery.stop();
   expect(await outbox.pending()).toHaveLength(1);
   expect(budget.reserve(KEEPALIVE_BUDGET_BYTES)).toBeNull();
 });
@@ -90,6 +91,7 @@ test("oversized handoff remains durable and size chunks preserve event ordering"
   for (let i = 0; i < 3; i++) await delivery.append({ ...event, data: i === 0 ? "a".repeat(220_000) : String(i).repeat(220_000) });
   delivery.finalHandoff();
   expect(beacons).toBe(0);
+  await delivery.stop();
   const chunks = await outbox.pending();
   expect(chunks.map(entry => entry.chunk.seq)).toEqual([0, 1]);
   expect(chunks.flatMap(entry => entry.chunk.events.map(e => typeof e.data === "string" ? e.data[0] : null))).toEqual(["a", "1", "2"]);
@@ -240,4 +242,153 @@ for (const n of [120000, 620000]) test(`default gzip limit with ${n} seeded byte
   expect(posts[0]!).toBeLessThanOrEqual(large ? 1024 : 524288);
   expect(losses).toEqual(large ? [{session_id:'s',seq:0,reason:'too_large'}] : []);
   expect(await outbox.pending()).toEqual([]);
+});
+
+function ownerLocks() {
+  const held = new Set<string>();
+  return { held, async request(name:string, _:object, cb:(lock: object|null)=>Promise<void>) {
+    if (held.has(name)) return cb(null);
+    held.add(name);
+    try { await cb({}); } finally { held.delete(name); }
+  }};
+}
+function capturePosts(posts: ReplayChunk[]) {
+  return async (_:string, init:RequestInit) => {
+    const text = typeof init.body === 'string' ? init.body : await new Response(new Blob([init.body as ArrayBuffer]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+    posts.push(JSON.parse(text));
+    return new Response();
+  };
+}
+const defaults = { tokens:createTokens({initial:'legacy'}),worker:()=>null,ingestUrl:'',chunkIntervalMs:60000 };
+
+test('only the departed owner is recovered on start, even with stale live heartbeats',async()=>{
+  const factory=new IDBFactory(), locks=ownerLocks(), posts:ReplayChunk[]=[];
+  let time=Date.now(); const now=()=>time;
+  const open=()=>openReplayOutbox('p',factory,undefined,{now});
+  const posted=Promise.withResolvers<void>();
+  const make=async()=>createReplayDelivery({...defaults,outbox:await open(),locks,now,fetch:async(url,init)=>{const response=await capturePosts(posts)(url,init);posted.resolve();return response;}});
+  const a=await make(), b=await make(), c=await make();
+  await a.beginSession('s'); await a.append({...event,data:'A'});
+  await b.beginSession('s'); await b.append({...event,data:'B1'});
+  const store=await open();
+  const [first,second]=await store.listOpen();
+  expect(locks.held.size).toBe(2);
+  time+=31000;
+  expect(locks.held.delete(`turmeric-replay-owner:p:${first!.ownerId}`)).toBe(true);
+  await c.beginSession('s');
+  await posted.promise;
+  expect(posts).toEqual([first!.chunk]);
+  expect(await store.listOpen()).toEqual([second!]);
+  await b.append({...event,data:'B2'});await b.flush();
+  expect(posts.map(p=>p.events.map(e=>e.data))).toEqual([['A'],['B1','B2']]);
+  await Promise.all([a.stop(),b.stop(),c.stop()]);
+});
+
+for (const method of ['createOpen','updateOpen'] as const) for(const commit of [false,true]) for(const crash of [false,true]) {
+  test(`Rule 1: ${method} commit=${commit} interrupted seal=${crash}`,async()=>{
+    const factory=new IDBFactory(), locks=ownerLocks(), posts:ReplayChunk[]=[], losses:unknown[]=[];
+    const box=await openReplayOutbox('p',factory,undefined,{onChunkLost:loss=>losses.push(loss)});
+    const entered=Promise.withResolvers<void>(), resume=Promise.withResolvers<void>();
+    const write=box[method];
+    box[method]=async row=>{entered.resolve();await resume.promise;return commit && write(row);};
+    let beacons=0;
+    const opts={...defaults,locks,fetch:capturePosts(posts),sendBeacon:()=>{beacons++;return true;}};
+    const a=createReplayDelivery({...opts,outbox:box});
+    await a.beginSession('s');
+    if(method==='updateOpen') await a.append(event);
+    const pending=a.append({...event,timestamp:event.timestamp+100,data:'new'});
+    await entered.promise;
+    a.finalHandoff();a.finalHandoff();
+    resume.resolve();await pending;
+    const rows=await box.listOpen();
+    expect(rows.flatMap(r=>r.chunk.events.map(e=>e.data))).toEqual([...(method==='updateOpen'?[event.data]:[]),...(commit?['new']:[])]);
+    if(crash) box.completeOpen=async()=>{throw new Error('sealed abort');};
+    if(crash && commit) await expect(a.flush()).rejects.toThrow('sealed abort');
+    else await a.flush();
+    if(crash || !commit) {
+      const b=createReplayDelivery({...opts,outbox:await openReplayOutbox('p',factory)});
+      await b.beginSession('s');await b.flush();await b.stop();
+    }
+    expect(beacons).toBe(0);
+    expect(posts).toEqual(rows.map(r=>r.chunk));
+    expect(losses).toEqual([]);
+    await a.stop();
+  });
+}
+
+for(const status of [400,409,413,401,410]) test(`terminal ${status} does not retry or leak events`,async()=>{
+  const losses:unknown[]=[], retries:number[]=[];
+  const box=await openReplayOutbox('p',new IDBFactory(),undefined,{onChunkLost:l=>{losses.push(l);throw Error();}});
+  let calls=0;
+  const delivery=createReplayDelivery({...defaults,outbox:box,tokens:{...defaults.tokens,forSession:async()=> 'token',invalidate(){}},schedule:(_,delay)=>retries.push(delay),fetch:async()=>{calls++;return Response.json({error:'expired'},{status});}});
+  await delivery.beginSession('s');await delivery.append({...event,data:'SECRET_USER_TEXT'});await delivery.flush();await delivery.flush();
+  expect(calls).toBe(status===401?2:1);
+  expect(await box.pending()).toEqual([]);
+  expect(retries).toEqual([]);
+  expect(losses).toEqual(status===410?[]:[{session_id:'s',seq:0,reason:`http_${status}`}]);
+  if(status!==410)expect(Object.keys(losses[0] as object).sort()).toEqual(['reason','seq','session_id']);
+  else expect(await box.allocate('s')).toBeNull();
+  await delivery.stop();
+});
+
+test('small plain JSON without compression',async()=>{
+  const losses:unknown[]=[];
+  const box=await openReplayOutbox('p',new IDBFactory(),undefined,{onChunkLost:l=>losses.push(l)});
+  const stream=globalThis.CompressionStream;
+  const types:string[]=[];
+  try {
+    Reflect.set(globalThis,'CompressionStream',undefined);
+    const d=createReplayDelivery({...defaults,outbox:box,fetch:async(_,init)=>{types.push(typeof init.body);return new Response();}});
+    await d.beginSession('s');await d.append(event);await d.flush();await d.stop();
+    expect(types).toEqual(['string']);expect(losses).toEqual([]);
+  } finally {globalThis.CompressionStream=stream;}
+});
+
+for (const status of ['beacon',200,503] as const) test(`two final calls hand off each ready chunk once: ${status}`,async()=>{
+  const losses:unknown[]=[];
+  const box=await openReplayOutbox('p',new IDBFactory(),undefined,{onChunkLost:l=>losses.push(l)});
+  const calls:string[]=[],beacons:Blob[]=[];
+  const response=Promise.withResolvers<void>(), removed=Promise.withResolvers<void>();
+  const remove=box.remove;
+  let count=0;
+  box.remove=async id=>{await remove(id);if(++count===2)removed.resolve();};
+  const d=createReplayDelivery({...defaults,outbox:box,handoffBudget:createHandoffBudget(),schedule:()=>{},
+    sendBeacon:(_,blob)=>{beacons.push(blob);return status==='beacon';},
+    fetch:async(_,init)=>{
+      if(!init.keepalive)return new Response(null,{status:503});
+      calls.push(String(init.body));await response.promise;
+      return new Response(null,{status:Number(status)});
+    }});
+  await d.beginSession('s');await d.append(event);await d.flush();
+  await d.append({...event,data:'second'});await d.flush();
+  const chunks=(await box.pending()).map(e=>JSON.stringify(e.chunk));
+  expect(chunks).toHaveLength(2);
+  expect(d.finalHandoff()).toBeUndefined();d.finalHandoff();
+  expect(beacons).toHaveLength(2);
+  expect(await Promise.all(beacons.map(blob=>blob.text()))).toEqual(chunks);
+  expect(calls).toEqual(status==='beacon'?[]:chunks);
+  expect(await box.pending()).toHaveLength(2);
+  response.resolve();
+  if(status===200)await removed.promise;
+  await d.stop();
+  expect(await box.pending()).toHaveLength(status===200?0:2);
+  expect(losses).toEqual([]);
+});
+
+test('a lease must expire before lockless recovery, then startup sends without flush',async()=>{
+  const factory=new IDBFactory(), posts:ReplayChunk[]=[];
+  let time=Date.now(); const now=()=>time;
+  const posted=Promise.withResolvers<void>();
+  const make=async()=>createReplayDelivery({...defaults,locks:null,now,outbox:await openReplayOutbox('p',factory,undefined,{now}),fetch:async(url,init)=>{
+    const response=await capturePosts(posts)(url,init);posted.resolve();return response;
+  }});
+  const a=await make(), b=await make();
+  await a.beginSession('s');await a.append(event);
+  const open=await openReplayOutbox('p',factory,undefined,{now});
+  const [row]=await open.listOpen();
+  time+=29999; await b.beginSession('s');await b.flush();expect(posts).toEqual([]);
+  time++;await b.beginSession('s');await posted.promise;
+  expect(posts).toEqual([row!.chunk]);
+  await a.append({...event,data:'stale'});expect(await open.listOpen()).toEqual([]);
+  await a.stop();await b.stop();
 });

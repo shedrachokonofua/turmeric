@@ -69,3 +69,31 @@ test('combined budget, expiry and shred fence writes and report only actual loss
   expect(await box.createOpen(record(3))).toBe(false);
   expect(losses.map(l=>l.reason)).toEqual(['budget_evicted','expired']);
 });
+
+test('existing sealed version one retains its rows, watermark, and shred', async()=>{
+  const factory=new IDBFactory();
+  const row=record(7);
+  await new Promise<void>((resolve,reject)=>{
+    const req=factory.open('turmeric-replay',1);
+    req.onupgradeneeded=()=>{
+      const chunks=req.result.createObjectStore('chunks',{keyPath:'key'});
+      const sessions=req.result.createObjectStore('sessions',{keyPath:'key'});
+      chunks.put({key:row.key,partition:'p',chunk:row.chunk,bytes:row.bytes,createdAt:row.createdAt,attempt:1});
+      for(const id of ['s','deleted']) sessions.put({key:JSON.stringify(['p',id]),partition:'p',next:10,shredded:id==='deleted'});
+    };
+    req.onerror=()=>reject(req.error);
+    req.onsuccess=()=>{req.result.close();resolve();};
+  });
+  const box=await openReplayOutbox('p',factory);
+  const seq:number[]=[];
+  const delivery=createReplayDelivery({outbox:box,tokens:createTokens({initial:'legacy'}),ingestUrl:'',worker:()=>null,
+    fetch:async(_,init)=>{
+      const text=await new Response(new Blob([init.body as ArrayBuffer]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+      seq.push(JSON.parse(text).seq);return new Response();
+    }});
+  await delivery.beginSession('s'); await delivery.flush();
+  expect(seq).toEqual([7]);
+  expect(await box.allocate('s')).toBe(10);
+  expect(await box.allocate('deleted')).toBeNull();
+  await delivery.stop();
+});
