@@ -57,6 +57,11 @@ include:
     inputs:
       module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       charts: deploy/helm/turmeric
+      # The default values.yaml leaves required values empty, so the chart does
+      # not render without an example. chart:check (every merge request, main and
+      # tag pipeline) runs the same helm lint and helm template commands as
+      # chart:publish, with these arguments.
+      template_args: "--values deploy/helm/turmeric/values-example.yaml"
       check_stage: check
       publish_stage: images
       publish_needs: [helm-test]
@@ -83,11 +88,6 @@ default:
 # Never auto-cancelled by a newer push: every main commit's image must publish.
 build:turmeric:
   interruptible: false
-
-# helm-test already validates deploy/helm/turmeric with values-example.yaml + render-test.sh.
-chart:check:
-  rules:
-    - when: never
 
 # Path filters, merge-request pipelines only: a job runs when the MR changes
 # something it reads (the lists include cross-directory test inputs: Rust

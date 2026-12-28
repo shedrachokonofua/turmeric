@@ -274,3 +274,17 @@ before an evidence read; parsing a large export inside the receiver handler can
 pause every in-flight `send` and put ~100 ms tail outliers into the sorted
 `latenciesMs` while telemetry-off and ingest CPU match a green run. Keep the
 parse outside the measured window when changing the evidence path.
+
+## `chart:publish` fails on missing required values
+
+Symptom: `chart:publish` fails in its chart check. `helm lint` logs
+`missing required values` warnings, and `helm template` then stops with an error
+such as `image.repository is required`. `helm lint` alone can exit 0, so it does
+not prove that the chart renders. `helm-test` passes on the same commit, because
+it passes the example values. Evidence: pipeline 33642.
+
+Remedy: keep
+`template_args: "--values deploy/helm/turmeric/values-example.yaml"` on the
+`helm-chart` include in `.gitlab-ci.yml`. `chart:publish` and `chart:check` use
+the same argument, so a merge request shows this failure before it reaches
+`main`. Do not add defaults to `values.yaml` to make the empty chart render.
