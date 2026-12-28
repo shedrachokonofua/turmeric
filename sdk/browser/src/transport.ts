@@ -32,6 +32,12 @@ export interface Transport {
 type Outcome = "accepted" | "retry" | "dropped";
 type PostOutcome = Outcome | "renew";
 
+export const INGEST_BUDGET_BYTES = 500_000;
+// Ingest refuses a batch over any of these before it stores anything.
+const INGEST_MAX_RECORDS = 500;
+const INGEST_MAX_JSON_BYTES = 4_194_304;
+const INGEST_MAX_WIRE_BYTES = 524_288;
+
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 60_000;
 const CHANNELS = ["events", "network", "errors", "vitals"] as const;
@@ -76,55 +82,65 @@ export function createTransport(opts: TransportOptions): Transport {
   // without re-stringifying on recursive splits, and hands prebuilt JSON to
   // handOff. Unsplit batches keep their batch_id; split pieces all get fresh
   // uuidv7() ids so no subset collides with the original batch fingerprint.
-  function fitToBudget(batch: Batch): [Batch, string, number][] {
+  // A single record is always one piece, even over the budget.
+  function fitToBudget(
+    batch: Batch,
+    budgetBytes: number = KEEPALIVE_BUDGET_BYTES,
+    maxPerChannel = Infinity,
+  ): [Batch, string, number][] {
     const sentAt = new Date().toISOString();
     const sdkJson = JSON.stringify(batch.sdk);
-    const items: { c: typeof CHANNELS[number]; r: unknown; j: string; n: number }[] = [];
+    const items: { c: typeof CHANNELS[number]; r: unknown; j: string }[] = [];
     for (const c of CHANNELS) {
-      for (const r of batch[c] ?? []) {
-        const j = JSON.stringify(r);
-        items.push({ c, r, j, n: byteLength(j) + 1 });
-      }
+      for (const r of batch[c] ?? []) items.push({ c, r, j: JSON.stringify(r) });
     }
-    const head = (id: string) =>
-      `{"batch_id":${JSON.stringify(id)},"sent_at":${JSON.stringify(sentAt)},"attempt":${batch.attempt},"sdk":${sdkJson}`;
-    const est = (slice: typeof items, base: number) => {
-      let n = base, mask = 0;
-      for (const x of slice) { n += x.n; mask |= 1 << CHANNELS.indexOf(x.c); }
-      return n - (mask & 1) + (mask & 2 ? 12 : 0) + (mask & 4 ? 11 : 0) + (mask & 8 ? 11 : 0);
-    };
-    const pack = (slice: typeof items, id: string, bytes: number): [Batch, string, number] => {
+    // The piece, its JSON from the records serialized above, and its UTF-8 size.
+    const pack = (slice: typeof items, id: string): [Batch, string, number] => {
       const piece: Record<string, unknown> = { batch_id: id, sent_at: sentAt, attempt: batch.attempt, sdk: batch.sdk, events: [] };
       const parts: Record<typeof CHANNELS[number], string[]> = { events: [], network: [], errors: [], vitals: [] };
       for (const { c, r, j } of slice) {
         ((piece[c] ??= []) as unknown[]).push(r);
         parts[c].push(j);
       }
-      let json = `${head(id)},"events":[${parts.events.join(",")}]`;
-      for (let i = 1; i < CHANNELS.length; i++) {
-        const c = CHANNELS[i]!;
-        if (parts[c].length) json += `,"${c}":[${parts[c].join(",")}]`;
+      let json = `{"batch_id":${JSON.stringify(id)},"sent_at":${JSON.stringify(sentAt)},"attempt":${batch.attempt},"sdk":${sdkJson}`;
+      for (const c of CHANNELS) {
+        if (piece[c]) json += `,"${c}":[${parts[c].join(",")}]`;
       }
-      return [piece as unknown as Batch, json + "}", bytes];
+      json += "}";
+      return [piece as unknown as Batch, json, byteLength(json)];
     };
-    const base = est(items, byteLength(`${head(batch.batch_id)},"events":[]}`));
-    if (items.length <= 1 || base <= KEEPALIVE_BUDGET_BYTES) {
-      return [pack(items, batch.batch_id, base)];
-    }
-    const splitBase = byteLength(`${head(uuidv7())},"events":[]}`);
     const out: [Batch, string, number][] = [];
-    const split = (s: typeof items) => {
-      const size = est(s, splitBase);
-      if (s.length <= 1 || size <= KEEPALIVE_BUDGET_BYTES) {
-        out.push(pack(s, uuidv7(), size));
+    const split = (slice: typeof items, id: string) => {
+      const packed = pack(slice, id);
+      if (slice.length <= 1 || (packed[2] <= budgetBytes &&
+        CHANNELS.every((c) => slice.filter((x) => x.c === c).length <= maxPerChannel))) {
+        out.push(packed);
         return;
       }
-      const m = Math.ceil(s.length / 2);
-      split(s.slice(0, m));
-      split(s.slice(m));
+      const m = Math.ceil(slice.length / 2);
+      split(slice.slice(0, m), uuidv7());
+      split(slice.slice(m), uuidv7());
     };
-    split(items);
+    split(items, batch.batch_id);
     return out;
+  }
+
+  function splitForIngest(batch: Batch): Batch[] {
+    try {
+      return fitToBudget(batch, INGEST_BUDGET_BYTES, INGEST_MAX_RECORDS).map(([piece]) => piece);
+    } catch {
+      // A record that JSON cannot encode. Keep the batch whole: attempt() drops it.
+      return [batch];
+    }
+  }
+
+  // True only when ingest cannot have stored any of this batch, so new
+  // batch_ids cannot duplicate records.
+  async function ingestMustRefuse(batch: Batch): Promise<boolean> {
+    const json = serialize(batch);
+    return CHANNELS.some((c) => (batch[c]?.length ?? 0) > INGEST_MAX_RECORDS) ||
+      byteLength(json) > INGEST_MAX_JSON_BYTES ||
+      new Blob([await encode(json, gzip)]).size > INGEST_MAX_WIRE_BYTES;
   }
 
   // A beacon is released as soon as the browser queues it, so only a keepalive
@@ -183,7 +199,7 @@ export function createTransport(opts: TransportOptions): Transport {
     if (!token) return "retry";
     let body: BodyInit;
     try {
-      body = await encode(batch, gzip);
+      body = await encode(serialize(batch), gzip);
     } catch {
       return "dropped";
     }
@@ -236,16 +252,36 @@ export function createTransport(opts: TransportOptions): Transport {
       if (droppedIds.has(batch.batch_id)) {
         continue;
       }
-      if (!(await settle(batch))) {
+      let parts = splitForIngest(batch);
+      if (parts.length < 2 || !(await ingestMustRefuse(batch))) {
+        parts = [batch];
+      } else if (!(await opts.outbox.replaceAll(batch.batch_id, parts))) {
+        continue; // Another replay replaced this batch and sends its parts.
+      }
+      if (!(await settleInOrder(parts))) {
         return;
       }
     }
   }
 
+  // Stops at the first part that must wait, so later parts cannot overtake it.
+  async function settleInOrder(parts: Batch[]): Promise<boolean> {
+    for (const part of parts) {
+      if (!(await settle(part))) return false;
+    }
+    return true;
+  }
+
   return {
     async send(batch) {
-      await opts.outbox.save(batch);
-      await settle(batch);
+      let parts = splitForIngest(batch);
+      if (parts.length < 2) {
+        await opts.outbox.save(batch);
+        parts = [batch];
+      } else {
+        await opts.outbox.replaceAll(null, parts);
+      }
+      await settleInOrder(parts);
     },
     replay: replayPending,
     unload(batch) {
@@ -294,11 +330,8 @@ function byteLength(text: string): number {
   return enc.encode(text).length;
 }
 
-async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
-  const json = serialize(batch);
-  if (!gzip || typeof CompressionStream !== "function") {
-    return json;
-  }
+async function encode(json: string, gzip: boolean): Promise<string | ArrayBuffer> {
+  if (!gzip) return json;
   const stream = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Response(stream).arrayBuffer();
 }

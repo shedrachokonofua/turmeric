@@ -1,15 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
 import { openOutbox, type Outbox } from "../src/outbox.ts";
-import { backoffDelay, createTransport, type FetchLike, type ScheduleRetry } from "../src/transport.ts";
+import { backoffDelay, createTransport, type FetchLike } from "../src/transport.ts";
 import type { Batch } from "../src/wire.gen.ts";
+import { capturedRetries, decodedBody, scriptedNetwork, type Answer, type Call } from "./delivery-helpers.ts";
 
 const INGEST = "https://ingest.example.test";
 const TOKEN = "tmt1.payload.signature";
 const T0 = Date.UTC(2026, 9, 20, 12, 0, 0);
-
-type Call = { url: string; init: RequestInit };
-type Answer = number | Error;
 
 function makeBatch(id: string, attempt = 1): Batch {
   return {
@@ -19,40 +17,6 @@ function makeBatch(id: string, attempt = 1): Batch {
     sdk: { name: "@turmeric/browser", version: "0.1.0" },
     events: [],
   };
-}
-
-// Each queued answer resolves one request: an HTTP status, or an Error for a
-// network failure. Unanswered requests succeed.
-function scriptedNetwork(answers: Answer[]) {
-  const calls: Call[] = [];
-  const fetch: FetchLike = async (url, init) => {
-    calls.push({ url, init });
-    const answer = answers.shift() ?? 200;
-    if (answer instanceof Error) {
-      throw answer;
-    }
-    return new Response(null, { status: answer });
-  };
-  return { calls, fetch };
-}
-
-// Retries are captured rather than run, so each test decides when the backoff
-// fires instead of waiting on a real timer.
-function capturedRetries() {
-  const retries: Array<{ run: () => Promise<void>; ms: number }> = [];
-  const schedule: ScheduleRetry = (run, ms) => {
-    retries.push({ run, ms });
-  };
-  return { retries, schedule };
-}
-
-async function decodedBody(call: Call): Promise<Batch> {
-  const bytes = new Uint8Array(await new Response(call.init.body as BodyInit).arrayBuffer());
-  const gzipped = new URL(call.url).searchParams.get("c") === "gzip";
-  const text = gzipped
-    ? await new Response(new Response(bytes).body!.pipeThrough(new DecompressionStream("gzip"))).text()
-    : new TextDecoder().decode(bytes);
-  return JSON.parse(text) as Batch;
 }
 
 async function setup(answers: Answer[], gzip: boolean) {

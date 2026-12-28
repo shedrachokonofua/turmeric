@@ -1,12 +1,14 @@
 // Full control-plane HTTP -> ingest -> JetStream -> worker -> ClickHouse acceptance.
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync, openSync, closeSync, mkdirSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
+import { createMemoryOutbox } from "../sdk/browser/src/outbox.ts";
+import { createTransport } from "../sdk/browser/src/transport.ts";
 
 for (const name of ["TURMERIC_DATABASE_URL", "TURMERIC_NATS_URL", "TURMERIC_CLICKHOUSE_URL"]) {
   assert(process.env[name], `${name} is required; this acceptance never skips services`);
@@ -29,6 +31,7 @@ writeFileSync(config, `
 stream_replicas = 1
 [ingest]
 listen = "127.0.0.1:18081"
+max_raw_bytes = 524288
 [api]
 listen = "127.0.0.1:18082"
 `);
@@ -99,6 +102,42 @@ async function batch(project: Project, token: string, status = 200) {
   });
   assert.equal(response.status, status, "ingest batch");
 }
+// Over ingest's raw body limit, so it arrives only if the SDK splits it.
+function largeBatch(project: Project, sessionId: string, count: number) {
+  const ts = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
+  const common = () => ({ uuid: randomUUID(), ts, distinct_id: "acceptance-anonymous", session_id: sessionId });
+  return { batch_id: randomUUID(), sent_at: ts, attempt: 1,
+    sdk: { name: "turmeric-js", version: "0.1.0" },
+    events: Array.from({ length: count }, () => ({ ...common(), event: "acceptance",
+      properties: { payload: randomBytes(3900).toString("base64") } })),
+    network: [{ ...common(), method: "GET", url: `${project.origin}/resource`, initiator: "fetch" as const,
+      start: 0, duration: 1, timing: {}, request_headers: {}, response_headers: {} }],
+  };
+}
+async function sdkDelivery(project: Project, gzip: boolean) {
+  const session = randomUUID();
+  const large = largeBatch(project, session, 120);
+  const size = Buffer.byteLength(JSON.stringify(large));
+  assert(size >= 620000 && size <= 700000, `large batch is ${size} bytes`);
+  const statuses: number[] = [];
+  const outbox = createMemoryOutbox();
+  await createTransport({
+    ingestUrl: ingest, token: mint({ ...project, session }), origin: project.origin, outbox, gzip,
+    fetch: async (url, init) => {
+      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(5000),
+        headers: { ...init.headers as Record<string, string>, Origin: project.origin } });
+      statuses.push(response.status);
+      return response;
+    },
+  }).send(large);
+  assert(statuses.length >= 2, `SDK posts with gzip ${gzip}: ${statuses}`);
+  assert.deepEqual(statuses, statuses.map(() => 200), `SDK ingest statuses with gzip ${gzip}`);
+  assert.deepEqual(await outbox.pending(), []);
+  await until(async () => {
+    const [row] = await query(project, `SELECT toUInt32(count()) AS rows, toUInt32(uniqExact(uuid)) AS uuids FROM turmeric.events WHERE session_id = '${session}'`);
+    return row.rows === 120 && row.uuids === 120;
+  }, 30000, `SDK split delivery with gzip ${gzip}`);
+}
 try {
   cli("migrate");
   const slug = `acceptance-${suffix}`;
@@ -155,6 +194,7 @@ try {
       assert.deepEqual(await query(project, `SELECT uuid FROM turmeric.${table} WHERE project_id = '${foreign.ch}'`), []);
     }
   }
+  for (const gzip of [false, true]) await sdkDelivery(a, gzip);
   const name = `virtual-${suffix}`;
   const definition = { matchers: [{ event: "acceptance", filters: [] }] };
   // A fresh name creates the definition (201). A precondition would fail on an
@@ -171,7 +211,7 @@ try {
   assert.deepEqual(JSON.parse(mirrored[0].definition), definition);
   assert.deepEqual(await query(b, `SELECT name FROM turmeric.virtual_events FINAL WHERE name = '${name}'`), []);
   assert.deepEqual(await query(b, `SELECT name FROM turmeric.virtual_events FINAL WHERE project_id = '${a.ch}'`), []);
-  console.log("data-path acceptance passed: HTTP projects, isolated batches, cross-signature 401, event/network retention, virtual-event mirror");
+  console.log("data-path acceptance passed: HTTP projects, isolated batches, cross-signature 401, event/network retention, SDK split delivery, virtual-event mirror");
 } finally {
   await Promise.all(children.map(async child => {
     if (child.exitCode !== null || child.signalCode !== null) return;

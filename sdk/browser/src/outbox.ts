@@ -17,6 +17,9 @@ export interface Outbox {
   save(batch: Batch, now?: number): Promise<void>;
   remove(batchId: string): Promise<void>;
   pending(now?: number): Promise<Batch[]>;
+  // Atomically removes oldBatchId (if not null) and saves batches in order.
+  // Writes nothing and resolves false when oldBatchId is already gone.
+  replaceAll(oldBatchId: string | null, batches: Batch[], now?: number): Promise<boolean>;
   scoped(partition: string): Outbox;
 }
 
@@ -28,67 +31,83 @@ const UNSCOPED = "";
 // expiry counts from first capture, not from the latest attempt.
 export async function openOutbox(factory: IDBFactory = indexedDB): Promise<Outbox> {
   const db = await open(factory);
-  return bind(db, UNSCOPED);
+  return view({
+    all: async () => (await transact<Entry[]>(db, "readonly", (store) => store.getAll())) ?? [],
+    remove: async (batchId) => void await transact(db, "readwrite", (store) => store.delete(batchId)),
+    // One transaction: the writes are queued from the read's own callback.
+    write: async (plan) => {
+      let written = false;
+      await transact(db, "readwrite", (store) => {
+        const read = store.getAll();
+        read.addEventListener("success", () => {
+          written = plan(read.result, (e) => store.put(e), (id) => store.delete(id));
+        });
+        return read;
+      });
+      return written;
+    },
+  });
 }
 
 // In-memory outbox implementation for cookieless mode or environments without
 // persistent storage. No IndexedDB or localStorage access.
 export function createMemoryOutbox(): Outbox {
-  const store = new Map<string, Entry>();
+  const entries = new Map<string, Entry>();
+  return view({
+    all: async () => [...entries.values()],
+    remove: async (batchId) => void entries.delete(batchId),
+    write: async (plan) => plan([...entries.values()],
+      (e) => entries.set(e.batch.batch_id, e), (id) => entries.delete(id)),
+  });
+}
 
-  function bindMemory(partition: string): Outbox {
-    return {
-      async save(batch, now = Date.now()) {
-        const existing = store.get(batch.batch_id);
-        store.set(batch.batch_id, {
-          batch,
-          createdAt: existing?.createdAt ?? now,
-          partition,
-        });
-        if (store.size > MAX_BATCHES) {
-          const oldest = [...store.values()].sort((a, b) => a.createdAt - b.createdAt);
-          for (const e of oldest.slice(0, store.size - MAX_BATCHES)) {
-            store.delete(e.batch.batch_id);
-          }
-        }
-      },
-      async remove(batchId) {
-        store.delete(batchId);
-      },
-      async pending(now = Date.now()) {
-        return [...store.values()]
-          .filter((e) => e.partition === partition && now - e.createdAt <= MAX_AGE_MS)
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .map((e) => e.batch);
-      },
-      scoped: (next) => bindMemory(next),
-    };
-  }
-
-  return bindMemory(UNSCOPED);
+// What the two outboxes differ in: where the entries live.
+interface Storage extends Pick<Outbox, "remove"> {
+  all(): Promise<Entry[]>;
+  // Runs plan against the current entries and applies its writes atomically.
+  write(plan: (
+    entries: Entry[],
+    put: (entry: Entry) => void,
+    drop: (batchId: string) => void,
+  ) => boolean): Promise<boolean>;
 }
 
 // A scoped view saves into and replays only its own partition. The partition
 // bounds replay, so a batch is only ever sent under the destination it was
 // captured for. The 200-batch bound is shared across partitions.
-function bind(db: IDBDatabase, partition: string): Outbox {
+function view(storage: Storage, partition = UNSCOPED): Outbox {
+  const replaceAll: Outbox["replaceAll"] = (oldBatchId, batches, now = Date.now()) =>
+    storage.write((entries, put, drop) => {
+      const next = new Map(entries.map((e) => [e.batch.batch_id, e]));
+      if (oldBatchId !== null) {
+        if (!next.delete(oldBatchId)) return false;
+        drop(oldBatchId);
+      }
+      batches.forEach((batch, index) => {
+        const entry = { batch, createdAt: next.get(batch.batch_id)?.createdAt ?? now + index, partition };
+        next.set(batch.batch_id, entry);
+        put(entry);
+      });
+      // Evict the oldest entries beyond the bound.
+      [...next.values()]
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .slice(0, -MAX_BATCHES)
+        .forEach((e) => drop(e.batch.batch_id));
+      return true;
+    });
   return {
-    async save(batch, now = Date.now()) {
-      const existing = await readEntry(db, batch.batch_id);
-      await write(db, { batch, createdAt: existing?.createdAt ?? now, partition });
-      await evictOverflow(db);
+    async save(batch, now) {
+      await replaceAll(null, [batch], now);
     },
-    async remove(batchId) {
-      await transact(db, "readwrite", (store) => store.delete(batchId));
-    },
+    replaceAll,
+    remove: storage.remove,
     async pending(now = Date.now()) {
-      const entries = await readAll(db);
-      return entries
+      return (await storage.all())
         .filter((e) => e.partition === partition && now - e.createdAt <= MAX_AGE_MS)
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((e) => e.batch);
     },
-    scoped: (next) => bind(db, next),
+    scoped: (next) => view(storage, next),
   };
 }
 
@@ -122,27 +141,4 @@ function transact<T>(
   tx.onerror = () => reject(tx.error);
   tx.onabort = () => reject(tx.error);
   return promise;
-}
-
-async function readEntry(db: IDBDatabase, batchId: string): Promise<Entry | undefined> {
-  return transact<Entry | undefined>(db, "readonly", (store) => store.get(batchId));
-}
-
-async function write(db: IDBDatabase, entry: Entry): Promise<void> {
-  await transact(db, "readwrite", (store) => store.put(entry));
-}
-
-async function readAll(db: IDBDatabase): Promise<Entry[]> {
-  return (await transact<Entry[]>(db, "readonly", (store) => store.getAll())) ?? [];
-}
-
-async function evictOverflow(db: IDBDatabase): Promise<void> {
-  const entries = await readAll(db);
-  if (entries.length <= MAX_BATCHES) {
-    return;
-  }
-  const oldest = [...entries].sort((a, b) => a.createdAt - b.createdAt);
-  for (const e of oldest.slice(0, entries.length - MAX_BATCHES)) {
-    await transact(db, "readwrite", (store) => store.delete(e.batch.batch_id));
-  }
 }
