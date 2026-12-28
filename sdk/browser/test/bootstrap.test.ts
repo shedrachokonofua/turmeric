@@ -81,6 +81,7 @@ function gatedOutbox(gate: Promise<void>, inner: Outbox): Outbox {
       await gate;
       return inner.pending(now);
     },
+    replaceAll: (oldBatchId, batches, now) => inner.replaceAll(oldBatchId, batches, now),
     scoped: (partition) => gatedOutbox(gate, inner.scoped(partition)),
   };
 }
@@ -160,6 +161,7 @@ test("a failed init must not expose instance on the window wrapper", async () =>
       save: async () => {},
       remove: async () => {},
       pending: async () => { throw new Error("outbox open failed"); },
+      replaceAll: async () => false,
       scoped: (p) => browser.turmeric as unknown as Outbox,
     },
   });
