@@ -108,9 +108,26 @@ replacement or `null` to drop; callbacks must not reintroduce sensitive data.
 
 Delivery cuts at 50 total records or a session change, including diagnostic-only
 sessions. All channel arrays survive destination-scoped IndexedDB retries with
-the same batch ID. Unload partitions every channel without duplicating rows;
-the first piece retains the original ID and subsequent pieces get distinct IDs.
-Each piece is at most 52,428 UTF-8 JSON bytes. Keepalive requests share that
+the same batch ID.
+
+Ordinary delivery splits a batch into pieces of at most 500,000 UTF-8 JSON
+bytes and at most 500 records per channel. A single record is always one piece,
+also when it is larger. A batch that stays whole keeps its batch ID. Each piece
+of a split batch gets a fresh ID, which it keeps across retries. The outbox
+saves all pieces in one transaction before the first send. Pieces are sent in
+order, and a piece that must be retried holds back the later ones. An HTTP
+status never causes a split.
+
+Replay splits a saved batch only if ingest cannot have stored any of it: a
+channel has over 500 records, the JSON is over 4,194,304 bytes, or the body as
+sent (gzipped when gzip is on) is over 524,288 bytes. Otherwise replay sends
+the batch unchanged under its original ID, so ingest can deduplicate it. The
+outbox replaces the old entry with the pieces only while the old entry is still
+there, so of two concurrent replays only one sends them.
+
+Unload partitions every channel without duplicating rows. Every piece of a
+multi-piece unload split gets a fresh ID. Each unload piece is at most 52,428
+UTF-8 JSON bytes. Keepalive requests share that
 in-flight budget; deferred pieces and indivisible oversized records remain in
 the bounded outbox for ordinary delivery. Recorder transport is separate.
 
