@@ -57,6 +57,15 @@ type Response struct {
 	Body       []byte
 }
 
+func isMutation(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) Do(ctx context.Context, method, path string, body any, ifMatch string) (*Response, error) {
 	var bodyReader io.Reader
 	if body != nil {
@@ -78,6 +87,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body any, ifMatch 
 	}
 	if ifMatch != "" {
 		req.Header.Set("If-Match", ifMatch)
+	}
+	if isMutation(method) && c.ManagedBy != "" {
+		req.Header.Set("X-Turmeric-Managed-By", c.ManagedBy)
 	}
 
 	resp, err := c.HTTPClient.Do(req)

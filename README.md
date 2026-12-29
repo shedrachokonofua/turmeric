@@ -230,22 +230,39 @@ The live OpenAPI 3.1.0 contract is served at `GET /api/v1/openapi.json` and drif
 `terraform-provider-turmeric` manages 8 resources (`turmeric_project`, `turmeric_definition`, `turmeric_member`, `turmeric_api_token`, `turmeric_edge_credential`, `turmeric_alert`, `turmeric_scanner`, `turmeric_otel_export`) and 2 data sources (`turmeric_project`, `turmeric_event_schema`):
 
 ```hcl
+terraform {
+  required_providers {
+    turmeric = {
+      source  = "tofu.home.shdr.ch/so/turmeric"
+      version = "~> 0.1"
+    }
+  }
+}
+
 provider "turmeric" {
   endpoint   = "https://turmeric.example.com"
   managed_by = "opentofu"
 }
 
 resource "turmeric_project" "web" {
-  org_id = var.org_id
-  slug   = "web-app"
-  name   = "Web App"
+  org_id  = var.org_id
+  slug    = "web-app"
+  name    = "Web App"
+  origins = ["https://app.example.com"]
 }
 
-resource "turmeric_definition" "sdk_config" {
+resource "turmeric_edge_credential" "web" {
   project_id = turmeric_project.web.id
-  kind       = "sdk_config"
-  name       = "default"
-  spec_json  = jsonencode({ capture_network = true, capture_replay = true, capture_vitals = true })
+  name       = "web-edge"
+}
+
+resource "turmeric_definition" "signup" {
+  project_id = turmeric_project.web.id
+  kind       = "virtual-events"
+  name       = "signup_completed"
+  definition_json = jsonencode({
+    matchers = [{ event = "form_submit", filters = [] }]
+  })
 }
 
 resource "turmeric_alert" "error_spike" {

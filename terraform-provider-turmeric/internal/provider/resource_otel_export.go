@@ -2,14 +2,21 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/shedrachokonofua/turmeric/terraform-provider-turmeric/internal/client"
+)
+
+var (
+	_ resource.Resource                = (*OTelExportResource)(nil)
+	_ resource.ResourceWithImportState = (*OTelExportResource)(nil)
 )
 
 type OTelExportResource struct{ client *client.Client }
@@ -31,13 +38,16 @@ func (r *OTelExportResource) Configure(_ context.Context, req resource.Configure
 	}
 }
 func (r *OTelExportResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
-	resp.Schema = schema.Schema{Attributes: map[string]schema.Attribute{
-		"project_id":             schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
-		"enabled":                schema.BoolAttribute{Required: true},
-		"service_name":           schema.StringAttribute{Required: true},
-		"service_namespace":      schema.StringAttribute{Required: true},
-		"deployment_environment": schema.StringAttribute{Required: true},
-	}}
+	resp.Schema = schema.Schema{
+		Description: "Configures per-project OTel UX metric export. Import ID format: <project_id>.",
+		Attributes: map[string]schema.Attribute{
+			"project_id":             schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
+			"enabled":                schema.BoolAttribute{Required: true},
+			"service_name":           schema.StringAttribute{Required: true},
+			"service_namespace":      schema.StringAttribute{Required: true},
+			"deployment_environment": schema.StringAttribute{Required: true},
+		},
+	}
 }
 func (m OTelModel) path() string {
 	return "/api/v1/projects/" + m.ProjectID.ValueString() + "/otel-export"
@@ -83,6 +93,10 @@ func (r *OTelExportResource) Read(ctx context.Context, req resource.ReadRequest,
 		Environment string `json:"deployment_environment"`
 	}
 	_, err := r.client.DoJSON(ctx, http.MethodGet, m.path(), nil, "", &out)
+	if errors.Is(err, client.ErrNotFound) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read OTel settings", err.Error())
 		return
@@ -104,8 +118,10 @@ func (r *OTelExportResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	m.Enabled = types.BoolValue(false)
-	if err := r.put(ctx, m); err != nil {
+	if err := r.put(ctx, m); err != nil && !errors.Is(err, client.ErrNotFound) {
 		resp.Diagnostics.AddError("Configure OTel export", err.Error())
-		return
 	}
+}
+func (r *OTelExportResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resource.ImportStatePassthroughID(ctx, path.Root("project_id"), req, resp)
 }

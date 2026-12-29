@@ -9,7 +9,7 @@ import (
 	"github.com/shedrachokonofua/turmeric/terraform-provider-turmeric/internal/provider"
 )
 
-var version = "1.0.0"
+var version = "0.1.0"
 
 func main() {
 	var debug bool
@@ -17,7 +17,7 @@ func main() {
 	flag.Parse()
 
 	opts := providerserver.ServeOpts{
-		Address: "registry.opentofu.org/shedrachokonofua/turmeric",
+		Address: "tofu.home.shdr.ch/so/turmeric",
 		Debug:   debug,
 	}
 	if err := providerserver.Serve(context.Background(), provider.New(version), opts); err != nil {

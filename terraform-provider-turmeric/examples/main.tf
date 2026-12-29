@@ -1,8 +1,8 @@
 terraform {
   required_providers {
     turmeric = {
-      source  = "registry.opentofu.org/shedrachokonofua/turmeric"
-      version = "~> 1.0"
+      source  = "tofu.home.shdr.ch/so/turmeric"
+      version = "~> 0.1"
     }
   }
 }
@@ -13,19 +13,38 @@ provider "turmeric" {
 }
 
 resource "turmeric_project" "web" {
-  org_id = var.org_id
-  slug   = "web-app"
-  name   = "Web App"
+  org_id  = var.org_id
+  slug    = "web-app"
+  name    = "Web App"
+  origins = ["https://app.example.com"]
+
+  settings = {
+    timezone       = "UTC"
+    retention_days = 30
+    consent_mode   = "opt_in"
+    remote_config = {
+      replay      = true
+      sample_rate = 1.0
+    }
+  }
 }
 
-resource "turmeric_definition" "sdk_config" {
+resource "turmeric_edge_credential" "web" {
   project_id = turmeric_project.web.id
-  kind       = "sdk_config"
-  name       = "default"
-  spec_json = jsonencode({
-    capture_network = true
-    capture_replay  = true
-    capture_vitals  = true
+  name       = "web-edge"
+}
+
+resource "turmeric_definition" "signup" {
+  project_id = turmeric_project.web.id
+  kind       = "virtual-events"
+  name       = "signup_completed"
+  definition_json = jsonencode({
+    matchers = [
+      {
+        event   = "form_submit"
+        filters = []
+      }
+    ]
   })
 }
 

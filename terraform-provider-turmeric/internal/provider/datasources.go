@@ -22,12 +22,53 @@ type ProjectDataModel struct {
 	Slug        types.String `tfsdk:"slug"`
 	Name        types.String `tfsdk:"name"`
 	ChProjectID types.String `tfsdk:"ch_project_id"`
+	Origins     types.Set    `tfsdk:"origins"`
+	Settings    types.Object `tfsdk:"settings"`
+	ManagedBy   types.String `tfsdk:"managed_by"`
+	ETag        types.String `tfsdk:"etag"`
 }
 
 func NewProjectDataSource() datasource.DataSource { return &ProjectDataSource{} }
 
 func (d *ProjectDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_project"
+}
+
+func dataSourceSettingsSchemaAttributes() map[string]schema.Attribute {
+	return map[string]schema.Attribute{
+		"timezone":                 schema.StringAttribute{Computed: true},
+		"retention_days":           schema.Int64Attribute{Computed: true},
+		"network_retention_days":   schema.Int64Attribute{Computed: true},
+		"token_ttl_secs":           schema.Int64Attribute{Computed: true},
+		"edge_config_max_age_secs": schema.Int64Attribute{Computed: true},
+		"consent_mode":             schema.StringAttribute{Computed: true},
+		"remote_config_version":    schema.Int64Attribute{Computed: true},
+		"remote_config": schema.SingleNestedAttribute{
+			Computed: true,
+			Attributes: map[string]schema.Attribute{
+				"autocapture":       schema.BoolAttribute{Computed: true},
+				"canvas":            schema.BoolAttribute{Computed: true},
+				"console":           schema.BoolAttribute{Computed: true},
+				"errors":            schema.BoolAttribute{Computed: true},
+				"flush_interval_ms": schema.Int64Attribute{Computed: true},
+				"frustration":       schema.BoolAttribute{Computed: true},
+				"mask_all_text":     schema.BoolAttribute{Computed: true},
+				"navigation":        schema.BoolAttribute{Computed: true},
+				"network":           schema.BoolAttribute{Computed: true},
+				"network_bodies":    schema.BoolAttribute{Computed: true},
+				"profiling":         schema.BoolAttribute{Computed: true},
+				"replay":            schema.BoolAttribute{Computed: true},
+				"sample_rate":       schema.Float64Attribute{Computed: true},
+				"vitals":            schema.BoolAttribute{Computed: true},
+			},
+		},
+		"max_events_per_day":             schema.Int64Attribute{Computed: true},
+		"max_replay_bytes_per_day":       schema.Int64Attribute{Computed: true},
+		"max_network_body_bytes_per_day": schema.Int64Attribute{Computed: true},
+		"max_console_records_per_day":    schema.Int64Attribute{Computed: true},
+		"max_concurrent_queries":         schema.Int64Attribute{Computed: true},
+		"test_account_filters_json":      schema.StringAttribute{Computed: true},
+	}
 }
 
 func (d *ProjectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -39,6 +80,16 @@ func (d *ProjectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"slug":          schema.StringAttribute{Computed: true},
 			"name":          schema.StringAttribute{Computed: true},
 			"ch_project_id": schema.StringAttribute{Computed: true},
+			"origins": schema.SetAttribute{
+				Computed:    true,
+				ElementType: types.StringType,
+			},
+			"settings": schema.SingleNestedAttribute{
+				Computed:   true,
+				Attributes: dataSourceSettingsSchemaAttributes(),
+			},
+			"managed_by": schema.StringAttribute{Computed: true},
+			"etag":       schema.StringAttribute{Computed: true},
 		},
 	}
 }
@@ -55,16 +106,28 @@ func (d *ProjectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var out projectAPIResp
-	_, err := d.client.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v1/projects/%s", state.ID.ValueString()), nil, "", &out)
+	var out projectDocumentResp
+	etag, err := d.client.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v1/projects/%s", state.ID.ValueString()), nil, "", &out)
 	if err != nil {
 		resp.Diagnostics.AddError("Read Project Data Source Failed", err.Error())
 		return
 	}
-	state.OrgID = types.StringValue(out.OrgID)
-	state.Slug = types.StringValue(out.Slug)
-	state.Name = types.StringValue(out.Name)
-	state.ChProjectID = types.StringValue(out.ChProjectID)
+	originsSet, diags := types.SetValueFrom(ctx, types.StringType, out.Origins)
+	resp.Diagnostics.Append(diags...)
+	settingsObj, diags := settingsObjectFromResp(ctx, out.Settings, types.ObjectNull(settingsAttrTypes))
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	state.ID = types.StringValue(out.Project.ID)
+	state.OrgID = types.StringValue(out.Project.OrgID)
+	state.Slug = types.StringValue(out.Project.Slug)
+	state.Name = types.StringValue(out.Project.Name)
+	state.ChProjectID = types.StringValue(out.Project.ChProjectID)
+	state.Origins = originsSet
+	state.Settings = settingsObj
+	state.ManagedBy = nullableString(out.Project.ManagedBy)
+	state.ETag = types.StringValue(etag)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 

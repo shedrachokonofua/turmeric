@@ -119,6 +119,14 @@ build:turmeric:
         - deploy/ci/**/*
         - .gitlab-ci.yml
 
+.on-terraform-provider:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+    - changes:
+        - terraform-provider-turmeric/**/*
+        - deploy/ci/**/*
+        - .gitlab-ci.yml
+
 .on-helm:
   rules:
     - if: $CI_PIPELINE_SOURCE != "merge_request_event"
@@ -374,6 +382,80 @@ publish:edge-cloudflare:
       fi
     - printf '@turmeric:registry=%s/\nregistry=%s/\n//%s/api/v4/projects/%s/packages/npm/:_authToken=%s\n' "$REGISTRY_URL" "$REGISTRY_URL" "$CI_SERVER_FQDN" "$CI_PROJECT_ID" "$CI_JOB_TOKEN" > .npmrc
     - bun publish --access public
+
+terraform-provider:
+  stage: check
+  tags: [build-stack-medium]
+  extends: .on-terraform-provider
+  needs:
+    - job: build:ci:mr
+      optional: true
+    - job: build:ci
+      optional: true
+  variables:
+    GOMODCACHE: $CI_PROJECT_DIR/.gocache-tfp/mod
+    GOCACHE: $CI_PROJECT_DIR/.gocache-tfp/build
+  cache:
+    key:
+      files:
+        - terraform-provider-turmeric/go.sum
+      prefix: gomod-tfp
+    fallback_keys:
+      - gomod-tfp-main
+    paths:
+      - .gocache-tfp/
+    policy: pull-push
+  script:
+    - cd terraform-provider-turmeric && fmt=$(gofmt -l .) && if [ -n "$fmt" ]; then printf '%s\n' "$fmt"; exit 1; fi && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test -v ./... && go build ./...
+
+publish:terraform-provider:
+  stage: images
+  tags: [build-stack-protected]
+  interruptible: false
+  needs:
+    - job: build:ci
+      optional: true
+    - job: terraform-provider
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+  variables:
+    GOMODCACHE: $CI_PROJECT_DIR/.gocache-tfp/mod
+    GOCACHE: $CI_PROJECT_DIR/.gocache-tfp/build
+  cache:
+    key:
+      files:
+        - terraform-provider-turmeric/go.sum
+      prefix: gomod-tfp
+    fallback_keys:
+      - gomod-tfp-main
+    paths:
+      - .gocache-tfp/
+    policy: pull
+  script:
+    - cd terraform-provider-turmeric
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        PKG_VERSION="${CI_COMMIT_TAG#v}"
+      else
+        PKG_VERSION=$(sed -n 's/^var version = "\(.*\)"$/\1/p' main.go)
+      fi
+      test -n "$PKG_VERSION"
+      BASE_URL="https://${CI_SERVER_FQDN}/api/v4/projects/${CI_PROJECT_ID}/packages/generic/terraform-provider-turmeric/${PKG_VERSION}"
+      if curl -fsS -o /dev/null -H "JOB-TOKEN: ${CI_JOB_TOKEN}" "${BASE_URL}/SHA256SUMS"; then
+        echo "terraform-provider-turmeric ${PKG_VERSION} already published; skipping."
+        exit 0
+      fi
+      go run ./scripts/package -version "$PKG_VERSION" -out dist
+      for f in \
+        "terraform-provider-turmeric_${PKG_VERSION}_linux_amd64.zip" \
+        "terraform-provider-turmeric_${PKG_VERSION}_linux_arm64.zip" \
+        "terraform-provider-turmeric_${PKG_VERSION}_darwin_arm64.zip" \
+        "SHA256SUMS"; do
+        curl -fsS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "dist/${f}" "${BASE_URL}/${f}"
+      done
+      echo "Published terraform-provider-turmeric ${PKG_VERSION} to ${BASE_URL}"
+      cat dist/SHA256SUMS
 
 helm-test:
   stage: check
