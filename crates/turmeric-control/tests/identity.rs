@@ -602,3 +602,103 @@ async fn a_removed_members_token_never_authenticates_and_create_normalizes_expir
         "removal revokes the member's tokens"
     );
 }
+
+#[tokio::test]
+async fn workload_actor_is_recorded_in_audit_log_and_policy_bindings() {
+    let Some((control, org)) = setup().await else {
+        eprintln!("skipping workload actor audit test against Postgres");
+        return;
+    };
+    let subject = "project_path:seven30/callbook:ref_type:branch:ref:main";
+    let actor = Actor::Workload(subject.to_owned());
+    let slug = format!("wl-{}", Uuid::new_v4().simple());
+    let created = control
+        .create_project(
+            NewProject {
+                org_id: org,
+                slug: slug.clone(),
+                name: "Workload Project".to_owned(),
+                ch_project_id: slug,
+                origins: vec!["https://app.example.test".to_owned()],
+                settings: ProjectSettings::default(),
+            },
+            &actor,
+        )
+        .await
+        .expect("workload actor must be allowed to audit project creation");
+    let rows = audit_for(&control, org).await;
+    let project_audit = rows
+        .iter()
+        .find(|row| row.resource_id == created.project.id && row.action == "project.create")
+        .expect("project.create audit row");
+    assert_eq!(project_audit.actor_type, "workload");
+    assert_eq!(project_audit.actor_id, subject);
+
+    let err = sqlx::query(
+        "INSERT INTO audit_log
+             (org_id, project_id, actor_type, actor_id, action, resource_type, resource_id, details)
+         VALUES ($1, $2, 'invalid_actor', 'x', 'project.create', 'project', $2, '{}'::jsonb)",
+    )
+    .bind(org)
+    .bind(created.project.id)
+    .execute(control.pool())
+    .await
+    .expect_err("invalid audit_log actor_type must fail check constraint");
+    let db_err = err.as_database_error().expect("database error");
+    assert_eq!(db_err.code().as_deref(), Some("23514"));
+
+    let member = control
+        .add_member(
+            org,
+            &format!("wl-member-{}", Uuid::new_v4().simple()),
+            "wl-member@example.test",
+            Role::Member,
+            &actor,
+        )
+        .await
+        .expect("workload actor adds member");
+    let policy = control
+        .create_access_policy(
+            created.project.id,
+            serde_json::json!({
+                "version": 1,
+                "hidden_columns": ["events.release"],
+                "hidden_keys": [],
+                "data_view": [{
+                    "source": "event",
+                    "key": "environment",
+                    "operator": "is",
+                    "values": [{ "type": "string", "value": "production" }]
+                }],
+            }),
+            &actor,
+        )
+        .await
+        .expect("workload actor creates access policy");
+    control
+        .assign_access_policy(
+            created.project.id,
+            turmeric_query::AccessSubject::Member(member.id),
+            policy.id,
+            &actor,
+        )
+        .await
+        .expect("workload actor must be allowed in access_policy_bindings");
+
+    let binding_err = sqlx::query(
+        "INSERT INTO access_policy_bindings
+             (id, project_id, org_id, subject_type, subject_id, policy_id, action,
+              actor_type, actor_id)
+         VALUES ($1, $2, $3, 'member', $4, $5, 'unassign', 'invalid_actor', 'x')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(created.project.id)
+    .bind(org)
+    .bind(member.id)
+    .bind(policy.id)
+    .execute(control.pool())
+    .await
+    .expect_err("invalid access_policy_bindings actor_type must fail check constraint");
+    let binding_db_err = binding_err.as_database_error().expect("database error");
+    assert_eq!(binding_db_err.code().as_deref(), Some("23514"));
+}
