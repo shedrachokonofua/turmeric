@@ -1605,5 +1605,47 @@ kind = "workload"
 default_scopes = ["bogus:scope"]
 "#;
         assert!(Config::load_with_env(bad_scope, &|_| None).is_err());
+
+        // bound_claims parses and validates cleanly.
+        let with_bound_claims = r#"
+[control]
+database_url = "postgres://localhost/db"
+
+[[api.jwt_issuers]]
+issuer = "https://gitlab.home.shdr.ch"
+audience = "turmeric"
+kind = "workload"
+orgs = ["seven30"]
+default_role = "admin"
+default_scopes = ["projects:read", "projects:write"]
+
+[api.jwt_issuers.bound_claims]
+"project_path" = ["seven30/infra"]
+"ref_protected" = ["true"]
+"#;
+        let parsed =
+            Config::load_with_env(with_bound_claims, &|_| None).expect("valid bound_claims config");
+        assert_eq!(
+            parsed.api.jwt_issuers[0].bound_claims["project_path"],
+            vec!["seven30/infra"]
+        );
+        assert_eq!(
+            parsed.api.jwt_issuers[0].bound_claims["ref_protected"],
+            vec!["true"]
+        );
+
+        let bad_bound = r#"
+[control]
+database_url = "postgres://localhost/db"
+
+[[api.jwt_issuers]]
+issuer = "https://gitlab.home.shdr.ch"
+audience = "turmeric"
+kind = "workload"
+
+[api.jwt_issuers.bound_claims]
+"project_path" = []
+"#;
+        assert!(Config::load_with_env(bad_bound, &|_| None).is_err());
     }
 }

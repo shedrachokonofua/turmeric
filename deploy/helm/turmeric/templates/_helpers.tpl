@@ -107,6 +107,14 @@ default_role = {{ . | toJson }}
 {{- with .defaultScopes }}
 default_scopes = {{ . | toJson }}
 {{- end }}
+{{- with .boundClaims }}
+{{- $bound := . }}
+
+[api.jwt_issuers.bound_claims]
+{{- range $claim := keys $bound | sortAlpha }}
+{{ $claim | toJson }} = {{ index $bound $claim | toJson }}
+{{- end }}
+{{- end }}
 {{- range $agent, $grant := .agentGrants }}
 
 [api.jwt_issuers.agent_grants.{{ $agent | toJson }}]

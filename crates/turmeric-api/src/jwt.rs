@@ -95,6 +95,13 @@ pub struct JwtIssuerConfig {
     /// Per-`agent` claim role/scope overrides for workload tokens.
     #[serde(default)]
     pub agent_grants: BTreeMap<String, WorkloadGrantConfig>,
+    /// Required claim equality constraints for [`JwtIssuerKind::Workload`] tokens.
+    /// Every configured claim key must be present and match one of the allowed
+    /// strings (JSON booleans and integers are compared in canonical string form,
+    /// e.g. `"true"` / `"false"` / `"123"`; arrays, objects, null, and missing
+    /// claims are rejected). Empty imposes no extra claim restriction.
+    #[serde(default)]
+    pub bound_claims: BTreeMap<String, Vec<String>>,
 }
 
 fn default_viewer_role() -> String {
@@ -140,6 +147,26 @@ impl JwtIssuerConfig {
                         self.issuer
                     )
                 })?;
+            }
+        }
+        for (claim, values) in &self.bound_claims {
+            if claim.trim().is_empty() {
+                return Err(format!(
+                    "api.jwt_issuers.bound_claims for {:?}: claim key must not be empty",
+                    self.issuer
+                ));
+            }
+            if values.is_empty() {
+                return Err(format!(
+                    "api.jwt_issuers.bound_claims.{claim} for {:?}: allowed values list must not be empty",
+                    self.issuer
+                ));
+            }
+            if values.iter().any(|v| v.trim().is_empty()) {
+                return Err(format!(
+                    "api.jwt_issuers.bound_claims.{claim} for {:?}: allowed values must not contain empty strings",
+                    self.issuer
+                ));
             }
         }
         Ok(())
@@ -466,6 +493,7 @@ impl JwtVerifier {
                 })
             }
             JwtIssuerKind::Workload => {
+                check_bound_claims(&cfg.bound_claims, &claims)?;
                 let agent = claims
                     .get("agent")
                     .and_then(Value::as_str)
@@ -647,6 +675,43 @@ fn peek_claims(token: &str) -> Result<Value, JwtError> {
     serde_json::from_slice(&bytes).map_err(|_| JwtError::Unauthorized)
 }
 
+fn check_bound_claims(
+    bound_claims: &BTreeMap<String, Vec<String>>,
+    claims: &Value,
+) -> Result<(), JwtError> {
+    for (claim, allowed) in bound_claims {
+        let Some(actual) = claims.get(claim) else {
+            return Err(JwtError::Forbidden(format!(
+                "token is missing required claim {claim:?}"
+            )));
+        };
+        if !claim_value_matches(actual, allowed) {
+            return Err(JwtError::Forbidden(format!(
+                "token claim {claim:?} is not authorized for this issuer"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn claim_value_matches(actual: &Value, allowed: &[String]) -> bool {
+    match actual {
+        Value::String(s) => allowed.iter().any(|a| a == s),
+        Value::Bool(b) => {
+            let canonical = if *b { "true" } else { "false" };
+            allowed.iter().any(|a| a == canonical)
+        }
+        Value::Number(n) => {
+            let canonical = n
+                .as_i64()
+                .map(|v| v.to_string())
+                .or_else(|| n.as_u64().map(|v| v.to_string()));
+            canonical.is_some_and(|s| allowed.iter().any(|a| a == &s))
+        }
+        Value::Null | Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
 /// Extracts the root `sub` of an RFC 8693 `act` chain (`{sub, act: {sub, ...}}`).
 fn act_root(claims: &Value) -> Option<String> {
     let mut actor = claims.get("act").filter(|act| act.is_object())?;
@@ -685,5 +750,138 @@ mod tests {
         assert!(!looks_like_jwt("a.b"));
         assert!(!looks_like_jwt("a.b.c.d"));
         assert!(!looks_like_jwt("a..c"));
+    }
+
+    fn test_issuer_config(bound_claims: BTreeMap<String, Vec<String>>) -> JwtIssuerConfig {
+        JwtIssuerConfig {
+            issuer: "https://gitlab.home.shdr.ch".to_owned(),
+            audience: "turmeric".to_owned(),
+            kind: JwtIssuerKind::Workload,
+            clients: Vec::new(),
+            catalog_service_accounts: Vec::new(),
+            orgs: vec!["seven30".to_owned()],
+            default_role: "admin".to_owned(),
+            default_scopes: vec!["projects:read".to_owned()],
+            agent_grants: BTreeMap::new(),
+            bound_claims,
+        }
+    }
+
+    #[test]
+    fn bound_claims_validate_rejects_empty_entries() {
+        let valid = BTreeMap::from([("project_path".to_owned(), vec!["seven30/infra".to_owned()])]);
+        assert!(test_issuer_config(valid).validate().is_ok());
+        assert!(test_issuer_config(BTreeMap::new()).validate().is_ok());
+
+        let empty_key = BTreeMap::from([("  ".to_owned(), vec!["ok".to_owned()])]);
+        assert!(test_issuer_config(empty_key).validate().is_err());
+
+        let empty_list = BTreeMap::from([("project_path".to_owned(), Vec::new())]);
+        assert!(test_issuer_config(empty_list).validate().is_err());
+
+        let empty_value = BTreeMap::from([("project_path".to_owned(), vec!["".to_owned()])]);
+        assert!(test_issuer_config(empty_value).validate().is_err());
+
+        let blank_value = BTreeMap::from([("project_path".to_owned(), vec!["   ".to_owned()])]);
+        assert!(test_issuer_config(blank_value).validate().is_err());
+    }
+
+    #[test]
+    fn bound_claims_enforces_exact_match_and_canonical_scalars() {
+        // Empty bound_claims imposes no restriction (backwards compatible).
+        assert!(check_bound_claims(&BTreeMap::new(), &serde_json::json!({})).is_ok());
+
+        let rules = BTreeMap::from([
+            (
+                "project_path".to_owned(),
+                vec!["seven30/infra".to_owned(), "seven30/web".to_owned()],
+            ),
+            ("ref_protected".to_owned(), vec!["true".to_owned()]),
+            ("project_id".to_owned(), vec!["42".to_owned()]),
+        ]);
+
+        // All keys matching with bool true and integer 42 passes.
+        let ok_bool = serde_json::json!({
+            "sub": "project_path:seven30/infra:ref_type:branch:ref:main",
+            "project_path": "seven30/infra",
+            "ref_protected": true,
+            "project_id": 42,
+        });
+        assert!(check_bound_claims(&rules, &ok_bool).is_ok());
+
+        // String "true" and second allowlist entry also match.
+        let ok_str = serde_json::json!({
+            "project_path": "seven30/web",
+            "ref_protected": "true",
+            "project_id": "42",
+        });
+        assert!(check_bound_claims(&rules, &ok_str).is_ok());
+
+        // Missing claim is rejected with Forbidden.
+        let missing = serde_json::json!({
+            "project_path": "seven30/infra",
+            "project_id": 42,
+        });
+        assert!(matches!(
+            check_bound_claims(&rules, &missing),
+            Err(JwtError::Forbidden(_))
+        ));
+
+        // Mismatched claim is rejected with Forbidden.
+        let mismatched = serde_json::json!({
+            "project_path": "seven30/other",
+            "ref_protected": true,
+            "project_id": 42,
+        });
+        assert!(matches!(
+            check_bound_claims(&rules, &mismatched),
+            Err(JwtError::Forbidden(_))
+        ));
+
+        // Bool false does not match "true".
+        let false_bool = serde_json::json!({
+            "project_path": "seven30/infra",
+            "ref_protected": false,
+            "project_id": 42,
+        });
+        assert!(matches!(
+            check_bound_claims(&rules, &false_bool),
+            Err(JwtError::Forbidden(_))
+        ));
+
+        // Arrays, objects, null, and floats are rejected.
+        for bad_val in [
+            serde_json::json!(["seven30/infra"]),
+            serde_json::json!({"path": "seven30/infra"}),
+            serde_json::Value::Null,
+            serde_json::json!(42.5),
+        ] {
+            let single =
+                BTreeMap::from([("project_path".to_owned(), vec!["seven30/infra".to_owned()])]);
+            let claims = serde_json::json!({ "project_path": bad_val });
+            assert!(
+                matches!(
+                    check_bound_claims(&single, &claims),
+                    Err(JwtError::Forbidden(_))
+                ),
+                "expected {bad_val} to be rejected"
+            );
+        }
+
+        // One matching and one mismatching key fails closed.
+        let partial_rules = BTreeMap::from([
+            ("a".to_owned(), vec!["yes".to_owned()]),
+            ("b".to_owned(), vec!["yes".to_owned()]),
+        ]);
+        assert!(matches!(
+            check_bound_claims(&partial_rules, &serde_json::json!({"a": "yes", "b": "no"})),
+            Err(JwtError::Forbidden(_))
+        ));
+
+        // Bool false matches "false" canonically.
+        let false_rule = BTreeMap::from([("ref_protected".to_owned(), vec!["false".to_owned()])]);
+        assert!(
+            check_bound_claims(&false_rule, &serde_json::json!({"ref_protected": false})).is_ok()
+        );
     }
 }

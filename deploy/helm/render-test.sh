@@ -488,6 +488,19 @@ else
         failures=$((failures + 1))
     fi
 fi
+if ! jwt_config=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-json 'config.api.jwtIssuers=[{"issuer":"https://gitlab.example.test","audience":"turmeric","kind":"workload","orgs":["seven30"],"defaultRole":"admin","defaultScopes":["projects:read","projects:write"],"boundClaims":{"project_path":["seven30/infra"],"ref_protected":["true"]}}]' \
+    --show-only templates/configmap.yaml); then
+    printf '%s\n' 'FAIL: rendering jwtIssuers with boundClaims' >&2
+    failures=$((failures + 1))
+else
+    for expected in '[[api.jwt_issuers]]' '[api.jwt_issuers.bound_claims]' '"project_path" = ["seven30/infra"]' '"ref_protected" = ["true"]'; do
+        if ! printf '%s\n' "$jwt_config" | grep -F -q "$expected"; then
+            printf '%s\n' "FAIL: jwtIssuers config missing $expected" >&2
+            failures=$((failures + 1))
+        fi
+    done
+fi
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi
