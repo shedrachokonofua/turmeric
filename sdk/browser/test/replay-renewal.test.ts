@@ -23,6 +23,7 @@ test("renewal uses the chunk session and preserves its identity", async () => {
   await delivery.append({ type: 2, timestamp: Date.now(), data: {} });
   await delivery.flush();
   expect(calls).toEqual(["recorded-session", "recorded-session"]);
-  expect(bodies[0]).toBe(bodies[1]);
+  const [first, second] = bodies.map((body) => JSON.parse(body));
+  expect(second).toEqual({ ...first, sent_at: expect.any(String) });
   expect(await outbox.pending()).toEqual([]);
 });

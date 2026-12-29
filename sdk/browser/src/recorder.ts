@@ -1,11 +1,13 @@
 import { record } from "rrweb";
 import { createReplayDelivery } from "./replay-delivery.ts";
-import { openReplayOutbox, type ReplayEvent } from "./replay-outbox.ts";
+import { openReplayOutbox, type ReplayEvent, type ReplayChunkLoss } from "./replay-outbox.ts";
 import type { Tokens } from "./token.ts";
 import type { FetchLike, ScheduleRetry } from "./transport.ts";
 
 export interface CanvasRegion { x: number; y: number; width: number; height: number }
 export interface RecorderOptions {
+  chunkIntervalMs?: number;
+  onChunkLost?: (loss: ReplayChunkLoss) => void;
   partition: string;
   tokens: Tokens;
   ingestUrl: string;
@@ -124,12 +126,12 @@ export function maskText(text: string, element: Element | null, all: boolean): s
 }
 
 export async function installRecorder(opts: RecorderOptions): Promise<Recorder | undefined> {
-  const outbox = await openReplayOutbox(opts.partition);
+  const outbox = await openReplayOutbox(opts.partition, undefined, undefined, { onChunkLost: opts.onChunkLost });
   if (!opts.active() || !opts.sampled()) return;
   const delivery = createReplayDelivery({ ...opts, outbox });
   let id = opts.session();
   await delivery.beginSession(id);
-  if (!opts.active()) return;
+  if (!opts.active()) { await delivery.stop(); return; }
   let stopped = false;
   let stopRecord: (() => void) | undefined;
   let canvasTimer: number | NodeJS.Timeout | undefined;
@@ -172,7 +174,7 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
     },
     flush: () => delivery.flush(),
     finalHandoff: () => delivery.finalHandoff(),
-    stop() { stopped = true; epoch++; stopRecord?.(); maskCache.disconnect(); clearInterval(canvasTimer); void delivery.flush(); },
+    stop() { stopped = true; epoch++; stopRecord?.(); maskCache.disconnect(); clearInterval(canvasTimer); void delivery.stop(); },
   };
   start();
   // Never enable rrweb's raw canvas hooks: only sanitized bitmap frames enter

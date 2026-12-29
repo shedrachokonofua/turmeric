@@ -315,6 +315,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
         const install = exportOf<(options: RecorderOptions) => Promise<Recorder | undefined>>(loaded, "installRecorder");
         if (!install) throw new Error("recorder did not install");
         recorder = await install({
+          onChunkLost: loss => capture.enqueue("$replay_chunk_lost", loss, { touchSession: false }),
           partition: destinationOf(opts.ingestUrl, opts.token), tokens, ingestUrl: opts.ingestUrl,
           origin: opts.origin, fetch: opts.fetch, sendBeacon: opts.sendBeacon, schedule: opts.schedule,
           session: () => observeSession(sessionId(false)),
