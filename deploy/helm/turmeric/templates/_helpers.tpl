@@ -48,6 +48,7 @@
 # TURMERIC_NATS_URL from the aether-owned Secret.
 url = {{ $fallback | toJson }}
 stream_replicas = {{ .Values.turmeric.nats.streamReplicas }}
+max_bytes = {{ .Values.turmeric.nats.maxBytes | int }}
 
 [clickhouse]
 url = {{ required "config.clickhouse.url is required" .Values.config.clickhouse.url | toJson }}

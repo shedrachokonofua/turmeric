@@ -663,6 +663,7 @@ fn stream_settings(config: &Config) -> turmeric_ingest::stream::StreamSettings {
         replicas: config.nats.stream_replicas,
         duplicate_window: Duration::from_secs(config.nats.duplicate_window_secs),
         max_age: Duration::from_secs(config.nats.max_age_secs),
+        max_bytes: config.nats.max_bytes,
     }
 }
 

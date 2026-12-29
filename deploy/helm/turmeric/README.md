@@ -78,6 +78,18 @@ back to `in-chart` when the in-chart service is the broker again. If the old
 broker requires credentials, the nonsecret fallback cannot carry them; stop
 those old replicas before the cutover.
 
+### Ingest stream size limit
+
+`turmeric.nats.maxBytes` (default `3221225472`, 3 GiB) is the byte limit of
+each `TURMERIC_INGEST` stream copy. At the limit NATS removes the oldest
+batches and keeps accepting new ones, even if no consumer processed them yet.
+NATS reserves `maxBytes` times `turmeric.nats.streamReplicas` bytes. Each NATS
+server that holds a copy needs `maxBytes` of free JetStream storage. Each role
+refuses to start if the product is 12 GiB (the account quota) or more. Keep
+`maxBytes` above one day of ingest traffic. See `docs/spec.md`, "NATS
+JetStream", for the reason and the other risks. `TURMERIC_NATS_MAX_BYTES`
+overrides the rendered value.
+
 ### NATS TLS / mTLS client certificates
 
 Set `turmeric.nats.tls.secrets.ingest`, `.worker`, and `.api` to per-role

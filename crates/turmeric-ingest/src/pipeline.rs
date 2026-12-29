@@ -488,8 +488,10 @@ async fn stored_on_subject(
 ) -> anyhow::Result<bool> {
     match stream.get_raw_message(sequence).await {
         Ok(stored) => Ok(stored.subject.as_str() == subject && carries(&stored, id)),
-        // The message that held the id is gone; its window entry is on its way
-        // out, so a scoped publish cannot duplicate a stored channel.
+        // The message that held the id is gone, so the channel is not stored
+        // under it. Age removes a message, and so does the stream's byte limit,
+        // which can leave the window entry live: see the dedupe risk under
+        // "NATS JetStream" in docs/spec.md.
         Err(error)
             if error.kind()
                 == async_nats::jetstream::stream::RawMessageErrorKind::NoMessageFound =>

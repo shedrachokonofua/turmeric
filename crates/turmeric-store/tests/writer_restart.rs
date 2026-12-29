@@ -255,6 +255,7 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
             replicas: 1,
             duplicate_window: Duration::from_secs(86_400),
             max_age: Duration::from_secs(259_200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await
@@ -441,6 +442,7 @@ async fn a_recreated_stream_is_stored_under_its_own_generation() {
         replicas: 1,
         duplicate_window: Duration::from_secs(86_400),
         max_age: Duration::from_secs(259_200),
+        max_bytes: 3_221_225_472,
     };
     stream::ensure_stream(&js, &settings)
         .await

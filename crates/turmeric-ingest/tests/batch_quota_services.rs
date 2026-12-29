@@ -40,6 +40,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
             replicas: 1,
             duplicate_window: std::time::Duration::from_secs(86400),
             max_age: std::time::Duration::from_secs(259200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await
@@ -533,6 +534,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             replicas: 1,
             duplicate_window: std::time::Duration::from_secs(86400),
             max_age: std::time::Duration::from_secs(259200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await
@@ -941,6 +943,7 @@ async fn a_lost_later_ack_cannot_unstore_an_acknowledged_channel() {
             replicas: 1,
             duplicate_window: std::time::Duration::from_secs(86400),
             max_age: std::time::Duration::from_secs(259200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await
@@ -1133,6 +1136,7 @@ async fn a_grown_retry_leaves_the_scoped_id_to_the_fitting_delivery() {
             replicas: 1,
             duplicate_window: std::time::Duration::from_secs(86400),
             max_age: std::time::Duration::from_secs(259200),
+            max_bytes: 3_221_225_472,
         },
     )
     .await

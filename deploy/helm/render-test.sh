@@ -166,6 +166,7 @@ function document(doc,    kind,name,role,config,spec,security) {
         check(config ~ /\n    asset_min_bytes = 256\n/, "replay asset threshold")
         check(config !~ /(replay_keks|active_kid|TURMERIC_REPLAY)/, "replay KEKs omitted from TOML")
         check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
+        check(config ~ /\n    max_bytes = 3221225472\n/, "stream max_bytes is an integer")
         check(config ~ /\n    url = "nats:\/\/test-nats:4222"\n/, "nonsecret in-chart NATS fallback")
         check(config !~ /@/, "no NATS userinfo in TOML")
         check(config !~ /tls:\/\//, "no TLS NATS URL in TOML")
