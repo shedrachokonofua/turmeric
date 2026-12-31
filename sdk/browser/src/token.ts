@@ -58,6 +58,7 @@ export function createTokens(opts: TokenOptions): Tokens {
   let explicitSession = false;
   let generation = 0;
   let failures = 0;
+  let last: Response | 0 = 0;
 
   function cachedFor(id: string): string | null {
     if (!opts.renewUrl && !initial) return opts.initial;
@@ -103,9 +104,10 @@ export function createTokens(opts: TokenOptions): Tokens {
   }
 
   async function request(id: string): Promise<string | null> {
+    last = 0;
     try {
-      const response = await fetchFn(opts.renewUrl!, {
-        method: "POST", credentials: "same-origin",
+      const response = last = await fetchFn(opts.renewUrl!, {
+        method: "POST", credentials: "same-origin", redirect: "manual",
         headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: id }),
       });
       if (!response.ok) return null;
@@ -136,7 +138,7 @@ export function createTokens(opts: TokenOptions): Tokens {
 
   if (initial && initial.exp * 1000 > clock()) cache.set(initial.session_id, { token: opts.initial, claims: initial });
   if (current) activate(current);
-  return {
+  const tokens: Tokens = {
     current: () => current,
     setSession(id) {
       explicitSession = true;
@@ -149,8 +151,11 @@ export function createTokens(opts: TokenOptions): Tokens {
       return token === null ? renew(id) : Promise.resolve(token);
     },
     invalidate(id) {
+      if (!opts.renewUrl) return;
       cache.delete(id);
       if (current === id) generation++;
     },
   };
+  Reflect.set(tokens, Symbol.for("turmeric.r"), () => last);
+  return tokens;
 }

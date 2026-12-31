@@ -11,17 +11,19 @@ const event = { type: 2, timestamp: 1790000000000, data: { text: "hello" } };
 const resent = (chunk: ReplayChunk) => ({ ...chunk, sent_at: expect.any(String) });
 
 test("503 after write retries the same chunk; reload sequence never reuses it", async () => {
+  let time = Date.now();
   const factory = new IDBFactory();
-  const outbox = await openReplayOutbox("project", factory);
+  const outbox = await openReplayOutbox("project", factory, undefined, { now: () => time });
   const posts: ReplayChunk[] = [];
-  const retries: Array<() => Promise<void>> = [];
+  const retries: Array<{ run: () => Promise<void>; delay: number }> = [];
   const delivery = createReplayDelivery({
     outbox,
+    now: () => time,
     tokens: createTokens({ initial: "legacy" }),
     ingestUrl: "https://ingest.test",
     worker: () => null,
-    schedule: (run) => {
-      retries.push(run);
+    schedule: (run, delay) => {
+      retries.push({ run, delay });
     },
     fetch: async (_url, init) => {
       const json =
@@ -37,12 +39,13 @@ test("503 after write retries the same chunk; reload sequence never reuses it", 
   await delivery.beginSession("s");
   await delivery.append(event);
   await delivery.flush();
-  expect((await outbox.pending())[0]!.attempt).toBe(2);
-  await retries[0]!();
+  expect((await outbox.pending(time))[0]!.attempt).toBe(2);
+  time += retries[0]!.delay;
+  await retries[0]!.run();
   expect(posts[0]!.seq).toBe(0);
   expect(posts[1]!.chunk_id).toBe(posts[0]!.chunk_id);
   expect(posts[1]!.seq).toBe(0);
-  expect(await outbox.pending()).toEqual([]);
+  expect(await outbox.pending(time)).toEqual([]);
   expect(await (await openReplayOutbox("project", factory)).allocate("s")).toBe(1);
 });
 
@@ -87,7 +90,7 @@ test("final handoff is synchronous, shares quota, and beacon is not acknowledgem
   expect(budget.reserve(KEEPALIVE_BUDGET_BYTES)).toBeNull();
 });
 
-test("destination isolation, byte eviction and expiry do not reset session watermarks", async () => {
+test("destination isolation, admission control and expiry do not reset session watermarks", async () => {
   const factory = new IDBFactory();
   const events = await openOutbox(factory);
   await events.save({
@@ -109,18 +112,29 @@ test("destination isolation, byte eviction and expiry do not reset session water
     events: [event],
   };
   expect(await a.allocate("s")).toBe(0);
-  await a.save({ chunk, attempt: 1, createdAt: Date.now() });
+  await a.save({ chunk, attempt: 1, createdAt: Date.now(), sendState: "not_sent" });
   expect(await b.pending()).toEqual([]);
-  await a.save({
-    chunk: { ...chunk, chunk_id: "oversize", events: [{ ...event, data: "x".repeat(2000) }] },
-    attempt: 1,
-    createdAt: Date.now(),
-  });
-  expect(await a.pending()).toEqual([]);
+  // Oversize open chunk is refused by admission control without removing the committed row.
+  const oversize = { ...chunk, chunk_id: "oversize", events: [{ ...event, data: "x".repeat(2000) }] };
+  expect(
+    await a.createOpen({
+      key: JSON.stringify(["a", "oversize"]),
+      partition: "a",
+      chunk: oversize,
+      bytes: 2200,
+      createdAt: Date.now(),
+      ownerId: "A",
+      epoch: 1,
+      claimedBy: null,
+      heartbeatAt: Date.now(),
+      sendState: "not_sent",
+    }),
+  ).toBe(false);
+  expect((await a.pending()).map((e) => e.chunk.chunk_id)).toEqual(["one"]);
   expect(await a.allocate("s")).toBe(1);
   expect((await events.pending()).map((batch) => batch.batch_id)).toEqual(["event-batch"]);
-  await a.save({ chunk: { ...chunk, chunk_id: "expired" }, attempt: 1, createdAt: Date.now() - 86_400_001 });
-  expect(await a.pending()).toEqual([]);
+  await a.save({ chunk: { ...chunk, chunk_id: "expired" }, attempt: 1, createdAt: Date.now() - 86_400_001, sendState: "not_sent" });
+  expect((await a.pending()).map((e) => e.chunk.chunk_id)).toEqual(["one"]);
   expect(await a.allocate("s")).toBe(2);
 });
 
@@ -217,12 +231,14 @@ test("another instance cannot send a mutable chunk under its eventual retry iden
 });
 
 test("capture rollover and flush persist without bypassing scheduled retry backoff", async () => {
-  const outbox = await openReplayOutbox("p", new IDBFactory());
+  let time = Date.now();
+  const outbox = await openReplayOutbox("p", new IDBFactory(), undefined, { now: () => time });
   const scheduled = Promise.withResolvers<void>();
   const retries: Array<{ run: () => Promise<void>; delay: number }> = [];
   const posts: ReplayChunk[] = [];
   const delivery = createReplayDelivery({
     outbox,
+    now: () => time,
     tokens: createTokens({ initial: "legacy" }),
     ingestUrl: "https://ingest.test",
     maxRawBytes: 2048,
@@ -248,20 +264,23 @@ test("capture rollover and flush persist without bypassing scheduled retry backo
   await delivery.append({ ...event, data: "a".repeat(500) });
   await delivery.append({ ...event, data: "b".repeat(500) });
   await scheduled.promise;
-  // flush waits for any first attempt still settling, then must honor backoff.
+  // Two different chunks failing in a row pause the whole destination; flush honors backoff.
   await delivery.flush();
   for (let i = 0; i < 4; i++) await delivery.append({ ...event, data: String(i).repeat(500) });
   await delivery.flush();
-  expect(posts).toHaveLength(1);
-  expect(retries.map((retry) => retry.delay)).toEqual([750]);
-  expect((await outbox.pending()).map((entry) => entry.chunk.seq)).toEqual([0, 1, 2, 3, 4, 5]);
-  await retries[0]!.run();
   expect(posts).toHaveLength(2);
-  expect(posts[1]!.chunk_id).toBe(posts[0]!.chunk_id);
-  expect(posts[1]!.seq).toBe(0);
-  expect(retries.map((retry) => retry.delay)).toEqual([750, 1500]);
+  expect(posts.map((p) => p.seq)).toEqual([0, 1]);
+  expect((await outbox.pending(time)).map((entry) => entry.chunk.seq)).toEqual([0, 1, 2, 3, 4, 5]);
+  // Calling flush again before backoff ends sends nothing.
   await delivery.flush();
   expect(posts).toHaveLength(2);
+  time += retries[0]!.delay;
+  await retries[0]!.run();
+  expect(posts.length).toBeGreaterThanOrEqual(3);
+  expect(posts[2]!.chunk_id).toBe(posts[0]!.chunk_id);
+  expect(posts[2]!.seq).toBe(0);
+  await delivery.flush();
+  expect(posts.length).toBe(3);
 });
 
 test("large gzippable FullSnapshot (>512 KiB uncompressed) is uploaded with contiguous seqs", async () => {
@@ -533,14 +552,14 @@ for (const status of [400, 409, 413, 401, 410])
       schedule: (_, delay) => retries.push(delay),
       fetch: async () => {
         calls++;
-        return Response.json({ error: "expired" }, { status });
+        return Response.json({ error: status === 401 ? "bad_signature" : "rejected" }, { status });
       },
     });
     await delivery.beginSession("s");
     await delivery.append({ ...event, data: "SECRET_USER_TEXT" });
     await delivery.flush();
     await delivery.flush();
-    expect(calls).toBe(status === 401 ? 2 : 1);
+    expect(calls).toBe(1);
     expect(await box.pending()).toEqual([]);
     expect(retries).toEqual([]);
     expect(losses).toEqual(status === 410 ? [] : [{ session_id: "s", seq: 0, reason: `http_${status}` }]);
@@ -548,6 +567,33 @@ for (const status of [400, 409, 413, 401, 410])
     else expect(await box.allocate("s")).toBeNull();
     await delivery.stop();
   });
+
+test("repeated renewable 401 expired keeps chunk and blocks instead of discarding", async () => {
+  const losses: unknown[] = [];
+  const retries: number[] = [];
+  const box = await openReplayOutbox("p", new IDBFactory(), undefined, {
+    onChunkLost: (l) => losses.push(l),
+  });
+  let calls = 0;
+  const delivery = createReplayDelivery({
+    ...defaults,
+    outbox: box,
+    tokens: { ...defaults.tokens, forSession: async () => "token", invalidate() {} },
+    schedule: (_, delay) => retries.push(delay),
+    fetch: async () => {
+      calls++;
+      return Response.json({ error: "expired" }, { status: 401 });
+    },
+  });
+  await delivery.beginSession("s");
+  await delivery.append(event);
+  await delivery.flush();
+  expect(calls).toBe(2);
+  expect(await box.pending()).toHaveLength(1);
+  expect(losses).toEqual([]);
+  expect(retries.length).toBeGreaterThanOrEqual(1);
+  await delivery.stop();
+});
 
 test("small plain JSON without compression", async () => {
   const losses: unknown[] = [];
@@ -583,10 +629,10 @@ for (const status of ["beacon", 200, 503] as const)
       beacons: Blob[] = [];
     const response = Promise.withResolvers<void>(),
       removed = Promise.withResolvers<void>();
-    const remove = box.remove;
+    const acknowledge = box.acknowledge;
     let count = 0;
-    box.remove = async (id) => {
-      await remove(id);
+    box.acknowledge = async (id, token) => {
+      await acknowledge(id, token);
       if (++count === 2) removed.resolve();
     };
     const d = createReplayDelivery({

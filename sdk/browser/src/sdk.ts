@@ -1,1 +1,1 @@
-export const SDK_INFO = { name: "@turmeric/browser", version: "0.1.0" } as const;
+export const SDK_INFO = { name: "@turmeric/browser", version: "0.2.0" } as const;

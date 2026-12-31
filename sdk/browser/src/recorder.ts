@@ -8,6 +8,8 @@ export interface CanvasRegion { x: number; y: number; width: number; height: num
 export interface RecorderOptions {
   chunkIntervalMs?: number;
   onChunkLost?: (loss: ReplayChunkLoss) => void;
+  onChunkUnsettled?: (unsettled: ReplayChunkLoss) => void;
+  onBlocked?: (blocked: { reason: "queue_full" }) => void;
   partition: string;
   tokens: Tokens;
   ingestUrl: string;
@@ -126,19 +128,41 @@ export function maskText(text: string, element: Element | null, all: boolean): s
 }
 
 export async function installRecorder(opts: RecorderOptions): Promise<Recorder | undefined> {
-  const outbox = await openReplayOutbox(opts.partition, undefined, undefined, { onChunkLost: opts.onChunkLost });
+  const outbox = await openReplayOutbox(opts.partition, undefined, undefined, {
+    onChunkLost: opts.onChunkLost,
+    onChunkUnsettled: opts.onChunkUnsettled,
+  });
   if (!opts.active() || !opts.sampled()) return;
-  const delivery = createReplayDelivery({ ...opts, outbox });
-  let id = opts.session();
-  await delivery.beginSession(id);
-  if (!opts.active()) { await delivery.stop(); return; }
   let stopped = false;
+  let pausedForQueue = false;
   let stopRecord: (() => void) | undefined;
   let canvasTimer: number | NodeJS.Timeout | undefined;
   const maskCache = createMaskCache(opts.maskAllText);
   let epoch = 0;
+  let id = opts.session();
+  const delivery = createReplayDelivery({
+    ...opts,
+    outbox,
+    onBlocked: (blocked) => {
+      pausedForQueue = true;
+      epoch++;
+      stopRecord?.();
+      stopRecord = undefined;
+      opts.onBlocked?.(blocked);
+    },
+    onResume: () => {
+      if (!pausedForQueue || stopped || !opts.active() || !opts.sampled()) return;
+      pausedForQueue = false;
+      epoch++;
+      stopRecord?.();
+      stopRecord = undefined;
+      start();
+    },
+  });
+  await delivery.beginSession(id);
+  if (!opts.active()) { await delivery.stop(); return; }
   function emit(event: ReplayEvent, sourceEpoch = epoch) {
-    if (stopped || !opts.active() || sourceEpoch !== epoch) return;
+    if (stopped || pausedForQueue || !opts.active() || sourceEpoch !== epoch) return;
     const next = opts.session();
     if (next !== id) { controller.session(next); return; }
     if (event.type === 3 && opts.shouldRecord && !opts.shouldRecord()) return;
@@ -169,7 +193,7 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
       stopRecord?.();
       stopRecord = undefined;
       void delivery.beginSession(id).then(() => {
-        if (!stopped && opts.active() && pendingEpoch === epoch && opts.sampled()) start();
+        if (!stopped && !pausedForQueue && opts.active() && pendingEpoch === epoch && opts.sampled()) start();
       });
     },
     flush: () => delivery.flush(),
