@@ -47,34 +47,18 @@ export interface TokenOptions {
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-export type RenewalOutcome =
-  | { kind: "ok"; token: string }
-  | { kind: "blocked"; status: number }
-  | { kind: "retry"; status?: number };
-
-const outcomeRenewers = new WeakMap<Tokens, (sessionId: string) => Promise<RenewalOutcome>>();
-
-/** Requests a token with renewal classification without changing the Tokens interface. */
-export async function requestToken(tokens: Tokens, sessionId: string): Promise<RenewalOutcome> {
-  const cached = tokens.cachedFor(sessionId);
-  if (cached !== null) return { kind: "ok", token: cached };
-  const renew = outcomeRenewers.get(tokens);
-  if (renew) return renew(sessionId);
-  const token = await tokens.forSession(sessionId).catch(() => null);
-  return token === null ? { kind: "retry" } : { kind: "ok", token };
-}
-
 export function createTokens(opts: TokenOptions): Tokens {
   const clock = opts.clock ?? Date.now;
   const schedule = opts.schedule ?? ((run, ms) => { setTimeout(() => void run(), ms); });
   const fetchFn = opts.fetch ?? ((url, init) => fetch(url, init));
   const cache = new Map<string, { token: string; claims: TokenClaims }>();
-  const pending = new Map<string, Promise<RenewalOutcome>>();
+  const pending = new Map<string, Promise<string | null>>();
   const initial = decodeClaims(opts.initial);
   let current = initial?.session_id ?? null;
   let explicitSession = false;
   let generation = 0;
   let failures = 0;
+  let last: Response | 0 = 0;
 
   function cachedFor(id: string): string | null {
     if (!opts.renewUrl && !initial) return opts.initial;
@@ -102,7 +86,7 @@ export function createTokens(opts: TokenOptions): Tokens {
     schedule(async () => {
       if (ticket !== generation || current !== id) return;
       const renewed = await renew(id);
-      if (renewed.kind !== "ok" && ticket === generation && current === id) {
+      if (!renewed && ticket === generation && current === id) {
         arm(id, Math.min(60_000, 1000 * 2 ** Math.min(failures++, 6)));
       }
     }, clamped);
@@ -119,31 +103,17 @@ export function createTokens(opts: TokenOptions): Tokens {
     }
   }
 
-  async function request(id: string): Promise<RenewalOutcome> {
+  async function request(id: string): Promise<string | null> {
+    last = 0;
     try {
-      const response = await fetchFn(opts.renewUrl!, {
-        method: "POST",
-        credentials: "same-origin",
-        redirect: "manual",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: id }),
+      const response = last = await fetchFn(opts.renewUrl!, {
+        method: "POST", credentials: "same-origin", redirect: "manual",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: id }),
       });
-      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-        return { kind: "blocked", status: response.status };
-      }
-      if (response.status === 401 || response.status === 403) {
-        return { kind: "blocked", status: response.status };
-      }
-      if (!response.ok) return { kind: "retry", status: response.status };
-      const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-      if (contentType.includes("text/html") || contentType.includes("application/xhtml")) {
-        return { kind: "blocked", status: response.status };
-      }
-      const body = await response.json().catch(() => null);
-      const claims = body && typeof body.token === "string" ? decodeClaims(body.token) : null;
-      if (!claims || claims.session_id !== id || body.session_id !== id || body.exp !== claims.exp || claims.exp * 1000 <= clock()) {
-        return { kind: "blocked", status: response.status };
-      }
+      if (!response.ok) return null;
+      const body = await response.json();
+      const claims = typeof body.token === "string" ? decodeClaims(body.token) : null;
+      if (!claims || claims.session_id !== id || body.session_id !== id || body.exp !== claims.exp || claims.exp * 1000 <= clock()) return null;
       cache.delete(id);
       cache.set(id, { token: body.token, claims });
       for (const [session, entry] of cache) {
@@ -151,14 +121,14 @@ export function createTokens(opts: TokenOptions): Tokens {
       }
       while (cache.size > 4) cache.delete(cache.keys().next().value!);
       if (current === id) activate(id);
-      return { kind: "ok", token: body.token };
+      return body.token;
     } catch {
-      return { kind: "retry" };
+      return null;
     }
   }
 
-  function renew(id: string): Promise<RenewalOutcome> {
-    if (!opts.renewUrl) return Promise.resolve({ kind: "retry" });
+  function renew(id: string): Promise<string | null> {
+    if (!opts.renewUrl) return Promise.resolve(null);
     const existing = pending.get(id);
     if (existing) return existing;
     const promise = request(id).finally(() => { pending.delete(id); });
@@ -178,17 +148,13 @@ export function createTokens(opts: TokenOptions): Tokens {
     forSession(id) {
       if (!explicitSession && current !== id) activate(id);
       const token = cachedFor(id);
-      return token === null ? renew(id).then((outcome) => (outcome.kind === "ok" ? outcome.token : null)) : Promise.resolve(token);
+      return token === null ? renew(id) : Promise.resolve(token);
     },
     invalidate(id) {
       cache.delete(id);
       if (current === id) generation++;
     },
   };
-  outcomeRenewers.set(tokens, (id) => {
-    if (!explicitSession && current !== id) activate(id);
-    const token = cachedFor(id);
-    return token === null ? renew(id) : Promise.resolve({ kind: "ok", token });
-  });
+  Reflect.set(tokens, Symbol.for("turmeric.r"), () => last);
   return tokens;
 }

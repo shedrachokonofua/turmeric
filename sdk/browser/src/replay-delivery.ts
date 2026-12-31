@@ -3,7 +3,24 @@ import { uuidv7 } from "./identity.ts";
 import { replayCompressionWorker } from "./load.ts";
 import { sharedHandoffBudget, type HandoffBudget } from "./handoff.ts";
 import { backoffDelay, type FetchLike, type ScheduleRetry } from "./transport.ts";
-import { requestToken, type Tokens } from "./token.ts";
+import type { Tokens } from "./token.ts";
+
+export type RenewalOutcome = { kind: "ok"; token: string } | { kind: "blocked" } | { kind: "retry" };
+
+/** Classifies renewal outcome lazily without expanding the startup bundle or Tokens interface. */
+export async function requestToken(tokens: Tokens, sessionId: string): Promise<RenewalOutcome> {
+  const cached = tokens.cachedFor(sessionId);
+  if (cached !== null) return { kind: "ok", token: cached };
+  const token = await tokens.forSession(sessionId).catch(() => null);
+  if (token !== null) return { kind: "ok", token };
+  const readLast = Reflect.get(tokens, Symbol.for("turmeric.r"));
+  const res: Response | 0 = typeof readLast === "function" ? readLast() : 0;
+  if (!res) return { kind: "retry" };
+  const s = res.status;
+  return res.ok || res.type === "opaqueredirect" || (s >= 300 && s < 400) || s === 401 || s === 403
+    ? { kind: "blocked" }
+    : { kind: "retry" };
+}
 import type {
   OpenReplayRecord,
   PendingReplay,

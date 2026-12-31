@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
-import { createReplayDelivery } from "../src/replay-delivery.ts";
+import { createReplayDelivery, requestToken } from "../src/replay-delivery.ts";
 import {
   openReplayOutbox,
   REPLAY_BUDGET_BYTES,
@@ -10,7 +10,7 @@ import {
   type SyncMarkStore,
 } from "../src/replay-outbox.ts";
 import { createHandoffBudget } from "../src/handoff.ts";
-import { createTokens, requestToken, type Tokens } from "../src/token.ts";
+import { createTokens, type Tokens } from "../src/token.ts";
 import { createCapture } from "../src/capture.ts";
 import { SDK_INFO } from "../src/sdk.ts";
 
