@@ -20,6 +20,7 @@ for (const [id, source] of [["replay-gzip", "src/replay-gzip-worker.ts"], ["reco
         contents: `export const ASSET_MANIFEST: Record<string, string> = ${JSON.stringify(assets)};`, loader: "ts",
       }));
       build.onResolve({ filter: /^\.\/load\.ts$/ }, () => ({ path: join(process.cwd(), "src/load.classic.ts") }));
+      build.onResolve({ filter: /^\.\/replay-worker\.ts$/ }, () => ({ path: join(process.cwd(), "src/replay-worker.classic.ts") }));
     } }],
   });
   assets[id] = await publish(result);
