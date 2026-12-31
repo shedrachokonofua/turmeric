@@ -1,6 +1,6 @@
 import { MAX_AGE_MS } from "./outbox.ts";
 import { uuidv7 } from "./identity.ts";
-import { replayCompressionWorker } from "./load.ts";
+import { replayCompressionWorker } from "./replay-worker.ts";
 import { sharedHandoffBudget, type HandoffBudget } from "./handoff.ts";
 import { backoffDelay, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Tokens } from "./token.ts";
