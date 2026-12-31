@@ -543,9 +543,10 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
           if (session === session_id) {
             clearTimeout(timer);
             current = null;
+            queueFull = false;
+            blockedNeedBytes = 0;
             unlock();
           }
-          await notifyResumeIfFree();
           continue;
         }
         if (outcome.kind === "ok") {
@@ -715,12 +716,22 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         const candidateBytes = encoder.encode(JSON.stringify(candidateChunk)).length;
         // Admission control BEFORE allocating a sequence number.
         let admitted = await box.reserveBudget(provisionalId, candidateBytes, session, now());
-        if (!admitted) {
+        if (admitted === "full") {
           await box.pending(now());
           await box.listOpen(now());
           admitted = await box.reserveBudget(provisionalId, candidateBytes, session, now());
         }
-        if (!admitted) {
+        if (admitted === "shredded" || admitted === "acked") {
+          if (admitted === "shredded") {
+            clearTimeout(timer);
+            current = null;
+            queueFull = false;
+            blockedNeedBytes = 0;
+            unlock();
+          }
+          return;
+        }
+        if (admitted !== "ok") {
           if (current) {
             await seal();
           }

@@ -88,6 +88,7 @@ interface Claim {
   // Only recovery inside the departed owner's exclusive lock may replace a claim.
   lockedOwner?: string;
 }
+export type ReserveBudgetResult = "ok" | "full" | "shredded" | "acked";
 export type ClaimSealedResult =
   | { ok: true; entry: PendingReplay; sendState: ReplaySendState }
   | { ok: false; reason: "gone" | "expired" | "claim_lost" | "shredded" | "acked" | "blocked" };
@@ -118,7 +119,7 @@ export interface ReplayOutbox {
   listOpen(now?: number): Promise<OpenReplayRecord[]>;
   claimOpen(id: string, token: string, opts?: Claim): Promise<OpenReplayRecord | null>;
   completeOpen(row: OpenReplayRecord, token: string): Promise<void>;
-  reserveBudget(chunkId: string, bytes: number, sessionId?: string, now?: number): Promise<boolean>;
+  reserveBudget(chunkId: string, bytes: number, sessionId?: string, now?: number): Promise<ReserveBudgetResult>;
   releaseBudget(chunkId: string): Promise<void>;
   totalBytes(now?: number): Promise<number>;
   markSendingSync(chunkId: string): boolean;
@@ -382,14 +383,19 @@ export async function openReplayOutbox(
     });
   }
 
-  async function reserveBudget(chunkId: string, bytes: number, sessionId?: string, now = clock()): Promise<boolean> {
+  async function reserveBudget(
+    chunkId: string,
+    bytes: number,
+    sessionId?: string,
+    now = clock(),
+  ): Promise<ReserveBudgetResult> {
     // Read budget version BEFORE openRows so a concurrent commit+release on
     // another tab forces a re-read instead of leaving a cross-DB blind spot.
     for (let attempt = 0; attempt < 8; attempt++) {
       const versionRec = await read<SessionValue>(sealed, budgetKey, true);
       const observedVersion = isBudgetRecord(versionRec) ? (versionRec.version ?? 0) : 0;
       const openRows = await rows<OpenReplayRecord>(open);
-      const result = await transaction<"ok" | "full" | "retry">(sealed, (chunks, sessions, done) => {
+      const result = await transaction<ReserveBudgetResult | "retry">(sealed, (chunks, sessions, done) => {
         const allSessionsReq = sessions.getAll();
         allSessionsReq.onsuccess = () => {
           const sessionRows = allSessionsReq.result as SessionValue[];
@@ -407,8 +413,8 @@ export async function openReplayOutbox(
             }
           }
           if ((budgetRec.version ?? 0) !== observedVersion) return done("retry");
-          if (sessionId !== undefined && shredded.has(sessionId)) return done("full");
-          if (acked.has(chunkId)) return done("full");
+          if (sessionId !== undefined && shredded.has(sessionId)) return done("shredded");
+          if (acked.has(chunkId)) return done("acked");
 
           const allChunksReq = chunks.getAll();
           allChunksReq.onsuccess = () => {
@@ -444,9 +450,9 @@ export async function openReplayOutbox(
           };
         };
       });
-      if (result !== "retry") return result === "ok";
+      if (result !== "retry") return result;
     }
-    return false;
+    return "full";
   }
 
   async function totalBytes(now = clock()): Promise<number> {
@@ -611,7 +617,7 @@ export async function openReplayOutbox(
     const { chunk } = row;
     if (row.partition !== partition || row.key !== key(chunk.chunk_id)) return false;
     if (await isAcked(chunk.chunk_id)) return false;
-    if (!(await reserveBudget(chunk.chunk_id, row.bytes, chunk.session_id))) return false;
+    if ((await reserveBudget(chunk.chunk_id, row.bytes, chunk.session_id)) !== "ok") return false;
     let committed = false;
     try {
       committed = await transaction<boolean>(open, (chunks, meta, done) => {
@@ -930,9 +936,16 @@ export async function openReplayOutbox(
       req.onsuccess = () => {
         const dest: DestState = isDestState(req.result) ? req.result : defaultDest(destKey, partition);
         if (ok) {
-          const cleared = defaultDest(destKey, partition);
-          sessions.put(cleared);
-          return done(cleared);
+          if (dest.probeToken === token || dest.probeExpiresAt <= now) {
+            dest.probeToken = null;
+            dest.probeExpiresAt = 0;
+          }
+          dest.blockedUntil = 0;
+          dest.probeAt = 0;
+          dest.nextEligibleAt = 0;
+          // Preserve dest.failures and dest.lastFailedChunkId until an upload succeeds.
+          sessions.put(dest);
+          return done(dest);
         }
         if (dest.probeToken === token || dest.probeExpiresAt <= now) {
           dest.probeToken = null;

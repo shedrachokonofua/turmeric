@@ -151,6 +151,7 @@ export function createTokens(opts: TokenOptions): Tokens {
       return token === null ? renew(id) : Promise.resolve(token);
     },
     invalidate(id) {
+      if (!opts.renewUrl) return;
       cache.delete(id);
       if (current === id) generation++;
     },

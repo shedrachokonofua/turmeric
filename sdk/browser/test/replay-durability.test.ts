@@ -1047,3 +1047,171 @@ test("lost fetch response leaves may_have_reached_ingest and resends idempotentl
   expect(unsettled).toEqual([]);
   await d.stop();
 });
+
+test("F1: 410 shredded session does not emit queue_full or trigger onResume loop", async () => {
+  const time = 1790000000000;
+  const factory = new IDBFactory();
+  const marks = makeMarkStore();
+  const blocked: Array<{ reason: string }> = [];
+  let resumes = 0;
+  const outbox = await openReplayOutbox("p", factory, undefined, { now: () => time, markStore: marks.store });
+  const d = createReplayDelivery({
+    outbox,
+    now: () => time,
+    tokens: createTokens({ initial: "legacy" }),
+    ingestUrl: "https://ingest.test",
+    worker: () => null,
+    onBlocked: (b) => blocked.push(b),
+    onResume: () => {
+      resumes++;
+      if (resumes < 20) void d.append({ ...baseEvent, data: "restart-snapshot" });
+    },
+    fetch: async () => Response.json({ error: "session_shredded" }, { status: 410 }),
+  });
+  await d.beginSession("shredded-s");
+  await d.append(baseEvent);
+  await d.flush();
+  await d.append({ ...baseEvent, data: "after-410-a" });
+  await d.append({ ...baseEvent, data: "after-410-b" });
+  await d.flush();
+  expect(blocked).toEqual([]);
+  expect(resumes).toBe(0);
+  expect(await outbox.pending(time)).toEqual([]);
+  expect(await outbox.listOpen(time)).toEqual([]);
+  await d.stop();
+});
+
+test("F2: HTML 502 without renewUrl keeps token valid for replay and core delivery and resumes within 60s", async () => {
+  let time = 1790000000000;
+  const factory = new IDBFactory();
+  const marks = makeMarkStore();
+  const retries: Array<{ run: () => Promise<void>; ms: number }> = [];
+  const validToken = makeToken("s", Math.floor(time / 1000), Math.floor(time / 1000) + 86_400);
+  const tokens = createTokens({ initial: validToken, clock: () => time, schedule: () => {} });
+  const outbox = await openReplayOutbox("p", factory, undefined, { now: () => time, markStore: marks.store });
+  let calls = 0;
+  const d = createReplayDelivery({
+    outbox,
+    now: () => time,
+    tokens,
+    ingestUrl: "https://ingest.test",
+    worker: () => null,
+    random: () => 1,
+    schedule: (run, ms) => retries.push({ run, ms }),
+    fetch: async () => {
+      calls++;
+      return calls === 1
+        ? new Response("<html>502 Bad Gateway</html>", { status: 502, headers: { "content-type": "text/html" } })
+        : new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await d.beginSession("s");
+  await d.append(baseEvent);
+  await d.flush();
+  expect(calls).toBe(1);
+  expect(tokens.cachedFor("s")).toBe(validToken);
+  expect(await tokens.forSession("s")).toBe(validToken);
+  const wake = retries.shift()!;
+  expect(wake.ms).toBeLessThanOrEqual(60_000);
+  time += wake.ms;
+  await wake.run();
+  expect(calls).toBe(2);
+  expect(tokens.cachedFor("s")).toBe(validToken);
+  expect(await outbox.pending(time)).toEqual([]);
+  await d.stop();
+});
+
+test("F3: upload backoff grows to 60s when renewal succeeds but uploads stay blocked, resets on 200", async () => {
+  let time = 1790000000000;
+  const factory = new IDBFactory();
+  const marks = makeMarkStore();
+  const retries: Array<{ run: () => Promise<void>; ms: number }> = [];
+  let allowUpload = false;
+  let uploads = 0;
+  let renewals = 0;
+  const tokens = createTokens({
+    initial: makeToken("s", Math.floor(time / 1000), Math.floor(time / 1000) + 3600),
+    renewUrl: "https://app.test/_turmeric/renew",
+    clock: () => time,
+    schedule: () => {},
+    fetch: async () => {
+      renewals++;
+      const iat = Math.floor(time / 1000);
+      return Response.json({ token: makeToken("s", iat, iat + 3600), session_id: "s", exp: iat + 3600 });
+    },
+  });
+  const outbox = await openReplayOutbox("p", factory, undefined, { now: () => time, markStore: marks.store });
+  const d = createReplayDelivery({
+    outbox,
+    now: () => time,
+    tokens,
+    ingestUrl: "https://ingest.test",
+    worker: () => null,
+    random: () => 1,
+    schedule: (run, ms) => retries.push({ run, ms }),
+    fetch: async () => {
+      uploads++;
+      if (!allowUpload) return new Response("forbidden", { status: 403, headers: { "content-type": "text/plain" } });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await d.beginSession("s");
+  await d.append(baseEvent);
+  await d.flush();
+  const delays: number[] = [];
+  const start = time;
+  while (time - start < 10 * 60 * 1000) {
+    const wake = retries.shift()!;
+    delays.push(wake.ms);
+    time += wake.ms;
+    await wake.run();
+  }
+  expect(delays.slice(0, 7)).toEqual([1000, 2000, 4000, 8000, 16000, 32000, 60000]);
+  expect(delays.every((ms) => ms <= 60_000)).toBe(true);
+  expect(uploads).toBeLessThan(20);
+  expect(renewals).toBeLessThan(20);
+  // Once an upload succeeds, failures reset to 0.
+  allowUpload = true;
+  const wake = retries.shift()!;
+  time += wake.ms;
+  await wake.run();
+  expect(await outbox.pending(time)).toEqual([]);
+  expect((await outbox.getDestState()).failures).toBe(0);
+  await d.stop();
+});
+
+test("pagehide handoff may attempt once during a transient 429 pause while flush honors backoff", async () => {
+  let time = 1790000000000;
+  const factory = new IDBFactory();
+  const marks = makeMarkStore();
+  let beacons = 0;
+  let fetches = 0;
+  const outbox = await openReplayOutbox("p", factory, undefined, { now: () => time, markStore: marks.store });
+  const d = createReplayDelivery({
+    outbox,
+    now: () => time,
+    tokens: createTokens({ initial: "legacy" }),
+    ingestUrl: "https://ingest.test",
+    worker: () => null,
+    random: () => 1,
+    schedule: () => {},
+    handoffBudget: createHandoffBudget(),
+    sendBeacon: () => {
+      beacons++;
+      return true;
+    },
+    fetch: async () => {
+      fetches++;
+      return new Response(null, { status: 429 });
+    },
+  });
+  await d.beginSession("s");
+  await d.append(baseEvent);
+  await d.flush();
+  await d.flush();
+  expect(fetches).toBe(1);
+  d.finalHandoff();
+  d.finalHandoff();
+  expect(beacons).toBe(1);
+  await d.stop();
+});

@@ -123,7 +123,10 @@ prebuilt JSON, and the shared 52,428-byte final quota. Rule 1 still applies:
 if `createOpen` or `updateOpen` is unfinished, do not seal or transmit that
 chunk in this handoff. Never mark a chunk that this handoff does not try to
 transmit (missing token, oversize, expired, blocked destination, or quota
-exhausted).
+exhausted). Because the document is unloading, `finalHandoff()` may still make
+one quota-bounded handoff attempt during a transient `429` or two-chunk pause
+(bounded by the 52,428-byte final quota and once per chunk ID via
+`handedOff`); normal `flush()` and new page loads still honor the pause.
 
 An IndexedDB write started during `pagehide` is not a valid send mark
 because the page can exit before commit. Before calling `sendBeacon` or
@@ -162,9 +165,13 @@ followed.
 
 While blocked, keep committed chunks, stop all uploads, and let one tab at a
 time probe renewal (coordinated via Web Lock and persisted `probeToken` /
-`probeAt`) with bounded backoff capped at 60 seconds. Once renewal succeeds,
-uploads resume automatically in the same delivery instance without a page
-reload or new session.
+`probeAt`) with bounded backoff capped at 60 seconds. A successful renewal
+clears the renewal block but keeps the failure count until an upload actually
+succeeds with HTTP `200`, so repeated upload blocks still back off to 60
+seconds. Once renewal and upload succeed, uploads resume automatically in the
+same delivery instance without a page reload or new session. On static pages
+without `renewUrl`, `tokens.invalidate` is a no-op so a blocked response never
+destroys the only valid token for replay or core delivery.
 
 Keep one upload in flight per delivery instance, jittered exponential
 backoff, the 512 KiB wire cap, and the 8 MiB decompressed cap. Drop
