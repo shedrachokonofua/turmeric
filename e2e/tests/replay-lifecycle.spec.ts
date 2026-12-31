@@ -335,3 +335,147 @@ for (const status of [413, 410])
       }
     }).toPass({ timeout: 30000 });
   });
+
+test("redirected upload is not acknowledged and uploads once login clears", async ({ page, request }) => {
+  test.setTimeout(90_000);
+  await signIn(page);
+  let redirects = 0;
+  let htmlLogin = 0;
+  await page.route("**/_turmeric/r?*", async (route) => {
+    if (redirects === 0) {
+      redirects++;
+      await route.fulfill({ status: 302, headers: { location: "http://127.0.0.1:4175/login" } });
+      return;
+    }
+    if (htmlLogin === 0) {
+      htmlLogin++;
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: "<!doctype html><html><body>Login</body></html>",
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.goto(`${edge}/replay`);
+  await recording(page);
+  const marker = `redirect-block-${Date.now().toString(36)}`;
+  const { session_id: session, seq, chunk_id } = await marked(page, marker);
+  await page.evaluate(() => window.turmeric.instance!.flush());
+  await expect.poll(() => redirects).toBe(1);
+  // The redirected chunk must stay durable and must NOT be acknowledged or reported lost.
+  const retained = await rows(page, "turmeric-replay", session);
+  expect(retained.some((c) => c.chunk_id === chunk_id && c.seq === seq)).toBe(true);
+  await page.evaluate(() => window.turmeric.instance!.capture("redirect-checkpoint"));
+  await page.evaluate(() => window.turmeric.instance!.flush());
+  const evResp = await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${session}&limit=500`, {
+    headers: { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` },
+  });
+  expect(evResp.status()).toBe(200);
+  const { events } = (await evResp.json()) as { events: { event: string; properties: Record<string, unknown> }[] };
+  expect(events.filter((e) => e.event === "$replay_chunk_lost" && e.properties.seq === seq)).toEqual([]);
+  // Reload after unrouting to verify recovery delivers the exact chunk without waiting for backoff timer drift.
+  await page.unroute("**/_turmeric/r?*");
+  await expect(async () => {
+    const response = await fetch(`http://127.0.0.1:8082/api/v1/projects/e2e/sessions/${session}/replay`, {
+      headers: { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(marker);
+  }).toPass({ timeout: 60_000 });
+});
+
+test("pagehide native beacon stored by ingest with aged local copy emits no false loss", async ({ page, request }) => {
+  test.setTimeout(90_000);
+  await signIn(page);
+  await page.goto(`${edge}/replay`);
+  await recording(page);
+  const marker = `pagehide-aged-${Date.now().toString(36)}`;
+  const target = await marked(page, marker);
+  const session = target.session_id;
+  // Real cross-document navigation fires pagehide with native sendBeacon (no synthetic pagehide event).
+  await page.goto("http://127.0.0.1:4175/");
+  await expect(async () => {
+    const response = await fetch(`http://127.0.0.1:8082/api/v1/projects/e2e/sessions/${session}/replay`, {
+      headers: { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(marker);
+  }).toPass({ timeout: 30_000 });
+
+  // Open a blank same-origin page (no SDK!) so we can inspect and age only createdAt.
+  const inspectUrl = `${edge}/__no-sdk-inspect`;
+  await page.route(inspectUrl, (route) =>
+    route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><html><body>inspect</body></html>" }),
+  );
+  await page.goto(inspectUrl);
+  const aged = await page.evaluate(
+    async ({ chunkId, agedAt }) => {
+      const findAndAge = async (dbName: string): Promise<{ db: string; createdAt: number; seq: number } | null> => {
+        if (!(await indexedDB.databases()).some((found) => found.name === dbName)) return null;
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open(dbName);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        try {
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction("chunks", "readwrite");
+            const store = tx.objectStore("chunks");
+            const req = store.getAll();
+            let hit: { db: string; createdAt: number; seq: number } | null = null;
+            req.onsuccess = () => {
+              for (const entry of req.result as Array<{ key: string; createdAt: number; chunk: { chunk_id: string; seq: number } }>) {
+                if (entry.chunk.chunk_id === chunkId) {
+                  // Change ONLY createdAt; never touch or repair sendState or mark storage.
+                  entry.createdAt = agedAt;
+                  store.put(entry);
+                  hit = { db: dbName, createdAt: entry.createdAt, seq: entry.chunk.seq };
+                }
+              }
+            };
+            tx.oncomplete = () => resolve(hit);
+            tx.onerror = () => reject(tx.error);
+          });
+        } finally {
+          db.close();
+        }
+      };
+      const open = await findAndAge("turmeric-replay-open");
+      const sealed = await findAndAge("turmeric-replay");
+      return { open, sealed };
+    },
+    { chunkId: target.chunk_id, agedAt: Date.now() - 25 * 60 * 60 * 1000 },
+  );
+  // Assert that the aged local copy existed BEFORE reloading the SDK (an empty DB cannot pass).
+  expect(aged.open !== null || aged.sealed !== null).toBe(true);
+  await page.unroute(inspectUrl);
+
+  // Load the real SDK again and wait for recovery to complete.
+  await page.goto(`${edge}/replay`);
+  await recording(page);
+  await expect.poll(async () => {
+    const openLeft = await rows(page, "turmeric-replay-open", session);
+    const sealedLeft = await rows(page, "turmeric-replay", session);
+    return [...openLeft, ...sealedLeft].some((c) => c.chunk_id === target.chunk_id);
+  }, { timeout: 30_000 }).toBe(false);
+
+  await page.evaluate(() => window.turmeric.instance!.capture("pagehide-aged-checkpoint"));
+  await expect(async () => {
+    await page.evaluate(() => window.turmeric.instance!.flush());
+    const response = await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${session}&limit=500`, {
+      headers: { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` },
+    });
+    expect(response.status()).toBe(200);
+    const { events } = (await response.json()) as { events: { event: string; properties: Record<string, unknown> }[] };
+    expect(events.some((e) => e.event === "pagehide-aged-checkpoint")).toBe(true);
+    const lost = events.filter((e) => e.event === "$replay_chunk_lost" && e.properties.seq === target.seq);
+    const unsettled = events.filter((e) => e.event === "$replay_chunk_unsettled" && e.properties.seq === target.seq);
+    expect(lost).toEqual([]);
+    expect(unsettled.length).toBeLessThanOrEqual(1);
+    if (unsettled.length === 1) {
+      expect(unsettled[0]!.properties).toMatchObject({ session_id: session, seq: target.seq, reason: "expired" });
+    }
+  }).toPass({ timeout: 30_000 });
+});
